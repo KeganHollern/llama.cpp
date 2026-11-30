@@ -3662,10 +3662,39 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
     memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
     memcpy(&bias,  (float *) dst->op_params + 1, sizeof(float));
 
-    // the kernel indexes in 32-bit
-    GGML_ASSERT(ggml_nelements(dst->src[0]) <= INT32_MAX);
-
-    scale_f32_sycl(src0_dd, dst_dd, scale, bias, ggml_nelements(dst->src[0]), main_stream);
+    if (ggml_is_contiguous(dst->src[0]) && ggml_is_contiguous(dst) && ggml_nelements(dst->src[0]) <= INT32_MAX) {
+        scale_f32_sycl(src0_dd, dst_dd, scale, bias, ggml_nelements(dst->src[0]), main_stream);
+    } else {
+        const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+        const int64_t total = ne0 * ne1 * ne2 * ne3;
+        if (total > 0) {
+            const char * src0_c = static_cast<const char *>(dst->src[0]->data);
+            char *       dst_c  = static_cast<char *>(dst->data);
+            const size_t s_nb0 = dst->src[0]->nb[0], s_nb1 = dst->src[0]->nb[1], s_nb2 = dst->src[0]->nb[2], s_nb3 = dst->src[0]->nb[3];
+            const size_t d_nb0 = dst->nb[0], d_nb1 = dst->nb[1], d_nb2 = dst->nb[2], d_nb3 = dst->nb[3];
+            constexpr int64_t block_size = 256;
+            const int64_t n_blocks = (total + block_size - 1) / block_size;
+            main_stream->parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+                [=](sycl::nd_item<1> item) {
+                    const int64_t i = (int64_t) item.get_global_id(0);
+                    if (i >= total) {
+                        return;
+                    }
+                    const int64_t i0 = i % ne0;
+                    const int64_t i1 = (i / ne0) % ne1;
+                    const int64_t i2 = (i / (ne0 * ne1)) % ne2;
+                    const int64_t i3 = i / (ne0 * ne1 * ne2);
+                    const float x = *(const float *) (src0_c + i0 * s_nb0 + i1 * s_nb1 + i2 * s_nb2 + i3 * s_nb3);
+                    *(float *) (dst_c + i0 * d_nb0 + i1 * d_nb1 + i2 * d_nb2 + i3 * d_nb3) = x * scale + bias;
+                });
+        }
+    }
+    /*
+    DPCT1010:87: SYCL uses exceptions to report errors and does not use the
+    error codes. The call was replaced with 0. You need to rewrite this code.
+    */
+    SYCL_CHECK(0);
     /*
     DPCT1010:87: SYCL uses exceptions to report errors and does not use the
     error codes. The call was replaced with 0. You need to rewrite this code.
@@ -7855,8 +7884,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_RMS_NORM_BACK:
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_SCALE:
-            // the scale kernel is f32 only, and reads src0 flat
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+            // the scale kernel is f32 only
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_are_same_shape(op->src[0], op);
         case GGML_OP_CONT:
             return true;
         case GGML_OP_TRI:
