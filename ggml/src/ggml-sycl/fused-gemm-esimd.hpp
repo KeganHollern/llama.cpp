@@ -25,7 +25,7 @@ template <typename block_q_t, typename T, int NW>
 bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, const ggml_sycl_grouped_gemm_tile * tiles,
                                   const T * packed, float * dst, int M, int Npad, int K,
                                   const ggml_sycl_grouped_gemm_rows & dst_rows, bool reordered, int64_t n_tiles,
-                                  dpct::queue_ptr stream);
+                                  dpct::queue_ptr stream, ggml_sycl_scale_args scale = {});
 
 // GGML_SYCL_MMID_ESIMD: 1 (default) takes the ESIMD kernel above where it applies, 0 never does
 bool ggml_sycl_grouped_gemm_esimd_enabled();

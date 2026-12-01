@@ -5702,10 +5702,26 @@ static bool ggml_sycl_mul_mat_id_should_use_mmvq(const ggml_tensor * dst) {
            ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
 }
 
+static ggml_sycl_scale_args ggml_sycl_make_mul_mat_id_scale_args(const ggml_tensor * dst) {
+    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+    if (scale == nullptr) {
+        return {};
+    }
+    GGML_ASSERT(scale->type == GGML_TYPE_F32);
+    const int64_t ne0                = dst->ne[0];
+    const int64_t n_expert           = dst->src[0]->ne[2];
+    const bool    per_channel_expert = scale->ne[0] == ne0 && scale->ne[1] == n_expert;
+    const bool    per_expert         = ggml_nelements(scale) == n_expert || per_channel_expert;
+    const size_t  ch_str             = per_channel_expert ? scale->nb[0] : (!per_expert && scale->ne[0] == ne0 ? scale->nb[0] : 0);
+    const size_t  exp_str            = per_expert ? (per_channel_expert ? scale->nb[1] : scale->nb[0]) : 0;
+    return { (const char *) scale->data, ch_str, exp_str };
+}
+
 // Fused MoE TG fast path. Returns false to fall back to the per-expert loop below.
 static bool ggml_sycl_mul_mat_id_mmvq_fused(
     ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
-    const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst)
+    const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+    ggml_sycl_scale_args scale)
 {
     if (!ggml_sycl_mul_mat_id_should_use_mmvq(dst)) return false;
 
@@ -5746,14 +5762,14 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
             (float *) dst->data, (int) ne10, nrows, n_experts_used,
             /*expert_weight_stride=*/ src0->nb[2],
             /*dst_row_stride=*/ dst->nb[1],
-            src1_row_stride, stream);
+            src1_row_stride, stream, scale);
     }
     return ggml_sycl_mul_mat_vec_q_id(
         src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
         (float *) dst->data, (int) ne10, nrows, n_experts_used,
         /*expert_weight_stride=*/ src0->nb[2],
         /*dst_row_stride=*/ dst->nb[1],
-        src1_row_stride, stream);
+        src1_row_stride, stream, scale);
 }
 
 // counting sort of the routed rows by expert id (row_id_i, as chosen by the router):
@@ -5821,7 +5837,7 @@ static bool ggml_sycl_mul_mat_id_device_sched_eligible(const ggml_tensor * dst) 
            src1->nb[1] == sizeof(float)*src1->ne[0] && dst->nb[1] == sizeof(float)*dst->ne[0];
 }
 
-static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
+static bool ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                                  ggml_tensor *dst) try {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
     const ggml_tensor *src0 = dst->src[0];
@@ -5836,9 +5852,11 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     const int64_t n_as = ne02;
     const int64_t n_ids = ids->ne[0];
 
+    const ggml_sycl_scale_args scale = ggml_sycl_make_mul_mat_id_scale_args(dst);
+
     if (ne12 == 1) {
-        if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst)) {
-            return;
+        if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst, scale)) {
+            return true;
         }
     }
     GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
@@ -5858,26 +5876,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         const ggml_sycl_grouped_gemm_rows dst_rows = { (char *) dst->data, nullptr, ne1, nb1, nb2 };
         if (ggml_sycl_grouped_dequant_gemm_device(src0->type, reordered, src0->data, nb02, src1_rows,
                 ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids,
-                ids->ne[1], ne01, ne10, ctx.pool(), stream)) {
-            // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
-            const char * ids_data = (const char *) ids->data;
-            const size_t ids_nb1  = ids->nb[1];
-            char *       dst_data = (char *) dst->data;
-            const int    nth      = (int) std::min<int64_t>(ne0, 256);
-            stream->parallel_for(
-                sycl::nd_range<2>(sycl::range<2>(ids->ne[1], n_ids * nth), sycl::range<2>(1, nth)),
-                [=](sycl::nd_item<2> item) {
-                    const int64_t iid1 = item.get_group(0);
-                    const int64_t id   = item.get_group(1);
-                    if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) != -1) {
-                        return;
-                    }
-                    float * row = (float *) (dst_data + id*nb1 + iid1*nb2);
-                    for (int64_t j = item.get_local_id(1); j < ne0; j += nth) {
-                        row[j] = 0.0f;
-                    }
-                });
-            return;
+                ids->ne[1], ne01, ne10, ctx.pool(), stream, scale)) {
+            return true;
         }
     }
 
@@ -6076,6 +6076,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
             });
         }
     }
+    return false;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -6469,8 +6470,7 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
             if (dst->src[0]->ne[3] != dst->src[1]->ne[3]) {
                 return false;
             }
-            ggml_sycl_mul_mat_id(ctx, dst);
-            if (ggml_get_src_scale(dst, 0) != nullptr) {
+            if (!ggml_sycl_mul_mat_id(ctx, dst) && ggml_get_src_scale(dst, 0) != nullptr) {
                 ggml_sycl_op_mul_mat_scale(ctx, dst);
             }
             break;
