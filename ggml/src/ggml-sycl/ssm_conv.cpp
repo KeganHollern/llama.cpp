@@ -573,7 +573,7 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
         return false;
     }
     if (state_base == cache) {
-        if (n_t > 8 || r.set_rows != nullptr || r.n_slots != 1) {
+        if (n_t > 32 || r.set_rows != nullptr || r.n_slots != 1) {
             return false;
         }
         const ggml_tensor * cell = r.cpy[0]->src[1];
@@ -582,6 +582,7 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
             state->nb[2] != cell->nb[1]) {
             return false;
         }
+        r.in_place = true;
     }
 
     // Delayed cache copies must not cross a reader or an input write.
@@ -706,24 +707,24 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
                                    const float * bias, float * dst, conv_window_slots slots, int d_inner, int n_t,
                                    int n_s, int64_t st_col, int64_t st_ch, int64_t st_seq, int64_t x_tok,
                                    int64_t x_ch, int64_t x_seq, int64_t cache_seq,
-                                   bool apply_silu, bool residual_x, float out_scale) {
+                                   bool apply_silu, bool residual_x, bool in_place, float out_scale) {
     constexpr int DC = 4;
     constexpr int NC = DC - 1;
-    constexpr int TT = 8;
+    const int tt_step = in_place ? n_t : 8;
 
     // a 3D range: 64-bit div/mod of a flat index is emulated and costs a lot at the prefill shape
     const int wg    = 256;
     const int c_pad = (d_inner + wg - 1) / wg * wg;
-    const int n_tb  = (n_t + TT - 1) / TT;
+    const int n_tb  = (n_t + tt_step - 1) / tt_step;
 
     q.parallel_for(nd_range<3>(range<3>(n_s, n_tb, c_pad), range<3>(1, 1, wg)), [=](nd_item<3> item) {
         const int c  = static_cast<int>(item.get_global_id(2));
-        const int t0 = static_cast<int>(item.get_global_id(1)) * TT;
+        const int t0 = static_cast<int>(item.get_global_id(1)) * tt_step;
         const int s  = static_cast<int>(item.get_global_id(0));
         if (c >= d_inner) {
             return;
         }
-        const int t1 = sycl::min(t0 + TT, n_t);
+        const int t1 = sycl::min(t0 + tt_step, n_t);
 
         const float * sp = state + s * st_seq + c * st_ch;
         const float * xp = x + s * x_seq + c * x_ch;
@@ -831,5 +832,5 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
                            static_cast<const float *>(xt->data), static_cast<const float *>(m.conv->src[1]->data),
                            bias, static_cast<float *>(m.out->data), slots, d_inner, n_t, n_s, state->nb[0] / fs,
                            state->nb[1] / fs, state->nb[2] / fs, xt->nb[0] / fs, xt->nb[1] / fs, xt->nb[2] / fs,
-                           cache_seq, m.apply_silu, m.residual_x, m.out_scale);
+                           cache_seq, m.apply_silu, m.residual_x, m.in_place, m.out_scale);
 }

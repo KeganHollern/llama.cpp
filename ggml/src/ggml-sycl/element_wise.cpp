@@ -1619,3 +1619,116 @@ void ggml_sycl_trunc(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_trunc(ctx, dst);
 }
+
+void ggml_sycl_op_unary_mul_bin_fused(ggml_backend_sycl_context & ctx, ggml_unary_op op, int sub_mode,
+                                      const ggml_tensor * x, const ggml_tensor * scale, const ggml_tensor * acc,
+                                      ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3, " : fused UNARY+MUL+ADD/SUB");
+    const int64_t n = ggml_nelements(dst);
+    const float * xp = (const float *) x->data;
+    const float * sp = (const float *) scale->data;
+    const float * ap = (const float *) acc->data;
+    float *       dp = (float *) dst->data;
+    dpct::queue_ptr stream = ctx.stream();
+
+    const auto apply_u = [](ggml_unary_op uo, float v) -> float {
+        if (uo == GGML_UNARY_OP_TANH) {
+            return sycl::tanh(v);
+        } else if (uo == GGML_UNARY_OP_SIGMOID) {
+            return 1.0f / (1.0f + sycl::exp(-v));
+        } else {
+            return v / (1.0f + sycl::exp(-v));
+        }
+    };
+
+    const bool vec4 = (n % 4 == 0) &&
+                      (((uintptr_t) xp | (uintptr_t) sp | (uintptr_t) ap | (uintptr_t) dp) & 15) == 0;
+    constexpr int wg = 256;
+    if (vec4) {
+        const int64_t n4 = n / 4;
+        const size_t  gs = (size_t) ((n4 + wg - 1) / wg) * wg;
+        const sycl::float4 * xv = (const sycl::float4 *) xp;
+        const sycl::float4 * sv = (const sycl::float4 *) sp;
+        const sycl::float4 * av = (const sycl::float4 *) ap;
+        sycl::float4 *       dv = (sycl::float4 *) dp;
+        stream->parallel_for(sycl::nd_range<1>(gs, wg), [=](sycl::nd_item<1> it) {
+            const int64_t idx = (int64_t) it.get_global_id(0);
+            if (idx >= n4) return;
+            const sycl::float4 x4 = xv[idx];
+            const sycl::float4 s4 = sv[idx];
+            const sycl::float4 a4 = av[idx];
+            sycl::float4 u4(apply_u(op, x4.x()), apply_u(op, x4.y()), apply_u(op, x4.z()), apply_u(op, x4.w()));
+            const sycl::float4 p4 = u4 * s4;
+            dv[idx] = (sub_mode == 0) ? (a4 + p4) : (sub_mode == 1 ? (a4 - p4) : (p4 - a4));
+        });
+    } else {
+        const size_t gs = (size_t) ((n + wg - 1) / wg) * wg;
+        stream->parallel_for(sycl::nd_range<1>(gs, wg), [=](sycl::nd_item<1> it) {
+            const int64_t idx = (int64_t) it.get_global_id(0);
+            if (idx >= n) return;
+            const float p = apply_u(op, xp[idx]) * sp[idx];
+            const float a = ap[idx];
+            dp[idx] = (sub_mode == 0) ? (a + p) : (sub_mode == 1 ? (a - p) : (p - a));
+        });
+    }
+}
+
+void ggml_sycl_op_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * experts,
+                                         const ggml_tensor * weights, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/weights ? 2 : 1, " : fused MoE weighted sum");
+    const int64_t n_embd   = experts->ne[0];
+    const int     n_exp    = (int) experts->ne[1];
+    const int64_t n_tokens = experts->ne[2];
+
+    const float * ep = (const float *) experts->data;
+    const float * wp = weights ? (const float *) weights->data : nullptr;
+    float *       dp = (float *) dst->data;
+
+    const int64_t e_exp_st = (int64_t) (experts->nb[1] / sizeof(float));
+    const int64_t e_tok_st = (int64_t) (experts->nb[2] / sizeof(float));
+    const int64_t w_exp_st = weights ? (int64_t) (weights->nb[1] / sizeof(float)) : 0;
+    const int64_t w_tok_st = (weights && weights->ne[2] > 1) ? (int64_t) (weights->nb[2] / sizeof(float)) : 0;
+    const int64_t d_tok_st = (int64_t) (dst->nb[1] / sizeof(float));
+
+    dpct::queue_ptr stream = ctx.stream();
+    const bool vec4 = (n_embd % 4 == 0) && (e_exp_st % 4 == 0) && (e_tok_st % 4 == 0) && (d_tok_st % 4 == 0) &&
+                      (((uintptr_t) ep | (uintptr_t) dp) & 15) == 0;
+    constexpr int wg = 256;
+    if (vec4) {
+        const int64_t n4  = n_embd / 4;
+        const size_t  gs1 = (size_t) ((n4 + wg - 1) / wg) * wg;
+        const sycl::float4 * ev = (const sycl::float4 *) ep;
+        sycl::float4 *       dv = (sycl::float4 *) dp;
+        const int64_t e_exp_v = e_exp_st / 4;
+        const int64_t e_tok_v = e_tok_st / 4;
+        const int64_t d_tok_v = d_tok_st / 4;
+        stream->parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, gs1), sycl::range<2>(1, wg)), [=](sycl::nd_item<2> it) {
+            const int64_t c4  = (int64_t) it.get_global_id(1);
+            if (c4 >= n4) return;
+            const int64_t tok = (int64_t) it.get_group(0);
+            const sycl::float4 * eb = ev + tok * e_tok_v + c4;
+            const float *        wb = wp ? (wp + tok * w_tok_st) : nullptr;
+            sycl::float4 acc(0.0f);
+            for (int e = 0; e < n_exp; ++e) {
+                const float w = wb ? wb[e * w_exp_st] : 1.0f;
+                acc += eb[e * e_exp_v] * w;
+            }
+            dv[tok * d_tok_v + c4] = acc;
+        });
+    } else {
+        const size_t gs1 = (size_t) ((n_embd + wg - 1) / wg) * wg;
+        stream->parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, gs1), sycl::range<2>(1, wg)), [=](sycl::nd_item<2> it) {
+            const int64_t c   = (int64_t) it.get_global_id(1);
+            if (c >= n_embd) return;
+            const int64_t tok = (int64_t) it.get_group(0);
+            const float * eb  = ep + tok * e_tok_st + c;
+            const float * wb  = wp ? (wp + tok * w_tok_st) : nullptr;
+            float acc = 0.0f;
+            for (int e = 0; e < n_exp; ++e) {
+                const float w = wb ? wb[e * w_exp_st] : 1.0f;
+                acc += eb[e * e_exp_st] * w;
+            }
+            dp[tok * d_tok_st + c] = acc;
+        });
+    }
+}
