@@ -1098,6 +1098,127 @@ void ggml_sycl_op_add_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tens
     dispatch_fused_unary_op(ggml_get_unary_op(unary_node), dispatch_op);
 }
 
+void ggml_sycl_op_situ_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * g, const ggml_tensor * u,
+                             ggml_tensor * dst, float s0, float s1, float s2, float s3) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && u->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(g->nb[0] == sizeof(float) && u->nb[0] == sizeof(float));
+
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    const int64_t total = ne0 * ne1 * ne2 * ne3;
+    if (total == 0) {
+        return;
+    }
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    queue_ptr stream = ctx.stream();
+
+    const char * g_data = (const char *) g->data;
+    const char * u_data = (const char *) u->data;
+    float *      d_data = (float *) dst->data;
+
+    const size_t g_nb1 = g->nb[1], g_nb2 = g->nb[2], g_nb3 = g->nb[3];
+    const size_t u_nb1 = u->nb[1], u_nb2 = u->nb[2], u_nb3 = u->nb[3];
+
+    constexpr int64_t block_size = 256;
+    const int64_t n_blocks = (total + block_size - 1) / block_size;
+
+    const bool g_rows_cont = (ne2 == 1 || g_nb2 == (size_t) ne1 * g_nb1) && (ne3 == 1 || g_nb3 == (size_t) ne2 * g_nb2);
+    const bool u_rows_cont = (ne2 == 1 || u_nb2 == (size_t) ne1 * u_nb1) && (ne3 == 1 || u_nb3 == (size_t) ne2 * u_nb2);
+
+    if (g_rows_cont && u_rows_cont) {
+        const float * g_f = (const float *) g_data;
+        const float * u_f = (const float *) u_data;
+        const size_t  g_rs = g_nb1 / sizeof(float);
+        const size_t  u_rs = u_nb1 / sizeof(float);
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i = (int64_t) item.get_global_id(0);
+                if (i >= total) {
+                    return;
+                }
+                const int64_t row = i / ne0;
+                const int64_t col = i - row * ne0;
+                const float gv = g_f[row * g_rs + col];
+                const float uv = u_f[row * u_rs + col];
+                const float act = (s1 * op_tanh(gv * s0)) * op_sigmoid(gv);
+                const float up  = s3 * op_tanh(uv * s2);
+                d_data[i] = act * up;
+            });
+    } else {
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i = (int64_t) item.get_global_id(0);
+                if (i >= total) {
+                    return;
+                }
+                const int64_t i0 = i % ne0;
+                const int64_t i1 = (i / ne0) % ne1;
+                const int64_t i2 = (i / (ne0 * ne1)) % ne2;
+                const int64_t i3 = i / (ne0 * ne1 * ne2);
+                const float gv = *((const float *) (g_data + i1 * g_nb1 + i2 * g_nb2 + i3 * g_nb3) + i0);
+                const float uv = *((const float *) (u_data + i1 * u_nb1 + i2 * u_nb2 + i3 * u_nb3) + i0);
+                const float act = (s1 * op_tanh(gv * s0)) * op_sigmoid(gv);
+                const float up  = s3 * op_tanh(uv * s2);
+                d_data[i] = act * up;
+            });
+    }
+}
+
+void ggml_sycl_op_scale_tanh_scale_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * src,
+                                         ggml_tensor * dst, float s0, float s1) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(src->nb[0] == sizeof(float));
+
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    const int64_t total = ne0 * ne1 * ne2 * ne3;
+    if (total == 0) {
+        return;
+    }
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    queue_ptr stream = ctx.stream();
+    float * d_data = (float *) dst->data;
+
+    constexpr int64_t block_size = 256;
+    const int64_t n_blocks = (total + block_size - 1) / block_size;
+
+    if (ggml_is_contiguous(src)) {
+        const float * x_data = (const float *) src->data;
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i = (int64_t) item.get_global_id(0);
+                if (i >= total) {
+                    return;
+                }
+                d_data[i] = s1 * op_tanh(x_data[i] * s0);
+            });
+    } else {
+        const char * x_data = (const char *) src->data;
+        const size_t x_nb1 = src->nb[1], x_nb2 = src->nb[2], x_nb3 = src->nb[3];
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i = (int64_t) item.get_global_id(0);
+                if (i >= total) {
+                    return;
+                }
+                const int64_t i0 = i % ne0;
+                const int64_t i1 = (i / ne0) % ne1;
+                const int64_t i2 = (i / (ne0 * ne1)) % ne2;
+                const int64_t i3 = i / (ne0 * ne1 * ne2);
+                const float xv = *((const float *) (x_data + i1 * x_nb1 + i2 * x_nb2 + i3 * x_nb3) + i0);
+                d_data[i] = s1 * op_tanh(xv * s0);
+            });
+    }
+}
+
 __dpct_inline__ float ggml_sycl_op_swiglu_oai_single(float x, float g, float alpha = 1.702f, float limit = 7.0f) {
     x = sycl::fmin(x, limit);
     g = sycl::fmax(sycl::fmin(g, limit), -limit);

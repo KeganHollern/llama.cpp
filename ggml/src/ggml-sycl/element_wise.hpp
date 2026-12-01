@@ -137,4 +137,12 @@ void ggml_sycl_op_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor *
 void ggml_sycl_op_add_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * add_node,
                                       ggml_tensor * unary_node, ggml_tensor * mul_node);
 
+// Fused SITU: out = (s1 * tanh(g * s0) * sigmoid(g)) * (s3 * tanh(u * s2))
+void ggml_sycl_op_situ_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * g, const ggml_tensor * u,
+                             ggml_tensor * dst, float s0, float s1, float s2, float s3);
+
+// Fused scale-tanh-scale: out = s1 * tanh(x * s0)
+void ggml_sycl_op_scale_tanh_scale_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * src,
+                                         ggml_tensor * dst, float s0, float s1);
+
 #endif // GGML_SYCL_ELEMENTWISE_HPP
