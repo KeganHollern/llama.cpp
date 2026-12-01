@@ -2922,6 +2922,88 @@ bool ggml_sycl_mul_mat_vec_q_id(
     }
 }
 
+static void mul_mat_vec_bf16_moe(
+    const void * __restrict__ vx_base, const float * __restrict__ vy_base,
+    float * __restrict__ dst_base, const int32_t * __restrict__ ids_dev,
+    const int ncols, const int nrows,
+    const size_t expert_weight_stride, const size_t dst_row_stride,
+    const size_t src1_row_stride,
+    const ggml_sycl_scale_args scale,
+    const sycl::nd_item<3> & item_ct1) {
+
+    const int expert_idx = item_ct1.get_group(1);
+    const int i02        = ids_dev[expert_idx];
+    const int row        = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
+    if (row >= nrows) {
+        return;
+    }
+
+    float * dst = (float *) ((char *) dst_base + (size_t) expert_idx * dst_row_stride);
+    const int lane = item_ct1.get_local_id(2);
+    if (i02 == -1) {
+        if (lane == 0) {
+            dst[row] = 0.0f;
+        }
+        return;
+    }
+
+    const uint16_t * x_row = (const uint16_t *) ((const char *) vx_base + (size_t) i02 * expert_weight_stride) + (size_t) row * ncols;
+    const float *    y     = (const float *) ((const char *) vy_base + (size_t) expert_idx * src1_row_stride);
+
+    float tmp = 0.0f;
+    const int            nvec = ncols / 4;
+    const sycl::uint2 *  xv   = (const sycl::uint2 *) x_row;
+    const sycl::float4 * yv   = (const sycl::float4 *) y;
+    for (int i = lane; i < nvec; i += WARP_SIZE) {
+        const sycl::uint2  w = xv[i];
+        const sycl::float4 a = yv[i];
+        const float w0 = sycl::bit_cast<float>((w.x() & 0xffffu) << 16);
+        const float w1 = sycl::bit_cast<float>( w.x() & 0xffff0000u);
+        const float w2 = sycl::bit_cast<float>((w.y() & 0xffffu) << 16);
+        const float w3 = sycl::bit_cast<float>( w.y() & 0xffff0000u);
+        tmp += w0 * a.x() + w1 * a.y() + w2 * a.z() + w3 * a.w();
+    }
+
+#pragma unroll
+    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+        tmp += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), tmp, mask);
+    }
+
+    if (lane == 0) {
+        if (scale.data) {
+            tmp *= scale.load(row, i02);
+        }
+        dst[row] = tmp;
+    }
+}
+
+void ggml_sycl_mul_mat_vec_bf16_id(
+    const void *       vx_base,
+    const float *      vy,
+    const int32_t *    ids_dev,
+    float *            dst_base,
+    int                ncols,
+    int                nrows,
+    int                n_experts_used,
+    size_t             expert_weight_stride,
+    size_t             dst_row_stride,
+    size_t             src1_row_stride,
+    dpct::queue_ptr    stream,
+    ggml_sycl_scale_args scale) {
+    const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+    const sycl::range<3> block_nums(1, (unsigned) n_experts_used, (unsigned) block_num_y);
+    const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<3>(block_nums * block_dims, block_dims),
+            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                mul_mat_vec_bf16_moe(
+                    vx_base, vy, dst_base, ids_dev, ncols, nrows,
+                    expert_weight_stride, dst_row_stride, src1_row_stride, scale, item);
+            });
+    });
+}
+
 // Reorder (SoA) MoE expert GEMV: MoE expert/row/lane indexing (from mul_mat_vec_q_moe) with the
 // dense-reorder per-block reads (from mul_mat_vec_q_reorder). Each expert slice in vx_base is a
 // self-contained SoA, so nblocks = nrows*(ncols/qk) per expert and the constant expert stride holds.
