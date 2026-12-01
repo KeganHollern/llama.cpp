@@ -1982,20 +1982,20 @@ struct esimd_moe_q8_0_glu_policy {
     }
 };
 
-template <int WG, typename Policy>
+template <int WG, typename Policy, int Dims>
 ESIMD_INLINE void dequantize_mul_mat_vec_q8_0_id_reorder_esimd_kernel(
         const Policy & policy, const float * y_base, const int32_t * ids_dev, float * dst_base,
-        const int ncols, const int nrows_weight,
-        const size_t dst_row_stride, const size_t src1_row_stride,
-        sycl::local_accessor<float, 1> lmem, const sycl::nd_item<2> & it) {
+        const int ncols, const int nrows_weight, const int slot, const int tok,
+        const size_t ids_token_stride, const size_t dst_row_stride, const size_t dst_token_stride,
+        const size_t src1_row_stride, const size_t src1_token_stride,
+        sycl::local_accessor<float, 1> lmem, const sycl::nd_item<Dims> & it) {
     using namespace sycl::ext::intel::esimd;
     constexpr int STRIPE = 8;
 
     const int     tid      = it.get_local_id(0);
     const int     g        = it.get_group(0);
-    const int     slot     = it.get_group(1);
-    const int32_t i02      = ids_dev[slot];
-    float *       dst_slot = (float *) ((char *) dst_base + (size_t) slot * dst_row_stride);
+    const int32_t i02      = *(const int32_t *) ((const char *) ids_dev + (size_t) tok * ids_token_stride + (size_t) slot * sizeof(int32_t));
+    float *       dst_slot = (float *) ((char *) dst_base + (size_t) tok * dst_token_stride + (size_t) slot * dst_row_stride);
 
     if (i02 < 0) {
         if (tid == 0) {
@@ -2010,7 +2010,7 @@ ESIMD_INLINE void dequantize_mul_mat_vec_q8_0_id_reorder_esimd_kernel(
     const int8_t *     qs_b     = (const int8_t *) policy.w_b(i02);
     const sycl::half * d_a      = (const sycl::half *) (qs_a + nb * QK8_0);
     const sycl::half * d_b      = (const sycl::half *) (qs_b + nb * QK8_0);
-    const float *      y        = (const float *) ((const char *) y_base + (size_t) slot * src1_row_stride);
+    const float *      y        = (const float *) ((const char *) y_base + (size_t) tok * src1_token_stride + (size_t) slot * src1_row_stride);
 
     const bool   has_b  = policy.has_b(g);
     const size_t base_a = (size_t) policy.row_a(g) * nblk_row;
@@ -2051,41 +2051,63 @@ ESIMD_INLINE void dequantize_mul_mat_vec_q8_0_id_reorder_esimd_kernel(
 template <int WG, typename Policy>
 static void q8_0_esimd_id_launch(const Policy & policy, const float * y_base, const int32_t * ids_dev,
                                  float * dst_base, const int ncols, const int nrows_weight,
-                                 const int workgroups, const int n_experts_used,
-                                 const size_t dst_row_stride, const size_t src1_row_stride,
-                                 dpct::queue_ptr stream) {
-    stream->submit([&](sycl::handler & h) {
-        sycl::local_accessor<float, 1> lmem(sycl::range<1>(WG * 2), h);
-        h.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>((size_t) workgroups * WG, (size_t) n_experts_used),
-                              sycl::range<2>(WG, 1)),
-            [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
-                dequantize_mul_mat_vec_q8_0_id_reorder_esimd_kernel<WG>(
-                    policy, y_base, ids_dev, dst_base, ncols, nrows_weight,
-                    dst_row_stride, src1_row_stride, lmem, it);
-            });
-    });
+                                 const int workgroups, const int n_experts_used, const int n_tokens,
+                                 const size_t ids_token_stride, const size_t dst_row_stride,
+                                 const size_t dst_token_stride, const size_t src1_row_stride,
+                                 const size_t src1_token_stride, dpct::queue_ptr stream) {
+    if (n_tokens == 1) {
+        stream->submit([&](sycl::handler & h) {
+            sycl::local_accessor<float, 1> lmem(sycl::range<1>(WG * 2), h);
+            h.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>((size_t) workgroups * WG, (size_t) n_experts_used),
+                                  sycl::range<2>(WG, 1)),
+                [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
+                    dequantize_mul_mat_vec_q8_0_id_reorder_esimd_kernel<WG>(
+                        policy, y_base, ids_dev, dst_base, ncols, nrows_weight,
+                        (int) it.get_group(1), 0, 0, dst_row_stride, 0, src1_row_stride, 0, lmem, it);
+                });
+        });
+    } else {
+        stream->submit([&](sycl::handler & h) {
+            sycl::local_accessor<float, 1> lmem(sycl::range<1>(WG * 2), h);
+            h.parallel_for(
+                sycl::nd_range<3>(sycl::range<3>((size_t) workgroups * WG, (size_t) n_experts_used, (size_t) n_tokens),
+                                  sycl::range<3>(WG, 1, 1)),
+                [=](sycl::nd_item<3> it) [[intel::sycl_explicit_simd]] {
+                    dequantize_mul_mat_vec_q8_0_id_reorder_esimd_kernel<WG>(
+                        policy, y_base, ids_dev, dst_base, ncols, nrows_weight,
+                        (int) it.get_group(1), (int) it.get_group(2),
+                        ids_token_stride, dst_row_stride, dst_token_stride,
+                        src1_row_stride, src1_token_stride, lmem, it);
+                });
+        });
+    }
 }
 
 template <typename Policy>
 static void q8_0_esimd_id_launch_scaled(const Policy & policy, const float * y_base, const int32_t * ids_dev,
                                         float * dst_base, const int ncols, const int nrows_weight,
-                                        const int workgroups, const int n_experts_used,
-                                        const size_t dst_row_stride, const size_t src1_row_stride,
-                                        dpct::queue_ptr stream) {
+                                        const int workgroups, const int n_experts_used, const int n_tokens,
+                                        const size_t ids_token_stride, const size_t dst_row_stride,
+                                        const size_t dst_token_stride, const size_t src1_row_stride,
+                                        const size_t src1_token_stride, dpct::queue_ptr stream) {
     const int nblk_row = ncols / QK8_0;
     if (nblk_row >= 64) {
         q8_0_esimd_id_launch<8>(policy, y_base, ids_dev, dst_base, ncols, nrows_weight,
-                                workgroups, n_experts_used, dst_row_stride, src1_row_stride, stream);
+                                workgroups, n_experts_used, n_tokens, ids_token_stride, dst_row_stride,
+                                dst_token_stride, src1_row_stride, src1_token_stride, stream);
     } else if (nblk_row >= 32) {
         q8_0_esimd_id_launch<4>(policy, y_base, ids_dev, dst_base, ncols, nrows_weight,
-                                workgroups, n_experts_used, dst_row_stride, src1_row_stride, stream);
+                                workgroups, n_experts_used, n_tokens, ids_token_stride, dst_row_stride,
+                                dst_token_stride, src1_row_stride, src1_token_stride, stream);
     } else if (nblk_row >= 16) {
         q8_0_esimd_id_launch<2>(policy, y_base, ids_dev, dst_base, ncols, nrows_weight,
-                                workgroups, n_experts_used, dst_row_stride, src1_row_stride, stream);
+                                workgroups, n_experts_used, n_tokens, ids_token_stride, dst_row_stride,
+                                dst_token_stride, src1_row_stride, src1_token_stride, stream);
     } else {
         q8_0_esimd_id_launch<1>(policy, y_base, ids_dev, dst_base, ncols, nrows_weight,
-                                workgroups, n_experts_used, dst_row_stride, src1_row_stride, stream);
+                                workgroups, n_experts_used, n_tokens, ids_token_stride, dst_row_stride,
+                                dst_token_stride, src1_row_stride, src1_token_stride, stream);
     }
 }
 
@@ -2113,26 +2135,29 @@ static void dequantize_mul_mat_vec_glu_reorder_esimd(const void * vx, const void
 
 bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_reorder_esimd(
     const void * vx_base, const float * y_base, const int32_t * ids_dev,
-    float * dst_base, int ncols, int nrows, int n_experts_used,
-    size_t expert_weight_stride, size_t dst_row_stride, size_t src1_row_stride,
+    float * dst_base, int ncols, int nrows, int n_experts_used, int n_tokens,
+    size_t expert_weight_stride, size_t ids_token_stride,
+    size_t dst_row_stride, size_t dst_token_stride,
+    size_t src1_row_stride, size_t src1_token_stride,
     dpct::queue_ptr stream, ggml_sycl_scale_args scale) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
-    if (ncols <= 0 || nrows <= 0 || n_experts_used <= 0 || ncols % QK8_0 != 0) {
+    if (ncols <= 0 || nrows <= 0 || n_experts_used <= 0 || n_tokens <= 0 || ncols % QK8_0 != 0) {
         return false;
     }
     if ((expert_weight_stride % 16) != 0 || ((uintptr_t) vx_base % 16) != 0 ||
-        ((uintptr_t) y_base % 16) != 0 || (src1_row_stride % 16) != 0) {
+        ((uintptr_t) y_base % 16) != 0 || (src1_row_stride % 16) != 0 || (src1_token_stride % 16) != 0) {
         return false;
     }
     q8_0_esimd_id_launch_scaled(
         esimd_moe_q8_0_row_pair_policy{ vx_base, expert_weight_stride, nrows, scale },
-        y_base, ids_dev, dst_base, ncols, nrows, (nrows + 1) / 2, n_experts_used,
-        dst_row_stride, src1_row_stride, stream);
+        y_base, ids_dev, dst_base, ncols, nrows, (nrows + 1) / 2, n_experts_used, n_tokens,
+        ids_token_stride, dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride, stream);
     return true;
 #else
     GGML_UNUSED(vx_base); GGML_UNUSED(y_base); GGML_UNUSED(ids_dev); GGML_UNUSED(dst_base);
-    GGML_UNUSED(ncols); GGML_UNUSED(nrows); GGML_UNUSED(n_experts_used);
-    GGML_UNUSED(expert_weight_stride); GGML_UNUSED(dst_row_stride); GGML_UNUSED(src1_row_stride);
+    GGML_UNUSED(ncols); GGML_UNUSED(nrows); GGML_UNUSED(n_experts_used); GGML_UNUSED(n_tokens);
+    GGML_UNUSED(expert_weight_stride); GGML_UNUSED(ids_token_stride); GGML_UNUSED(dst_row_stride);
+    GGML_UNUSED(dst_token_stride); GGML_UNUSED(src1_row_stride); GGML_UNUSED(src1_token_stride);
     GGML_UNUSED(stream); GGML_UNUSED(scale);
     return false;
 #endif
@@ -2142,29 +2167,31 @@ bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_glu_reorder_esimd(
     enum ggml_glu_op glu_op, const void * vgate_base, const void * vup_base,
     const float * y_base, const int32_t * ids_dev, float * dst_base,
     int ncols, int nrows_weight, int n_ff, bool split_gate_up, bool swapped,
-    int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
-    size_t src1_row_stride, dpct::queue_ptr stream) {
+    int n_experts_used, int n_tokens, size_t expert_weight_stride, size_t ids_token_stride,
+    size_t dst_row_stride, size_t dst_token_stride,
+    size_t src1_row_stride, size_t src1_token_stride, dpct::queue_ptr stream) {
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     if ((glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) ||
-        ncols <= 0 || n_ff <= 0 || n_experts_used <= 0 || ncols % QK8_0 != 0) {
+        ncols <= 0 || n_ff <= 0 || n_experts_used <= 0 || n_tokens <= 0 || ncols % QK8_0 != 0) {
         return false;
     }
     if ((expert_weight_stride % 16) != 0 || ((uintptr_t) vgate_base % 16) != 0 ||
         ((uintptr_t) vup_base % 16) != 0 || ((uintptr_t) y_base % 16) != 0 ||
-        (src1_row_stride % 16) != 0) {
+        (src1_row_stride % 16) != 0 || (src1_token_stride % 16) != 0) {
         return false;
     }
     q8_0_esimd_id_launch_scaled(
         esimd_moe_q8_0_glu_policy{ vgate_base, vup_base, expert_weight_stride, n_ff, glu_op, split_gate_up, swapped },
-        y_base, ids_dev, dst_base, ncols, nrows_weight, n_ff, n_experts_used,
-        dst_row_stride, src1_row_stride, stream);
+        y_base, ids_dev, dst_base, ncols, nrows_weight, n_ff, n_experts_used, n_tokens,
+        ids_token_stride, dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride, stream);
     return true;
 #else
     GGML_UNUSED(glu_op); GGML_UNUSED(vgate_base); GGML_UNUSED(vup_base); GGML_UNUSED(y_base);
     GGML_UNUSED(ids_dev); GGML_UNUSED(dst_base); GGML_UNUSED(ncols); GGML_UNUSED(nrows_weight);
     GGML_UNUSED(n_ff); GGML_UNUSED(split_gate_up); GGML_UNUSED(swapped);
-    GGML_UNUSED(n_experts_used); GGML_UNUSED(expert_weight_stride); GGML_UNUSED(dst_row_stride);
-    GGML_UNUSED(src1_row_stride); GGML_UNUSED(stream);
+    GGML_UNUSED(n_experts_used); GGML_UNUSED(n_tokens); GGML_UNUSED(expert_weight_stride);
+    GGML_UNUSED(ids_token_stride); GGML_UNUSED(dst_row_stride); GGML_UNUSED(dst_token_stride);
+    GGML_UNUSED(src1_row_stride); GGML_UNUSED(src1_token_stride); GGML_UNUSED(stream);
     return false;
 #endif
 }

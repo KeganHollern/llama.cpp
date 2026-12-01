@@ -41,9 +41,13 @@ bool ggml_sycl_mul_mat_vec_q_id(
     int                ncols,
     int                nrows,
     int                n_experts_used,
+    int                n_tokens,
     size_t             expert_weight_stride, // bytes between experts in vx_base
-    size_t             dst_row_stride,       // bytes between dst rows
-    size_t             src1_row_stride,      // 0 = shared src1, else per-expert stride in bytes
+    size_t             ids_token_stride,     // bytes between token rows in ids_dev
+    size_t             dst_row_stride,       // bytes between expert rows in dst_base
+    size_t             dst_token_stride,     // bytes between token slices in dst_base
+    size_t             src1_row_stride,      // 0 = shared src1 per expert, else bytes between expert rows
+    size_t             src1_token_stride,    // bytes between token slices in vy
     dpct::queue_ptr    stream,
     ggml_sycl_scale_args scale = {});
 
@@ -56,9 +60,13 @@ void ggml_sycl_mul_mat_vec_bf16_id(
     int                ncols,
     int                nrows,
     int                n_experts_used,
+    int                n_tokens,
     size_t             expert_weight_stride,
+    size_t             ids_token_stride,
     size_t             dst_row_stride,
+    size_t             dst_token_stride,
     size_t             src1_row_stride,
+    size_t             src1_token_stride,
     dpct::queue_ptr    stream,
     ggml_sycl_scale_args scale = {});
 
@@ -76,9 +84,13 @@ bool ggml_sycl_mul_mat_vec_q_id_glu_reorder(
     int                ncols,
     int                nrows,
     int                n_experts_used,
+    int                n_tokens,
     size_t             expert_weight_stride,
+    size_t             ids_token_stride,
     size_t             dst_row_stride,
+    size_t             dst_token_stride,
     size_t             src1_row_stride,
+    size_t             src1_token_stride,
     dpct::queue_ptr    stream);
 
 bool ggml_sycl_mul_mat_vec_q_id_reorder(
@@ -90,9 +102,13 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder(
     int                ncols,
     int                nrows,
     int                n_experts_used,
+    int                n_tokens,
     size_t             expert_weight_stride,
+    size_t             ids_token_stride,
     size_t             dst_row_stride,
+    size_t             dst_token_stride,
     size_t             src1_row_stride,
+    size_t             src1_token_stride,
     dpct::queue_ptr    stream,
     ggml_sycl_scale_args scale = {});
 
