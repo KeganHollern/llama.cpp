@@ -1390,9 +1390,107 @@ static bool fg_fused_run(ggml_type src0_type, bool src0_reordered, const void * 
     });
 }
 
+template <typename S>
+static bool fg_fused_esimd_run(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
+                               ggml_type src1_type, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
+                               ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if constexpr (!fg_esimd_combo<S>()) {
+        return false;
+    } else {
+        if (ldd != M || (M % 32) != 0 || K < 128) {
+            return false;
+        }
+        const int64_t n_tiles = (N + S::BN - 1) / S::BN;
+        const int     Npad    = (int) (n_tiles * S::BN);
+        const int     N_i     = (int) N;
+
+        ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles_dev(pool, n_tiles);
+        ggml_sycl_grouped_gemm_tile * tiles_ptr = tiles_dev.get();
+        stream->parallel_for(sycl::range<1>((size_t) n_tiles), [=](sycl::id<1> id) {
+            const int t  = (int) id[0];
+            const int n0 = t * S::BN;
+            const int n1 = (n0 + S::BN < N_i) ? (n0 + S::BN) : N_i;
+            tiles_ptr[t] = { 0, n0, n1 };
+        });
+
+        ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
+        if (src1_type == GGML_TYPE_F16) {
+            fused_gemm_pack_b<typename S::EB>((const sycl::half *) src1, packed_b.get(), N_i, Npad, (int) K, stream);
+        } else if (src1_type == GGML_TYPE_BF16) {
+            fused_gemm_pack_b<typename S::EB>((const fg_bf16 *) src1, packed_b.get(), N_i, Npad, (int) K, stream);
+        } else {
+            fused_gemm_pack_b<typename S::EB>((const float *) src1, packed_b.get(), N_i, Npad, (int) K, stream);
+        }
+
+        const typename S::tsb * packed = packed_b.get();
+        const ggml_sycl_grouped_gemm_rows linear_dst = { nullptr, nullptr, 0, 0, 0 };
+        bool ok = false;
+        fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
+            using block_q_t = typename decltype(tag)::type;
+            if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
+                ok = ggml_sycl_grouped_gemm_esimd<block_q_t, typename S::tsb, S::SG>(
+                    (const char *) src0, 0, tiles_ptr, packed, dst, (int) M, Npad, (int) K,
+                    linear_dst, decltype(tag)::reordered, n_tiles, stream);
+            }
+        });
+        return ok;
+    }
+}
+
+// Per-type max N for dense online-dequant Xe2 ESIMD XMX prefill (GGML_SYCL_DENSE_ESIMD_MAX_N=-1 auto).
+// Compact/LUT formats (IQ4_NL/IQ4_XS/IQ3_XXS/Q5_0) beat separate dequant+oneDNN up to wide N.
+// For Q8_0, online dequant wins on large weight matrices whose FP16 dequantized copy exceeds L2
+// (M*K >= 16M elements = 32 MiB FP16) up to N <= 192; smaller matrices stay in L2 where oneDNN wins.
+static int fg_dense_esimd_max_n(ggml_type src0_type, int64_t M, int64_t K, int env_max_n) {
+    if (env_max_n >= 0) {
+        return env_max_n;
+    }
+    switch (src0_type) {
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ3_XXS:
+            return 1024;
+        case GGML_TYPE_Q5_0:
+            return 512;
+        case GGML_TYPE_Q8_0:
+            return (M * K >= (16LL << 20)) ? 192 : 0;
+        default:
+            return 0;
+    }
+}
+
 bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
                                   int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                                   ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    // Online-dequant Xe2 ESIMD XMX path for dense MUL_MAT (reuses the compiled 1-expert grouped ESIMD kernels,
+    // avoiding full-matrix weight dequantization to FP16 + oneDNN).
+    static const int env_dense_max_n = ggml_sycl_get_env("GGML_SYCL_DENSE_ESIMD_MAX_N", -1);
+    const int dense_esimd_max_n = fg_dense_esimd_max_n(src0_type, M, K, env_dense_max_n);
+    if (dense_esimd_max_n > 0 && ggml_sycl_grouped_gemm_esimd_enabled() &&
+        g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F32 &&
+        ggml_sycl_xmx_gather_type_enabled(src0_type) &&
+        (src1_type == GGML_TYPE_F32 || src1_type == GGML_TYPE_F16 || src1_type == GGML_TYPE_BF16) &&
+        ggml_sycl_fused_dequant_gemm_type_ok(src0_type, K) &&
+        M > 0 && N > 0 && N <= dense_esimd_max_n && K >= 128 && ldd == M && (M % 32) == 0 &&
+        M <= INT32_MAX && N <= INT32_MAX && K <= INT32_MAX && ldd <= INT32_MAX) {
+        bool esimd_type_ok = false;
+        fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
+            esimd_type_ok = ggml_sycl_grouped_gemm_esimd_has<typename decltype(tag)::type>;
+        });
+        if (esimd_type_ok) {
+            const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src1_type, src1_prec), src0_type, src0_reordered);
+            if (combo >= 0) {
+                bool launched = false;
+                fg_visit_combo(combo, [&](auto s) {
+                    launched = fg_fused_esimd_run<decltype(s)>(src0_type, src0_reordered, src0, src1, src1_type, dst,
+                                                               M, N, K, ldd, pool, stream);
+                });
+                if (launched) {
+                    return true;
+                }
+            }
+        }
+    }
     // every BN columns dequantize A again, so wide N is left to the library GEMM.
     // src0_reordered: the persistent weight reorder may have been installed on this
     // tensor by an earlier small-batch mul_mat; the A stage then has to decode the
