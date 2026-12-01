@@ -20,15 +20,7 @@ static void convert_f16(const void * vx, const int64_t ib, const int iqs, dfloat
     v.y() = x[ib + iqs + 1];
 }
 
-#ifdef GGML_SYCL_DMMV_HAS_BF16
-static void convert_bf16(const void * vx, const int64_t ib, const int iqs, dfloat2 & v){
-    const sycl::ext::oneapi::bfloat16 *x = (const sycl::ext::oneapi::bfloat16 *)vx;
-
-    // automatic bfloat16 -> float type cast if dfloat == float
-    v.x() = x[ib + iqs + 0];
-    v.y() = x[ib + iqs + 1];
-}
-#endif
+// BF16 GEMV reads F32 activations directly via convert_mul_mat_vec_bf16_f32_sycl.
 
 static void convert_f32(const void * vx, const int64_t ib, const int iqs, dfloat2 & v){
     const float * x = (const float *) vx;
@@ -241,22 +233,68 @@ static void convert_mul_mat_vec_f16_sycl(const void *vx, const dfloat *y,
 }
 
 #ifdef GGML_SYCL_DMMV_HAS_BF16
-static void convert_mul_mat_vec_bf16_sycl(const void *vx, const dfloat *y,
-                                          float *dst, const int ncols,
-                                          const int nrows,
-                                          dpct::queue_ptr stream) {
-    // The qk=1 kernel iterates with stride 2*GGML_SYCL_DMMV_X, so ncols must be a
-    // multiple of that — not just GGML_SYCL_DMMV_X — to avoid out-of-bounds reads.
-    GGML_ASSERT(ncols % (2*GGML_SYCL_DMMV_X) == 0);
-    const int block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+template <bool VEC4>
+static void mul_mat_vec_bf16_f32(const void * __restrict__ vx, const float * __restrict__ y,
+                                 float * __restrict__ dst, const int ncols, const int nrows,
+                                 const sycl::nd_item<3> & item_ct1) {
+    const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
+    if (row >= nrows) {
+        return;
+    }
+
+    const int        lane  = item_ct1.get_local_id(2);
+    const uint16_t * x_row = (const uint16_t *) vx + (size_t) row * ncols;
+    float            tmp   = 0.0f;
+
+    if constexpr (VEC4) {
+        const int            nvec = ncols / 4;
+        const sycl::uint2 *  xv   = (const sycl::uint2 *) x_row;
+        const sycl::float4 * yv   = (const sycl::float4 *) y;
+        for (int i = lane; i < nvec; i += WARP_SIZE) {
+            const sycl::uint2  w  = xv[i];
+            const sycl::float4 a  = yv[i];
+            const float        w0 = sycl::bit_cast<float>((w.x() & 0xffffu) << 16);
+            const float        w1 = sycl::bit_cast<float>(w.x() & 0xffff0000u);
+            const float        w2 = sycl::bit_cast<float>((w.y() & 0xffffu) << 16);
+            const float        w3 = sycl::bit_cast<float>(w.y() & 0xffff0000u);
+            tmp += w0 * a.x() + w1 * a.y() + w2 * a.z() + w3 * a.w();
+        }
+    } else {
+        for (int i = lane; i < ncols; i += WARP_SIZE) {
+            const float w = sycl::bit_cast<float>((uint32_t) x_row[i] << 16);
+            tmp += w * y[i];
+        }
+    }
+
+#pragma unroll
+    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+        tmp += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), tmp, mask);
+    }
+
+    if (lane == 0) {
+        dst[row] = tmp;
+    }
+}
+
+static void convert_mul_mat_vec_bf16_f32_sycl(const void * vx, const float * y,
+                                              float * dst, const int ncols,
+                                              const int nrows,
+                                              dpct::queue_ptr stream) {
+    const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
     const sycl::range<3> block_nums(1, 1, block_num_y);
     const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
-    {
+    const bool           vec4_ok = (ncols % 4 == 0) && (((uintptr_t) vx % 8) == 0) && (((uintptr_t) y % 16) == 0);
+    if (vec4_ok) {
         stream->parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                dequantize_mul_mat_vec<1, 1, convert_bf16>(vx, y, dst, ncols,
-                                                           nrows, item_ct1);
+                mul_mat_vec_bf16_f32<true>(vx, y, dst, ncols, nrows, item_ct1);
+            });
+    } else {
+        stream->parallel_for(
+            sycl::nd_range<3>(block_nums * block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                mul_mat_vec_bf16_f32<false>(vx, y, dst, ncols, nrows, item_ct1);
             });
     }
 }
@@ -1955,8 +1993,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
         src0->type == GGML_TYPE_Q1_0 ||
         src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1 ||
         src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_Q5_1 ||
-        (src0->type == GGML_TYPE_Q8_0 && !q8_0_esimd) || src0->type == GGML_TYPE_F16 ||
-        src0->type == GGML_TYPE_BF16;
+        (src0->type == GGML_TYPE_Q8_0 && !q8_0_esimd) || src0->type == GGML_TYPE_F16;
 
     if (src1_convert_f16) {
         scope_op_debug_print scope_dbg_print(__func__, "/to_fp16_sycl", dst, /*num_src=*/2,
@@ -2096,7 +2133,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             break;
 #ifdef GGML_SYCL_DMMV_HAS_BF16
         case GGML_TYPE_BF16:
-            convert_mul_mat_vec_bf16_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
+            convert_mul_mat_vec_bf16_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
             break;
 #endif
         default:
