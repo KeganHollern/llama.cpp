@@ -5,19 +5,27 @@
 void ggml_sycl_ssm_conv(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_ssm_conv_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst, ggml_tensor * add, ggml_tensor * silu_dst);
 
-#define GGML_SYCL_CONV_WINDOW_MAX_SLOTS 8
+#define GGML_SYCL_CONV_WINDOW_MAX_SLOTS 16
 
-// Match the recurrent window, rollback cache copies, convolution and SiLU.
+// Match the recurrent window, rollback cache copies (CPY or SET_ROWS), convolution and epilogue.
 struct ggml_sycl_conv_window_match {
-    const ggml_tensor * concat   = nullptr;
-    ggml_tensor *       conv     = nullptr;
-    ggml_tensor *       add      = nullptr;
-    ggml_tensor *       silu     = nullptr;
-    int                 conv_idx = -1;
-    int                 last_idx = -1;  // the silu node: the last node the kernel writes
-    int                 n_slots  = 0;
+    const ggml_tensor * concat     = nullptr;
+    ggml_tensor *       conv       = nullptr;
+    ggml_tensor *       add        = nullptr;  // channel bias when apply_silu is true
+    ggml_tensor *       out        = nullptr;  // final output node written by the fused kernel
+    int                 conv_idx   = -1;
+    int                 last_idx   = -1;  // the last node the kernel writes
+    int                 n_slots    = 0;
     const ggml_tensor * cont[GGML_SYCL_CONV_WINDOW_MAX_SLOTS] = {};
     const ggml_tensor * cpy[GGML_SYCL_CONV_WINDOW_MAX_SLOTS]  = {};
+    // build_conv_state_store() rollback path (cparams.n_rs_seq > 0)
+    const ggml_tensor * arange     = nullptr;
+    const ggml_tensor * scale_rev  = nullptr;
+    const ggml_tensor * cast_rev   = nullptr;
+    const ggml_tensor * set_rows   = nullptr;
+    bool                apply_silu = false;
+    bool                residual_x = false;
+    float               out_scale  = 1.0f;
 };
 
 // Purely structural, so graph_optimize and the compute loop see the same answer.
