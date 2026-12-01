@@ -611,14 +611,14 @@ struct ggml_backend_sycl_context {
     }
 
 #ifdef GGML_SYCL_GRAPH
-    // Map from first node pointer to graph - allows multiple graphs per context when the
-    // computation is split across CPU/GPU (e.g. with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_sycl_graph>> sycl_graphs;
+    // Map from structural graph key (first node pointer + node count + compute node shapes) to
+    // cached SYCL graph, allowing speculative draft (n=1) and verify (n=k) graphs to coexist.
+    std::unordered_map<uint64_t, std::unique_ptr<ggml_sycl_graph>> sycl_graphs;
 
     int64_t last_graph_eviction_sweep = 0;
     std::optional<bool> graph_compatible;
 
-    ggml_sycl_graph * sycl_graph(const void * first_node_ptr) {
+    ggml_sycl_graph * sycl_graph(uint64_t key) {
         const int64_t time_now = ggml_time_us();
         const int64_t eviction_timeout_us = g_ggml_sycl_graph_eviction_timeout * 1'000'000LL;
 
@@ -634,9 +634,19 @@ struct ggml_backend_sycl_context {
             }
         }
 
-        auto it = sycl_graphs.find(first_node_ptr);
+        auto it = sycl_graphs.find(key);
         if (it == sycl_graphs.end()) {
-            it = sycl_graphs.emplace(first_node_ptr, std::make_unique<ggml_sycl_graph>()).first;
+            constexpr size_t max_cached_graphs = 512;
+            if (sycl_graphs.size() >= max_cached_graphs) {
+                auto oldest = sycl_graphs.begin();
+                for (auto cur = sycl_graphs.begin(); cur != sycl_graphs.end(); ++cur) {
+                    if (cur->second->last_used_time < oldest->second->last_used_time) {
+                        oldest = cur;
+                    }
+                }
+                sycl_graphs.erase(oldest);
+            }
+            it = sycl_graphs.emplace(key, std::make_unique<ggml_sycl_graph>()).first;
         }
         it->second->last_used_time = time_now;
         return it->second.get();
