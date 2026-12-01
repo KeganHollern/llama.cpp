@@ -6791,7 +6791,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         if (conv_window.concat != nullptr) {
             if (std::find(conv_window.cont, conv_window.cont + conv_window.n_slots, node) != conv_window.cont + conv_window.n_slots ||
-                std::find(conv_window.cpy, conv_window.cpy + conv_window.n_slots, node) != conv_window.cpy + conv_window.n_slots) {
+                std::find(conv_window.cpy, conv_window.cpy + conv_window.n_slots, node) != conv_window.cpy + conv_window.n_slots ||
+                node == conv_window.arange || node == conv_window.scale_rev ||
+                node == conv_window.cast_rev || node == conv_window.set_rows) {
                 continue;
             }
             if (node == conv_window.conv) {
@@ -6874,6 +6876,14 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
+        // Inkling clip(): MUL(x, scale) -> L2_NORM -> SCALE(threshold)
+        if (node->op == GGML_OP_MUL &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE }, {})) {
+            ggml_sycl_op_mul_l2_norm_scale_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+            i += 2;
+            continue;
+        }
+
         // Batch consecutive independent same-shape F32 L2_NORM siblings (the GDN q/k
         // norms) into one launch; sources are strided views of the fused qkv buffer, so
         // the scan skips the interleaved view nodes instead of breaking on them.
@@ -6881,6 +6891,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             const int l2_batch_skip = ggml_sycl_l2_norm_batch_fused(*sycl_ctx, cgraph, i);
             if (l2_batch_skip > 0) {
                 i += l2_batch_skip;
+                continue;
+            }
+            if (ggml_sycl_can_fuse(cgraph, i, { GGML_OP_L2_NORM, GGML_OP_SCALE }, {})) {
+                ggml_sycl_op_l2_norm_scale_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
+                i++;
                 continue;
             }
         }
@@ -7293,8 +7308,13 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             continue;
         }
         // Inputs and delayed cache writes must stay allocated until the fused kernel.
-        for (ggml_tensor * t : { match.concat->src[0], match.concat->src[1], match.cpy[0]->src[1] }) {
-            params->add_alloc_dep(params->user_data, t->view_src ? t->view_src : t, match.silu);
+        ggml_tensor * cache_dst = match.set_rows ? match.set_rows->src[2] : match.cpy[0]->src[1];
+        for (ggml_tensor * t : { match.concat->src[0], match.concat->src[1], cache_dst }) {
+            ggml_tensor * base = t;
+            while (base->view_src != nullptr) {
+                base = base->view_src;
+            }
+            params->add_alloc_dep(params->user_data, base, match.out);
         }
         i = match.last_idx;
     }
