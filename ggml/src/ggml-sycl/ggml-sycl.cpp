@@ -8134,31 +8134,24 @@ static ggml_backend_dev_t ggml_backend_sycl_reg_get_device(ggml_backend_reg_t re
 //   * ggml_backend_sycl_comm_allreduce_tensor - per-allreduce step
 //   * ggml_backend_sycl_comm_free             - tear-down
 //
-// For N=2 (dual-GPU), this is a degenerate ring allreduce with dual paths
-// chosen by tensor size:
+// For N=2 (dual-GPU), selects the fastest safe transport per tensor size:
 //
-//   * Small (nelem < 32K): FP32 direct memcpy + per-device ADD
-//     kernel. The kernel depends_on() its corresponding memcpy event
-//     so it doesn't read partial data. Both devices run in parallel.
+//   * Direct P2P fused kernel (same SYCL context + peer access supported +
+//     nelem <= GGML_SYCL_COMM_P2P_MAX_NELEM, default 65536):
+//     Unidirectional single-GPU fused load+add+store over peer USM
+//     (q1 barrier -> q0 kernel reads/writes both tensors -> q1 barrier).
+//     Zero host RAM traffic, zero temp buffers, zero host wait(), and
+//     acyclic cross-queue sync (avoids PCIe root-complex P2P contention).
 //
-//   * Large (nelem >= 32K): BF16-compressed. Each device compresses
-//     its FP32 partial to BF16 locally, cross-device memcpys
-//     to the peer (half the PCI bandwidth), where it is decompressed
-//     and added into the local FP32 partial. 6 SYCL submissions per
-//     allreduce (2 compress + 2 memcpy + 2 decompress-add) vs the
-//     4 for the small path, but the bandwidth saving > 6 GB/s PCIe x 2
-//     dominates for larger tensors.
+//   * Large / non-P2P path: double-buffered pinned host staging.
+//     Double-buffering eliminates the per-call e_h2d.wait() stall on the
+//     host thread when devices share a SYCL context. For FP32 tensors >= 32K
+//     elements, BF16 compression halves PCIe payload with vectorized packs.
 //
-// Storage: A persistent uint8_t buffer per device, sized to
-// 4 * nelem bytes. Both paths reinterpret the same bytes (small path
-// as nelem floats; large path as outbox + inbox = 2*nelem uint16_t
-// each, using the full 4*nelem byte budget either way). Single
-// alloc+free per device keeps the SYCL pool's strict-LIFO invariant
-// trivial.
-//
-// For non-(N=2 FP32 contiguous) cases, comm_init or comm_allreduce_tensor
-// returns null/false, causing the meta-backend to use its generic
-// butterfly all-reduce fallback.
+// Runtime controls:
+//   * GGML_SYCL_COMM_P2P           (default 1): enable direct P2P kernel
+//   * GGML_SYCL_COMM_P2P_MAX_NELEM (default 65536): max nelem for P2P kernel
+//   * GGML_SYCL_COMM_ASYNC_HOST    (default 1): double-buffered async host path
 // ==========================================================================
 
 struct ggml_backend_sycl_comm_context {
@@ -8170,63 +8163,94 @@ struct ggml_backend_sycl_comm_context {
     std::unique_ptr<ggml_sycl_pool_alloc<uint8_t>> buf1;
     int64_t buf_nelem = 0;
 
-    // pinned host staging per device context, reused across calls (queues are in-order)
-    uint8_t * host_out[2] = { nullptr, nullptr };
-    uint8_t * host_in[2]  = { nullptr, nullptr };  // only used by the 4-buffer path (separate SYCL contexts)
-    size_t    host_bytes  = 0;
+    // Double-buffered pinned host staging per device context.
+    uint8_t * host_out[2][2] = { { nullptr, nullptr }, { nullptr, nullptr } };
+    uint8_t * host_in[2]     = { nullptr, nullptr };  // only used by separate-context fallback
+    size_t    host_bytes     = 0;
+    int       host_slot      = 0;
+    sycl::event prev_h2d[2][2];
+    bool        prev_h2d_valid[2] = { false, false };
 
-    // SYCL_ENABLE_DEFAULT_CONTEXTS=1 sets comm_exchange_fast on Linux - PR #30956
+    // Direct GPU-to-GPU P2P support (same SYCL context + bidirectional peer access).
+    bool    p2p_enabled   = false;
+    int64_t p2p_max_nelem = 65536;
+    bool    async_host    = true;
+
+    // SYCL_ENABLE_DEFAULT_CONTEXTS=1 (or default on Linux oneAPI) sets comm_exchange_fast
     using exchange_fn_t = void (*)(ggml_backend_sycl_comm_context * comm, queue_ptr q0, queue_ptr q1,
                                    void * dst0, const void * src1, void * dst1, const void * src0,
                                    size_t nbytes);
-    exchange_fn_t comm_exchange = nullptr; // Moves same context check out of hot path; tests only once
+    exchange_fn_t comm_exchange = nullptr;
 
     void free_host() {
         for (int i = 0; i < 2; ++i) {
             const sycl::context sctx = ((ggml_backend_sycl_context *) backends[i]->context)->stream()->get_context();
-            if (host_out[i]) { sycl::free(host_out[i], sctx); host_out[i] = nullptr; }
-            if (host_in[i])  { sycl::free(host_in[i],  sctx); host_in[i]  = nullptr; }
+            for (int s = 0; s < 2; ++s) {
+                if (host_out[s][i]) { sycl::free(host_out[s][i], sctx); host_out[s][i] = nullptr; }
+            }
+            if (host_in[i]) { sycl::free(host_in[i], sctx); host_in[i] = nullptr; }
         }
         host_bytes = 0;
+        host_slot = 0;
+        prev_h2d_valid[0] = false;
+        prev_h2d_valid[1] = false;
     }
 };
 
-// dst0 <- src1 and dst1 <- src0 through pinned host memory.
+// dst0 <- src1 and dst1 <- src0 through double-buffered pinned host memory.
 static void ggml_sycl_comm_exchange_fast(ggml_backend_sycl_comm_context * comm, queue_ptr q0, queue_ptr q1,
                                          void * dst0, const void * src1, void * dst1, const void * src0,
                                          size_t nbytes) {
-
-    // Increases Linux tensor split prompt eval speeds on par with layer split speeds
-    // Reallocate host buffers if they are too small
     if (comm->host_bytes < nbytes) {
         q0->wait();
         q1->wait();
         comm->free_host();
-        comm->host_out[0] = sycl::malloc_host<uint8_t>(nbytes, q0->get_context());
-        comm->host_out[1] = sycl::malloc_host<uint8_t>(nbytes, q1->get_context());
-
-        GGML_ASSERT(comm->host_out[0] && comm->host_out[1]);
+        const int n_slots = comm->async_host ? 2 : 1;
+        for (int s = 0; s < n_slots; ++s) {
+            comm->host_out[s][0] = sycl::malloc_host<uint8_t>(nbytes, q0->get_context());
+            comm->host_out[s][1] = sycl::malloc_host<uint8_t>(nbytes, q1->get_context());
+            GGML_ASSERT(comm->host_out[s][0] && comm->host_out[s][1]);
+        }
         comm->host_bytes = nbytes;
     }
 
-    // Step 1: Concurrently copy from GPUs into host buffers (Asynchronous)
-    sycl::event e_d2h_0 = q0->memcpy(comm->host_out[0], src0, nbytes);
-    sycl::event e_d2h_1 = q1->memcpy(comm->host_out[1], src1, nbytes);
+    const int slot = comm->async_host ? comm->host_slot : 0;
+    if (comm->async_host && comm->prev_h2d_valid[slot]) {
+        // Ensure prior H2D reads from this slot completed before reusing it.
+        // Because slot alternates every call, this wait is already satisfied
+        // in the common case (a full transformer layer elapsed).
+        comm->prev_h2d[slot][0].wait();
+        comm->prev_h2d[slot][1].wait();
+        comm->prev_h2d_valid[slot] = false;
+    }
 
-    // Step 2: Asynchronous Barrier Interlocking (NO HOST BLOCKING), wait() causes MTP conflicts
-    q0->ext_oneapi_submit_barrier({e_d2h_1}); // q0 waits for q1's device-to-host copy
-    q1->ext_oneapi_submit_barrier({e_d2h_0}); // q1 waits for q0's device-to-host copy
+    uint8_t * h0 = comm->host_out[slot][0];
+    uint8_t * h1 = comm->host_out[slot][1];
+
+    // Step 1: Concurrently copy from GPUs into host buffers (Asynchronous)
+    sycl::event e_d2h_0 = q0->memcpy(h0, src0, nbytes);
+    sycl::event e_d2h_1 = q1->memcpy(h1, src1, nbytes);
+
+    // Step 2: Asynchronous Barrier Interlocking
+    q0->ext_oneapi_submit_barrier({e_d2h_1});
+    q1->ext_oneapi_submit_barrier({e_d2h_0});
 
     // Step 3: Cross-upload directly from the opposing host buffer.
-    sycl::event e_h2d_0 = q0->memcpy(dst0, comm->host_out[1], nbytes); // q0 pulls from host_out[1]
-    sycl::event e_h2d_1 = q1->memcpy(dst1, comm->host_out[0], nbytes); // q1 pulls from host_out[0]
+    sycl::event e_h2d_0 = q0->memcpy(dst0, h1, nbytes);
+    sycl::event e_h2d_1 = q1->memcpy(dst1, h0, nbytes);
 
-    // Step 4: Finalize the exchange before returning to host code
-    e_h2d_0.wait();
-    e_h2d_1.wait();
+    if (comm->async_host) {
+        comm->prev_h2d[slot][0]    = e_h2d_0;
+        comm->prev_h2d[slot][1]    = e_h2d_1;
+        comm->prev_h2d_valid[slot] = true;
+        comm->host_slot            = slot ^ 1;
+    } else {
+        e_h2d_0.wait();
+        e_h2d_1.wait();
+    }
 }
 
-// dst0 <- src1 and dst1 <- src0 through pinned host memory, with a single host wait
+// dst0 <- src1 and dst1 <- src0 through pinned host memory, with a single host wait (separate contexts)
 static void ggml_sycl_comm_exchange(ggml_backend_sycl_comm_context * comm, queue_ptr q0, queue_ptr q1,
                                     void * dst0, const void * src1, void * dst1, const void * src0,
                                     size_t nbytes) {
@@ -8234,20 +8258,20 @@ static void ggml_sycl_comm_exchange(ggml_backend_sycl_comm_context * comm, queue
         q0->wait();
         q1->wait();
         comm->free_host();
-        comm->host_out[0] = sycl::malloc_host<uint8_t>(nbytes, q0->get_context());
-        comm->host_in[0]  = sycl::malloc_host<uint8_t>(nbytes, q0->get_context());
-        comm->host_out[1] = sycl::malloc_host<uint8_t>(nbytes, q1->get_context());
-        comm->host_in[1]  = sycl::malloc_host<uint8_t>(nbytes, q1->get_context());
-        GGML_ASSERT(comm->host_out[0] && comm->host_in[0] && comm->host_out[1] && comm->host_in[1]);
+        comm->host_out[0][0] = sycl::malloc_host<uint8_t>(nbytes, q0->get_context());
+        comm->host_in[0]     = sycl::malloc_host<uint8_t>(nbytes, q0->get_context());
+        comm->host_out[0][1] = sycl::malloc_host<uint8_t>(nbytes, q1->get_context());
+        comm->host_in[1]     = sycl::malloc_host<uint8_t>(nbytes, q1->get_context());
+        GGML_ASSERT(comm->host_out[0][0] && comm->host_in[0] && comm->host_out[0][1] && comm->host_in[1]);
         comm->host_bytes = nbytes;
     }
 
-    sycl::event e0 = q0->memcpy(comm->host_out[0], src0, nbytes);
-    sycl::event e1 = q1->memcpy(comm->host_out[1], src1, nbytes);
+    sycl::event e0 = q0->memcpy(comm->host_out[0][0], src0, nbytes);
+    sycl::event e1 = q1->memcpy(comm->host_out[0][1], src1, nbytes);
     e0.wait();
     e1.wait();
-    std::memcpy(comm->host_in[0], comm->host_out[1], nbytes);
-    std::memcpy(comm->host_in[1], comm->host_out[0], nbytes);
+    std::memcpy(comm->host_in[0], comm->host_out[0][1], nbytes);
+    std::memcpy(comm->host_in[1], comm->host_out[0][0], nbytes);
     q0->memcpy(dst0, comm->host_in[0], nbytes);
     q1->memcpy(dst1, comm->host_in[1], nbytes);
 }
@@ -8272,13 +8296,38 @@ void * ggml_backend_sycl_comm_init(ggml_backend_t * backends, size_t n_backends)
     ctx->buf0 = std::make_unique<ggml_sycl_pool_alloc<uint8_t>>(sctx0->pool());
     ctx->buf1 = std::make_unique<ggml_sycl_pool_alloc<uint8_t>>(sctx1->pool());
 
+    ctx->async_host    = ggml_sycl_get_env("GGML_SYCL_COMM_ASYNC_HOST", 1) != 0;
+    ctx->p2p_max_nelem = std::max(0, ggml_sycl_get_env("GGML_SYCL_COMM_P2P_MAX_NELEM", 65536));
+    const bool want_p2p = ggml_sycl_get_env("GGML_SYCL_COMM_P2P", 1) != 0;
+
 #if defined(_WIN32) || defined(_WIN64) // Not supported on Windows
     ctx->comm_exchange = ggml_sycl_comm_exchange;
 #else
-    // SYCL_ENABLE_DEFAULT_CONTEXTS=1 sets comm_exchange_fast on Linux - PR #30956
-    ctx->comm_exchange = (sctx0->stream()->get_context() == sctx1->stream()->get_context())
-                       ? ggml_sycl_comm_exchange_fast
-                       : ggml_sycl_comm_exchange;
+    queue_ptr q0 = sctx0->stream();
+    queue_ptr q1 = sctx1->stream();
+    const bool same_ctx = (q0->get_context() == q1->get_context());
+    ctx->comm_exchange = same_ctx ? ggml_sycl_comm_exchange_fast : ggml_sycl_comm_exchange;
+
+    if (want_p2p && same_ctx && ctx->p2p_max_nelem > 0) {
+        try {
+            sycl::device d0 = q0->get_device();
+            sycl::device d1 = q1->get_device();
+            if (d0.get_backend() == sycl::backend::ext_oneapi_level_zero &&
+                d1.get_backend() == sycl::backend::ext_oneapi_level_zero &&
+                d0.ext_oneapi_can_access_peer(d1, sycl::ext::oneapi::peer_access::access_supported) &&
+                d1.ext_oneapi_can_access_peer(d0, sycl::ext::oneapi::peer_access::access_supported)) {
+                d0.ext_oneapi_enable_peer_access(d1);
+                d1.ext_oneapi_enable_peer_access(d0);
+                ctx->p2p_enabled = true;
+                GGML_LOG_INFO("%s: enabled direct SYCL P2P allreduce (max_nelem=%lld, async_host=%d)\n",
+                              __func__, (long long) ctx->p2p_max_nelem, (int) ctx->async_host);
+            }
+        } catch (const sycl::exception & e) {
+            GGML_LOG_WARN("%s: P2P peer access probe failed (%s), using host-staged exchange\n",
+                          __func__, e.what());
+            ctx->p2p_enabled = false;
+        }
+    }
 #endif
     return ctx;
 }
@@ -8318,9 +8367,6 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     if (n_backends != 2) {
         return false;
     }
-    // Accept F32 or F16 inputs natively (types must match). F16 takes the
-    // direct 2-byte memcpy + add path below; other types return false so the
-    // meta-backend uses its generic all-reduce.
     if (tensors[0]->type != tensors[1]->type) {
         return false;
     }
@@ -8345,6 +8391,69 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     queue_ptr q0 = ctx0->stream();
     queue_ptr q1 = ctx1->stream();
 
+    // Direct P2P unidirectional fused kernel path for latency-bound decode/verify tensors.
+    // q1 signals ready -> q0 reads both tensors, adds, writes both -> q1 waits on q0 kernel.
+    if (comm_ctx->p2p_enabled && nelem <= comm_ctx->p2p_max_nelem) {
+        sycl::event e1_ready = q1->ext_oneapi_submit_barrier();
+        q0->ext_oneapi_submit_barrier({e1_ready});
+
+        sycl::event e_done;
+        if (tensors[0]->type == GGML_TYPE_F32) {
+            float * out0 = (float *) tensors[0]->data;
+            float * out1 = (float *) tensors[1]->data;
+            const bool aligned4 = (nelem % 4 == 0) &&
+                                  (((uintptr_t) out0 & 15) == 0) &&
+                                  (((uintptr_t) out1 & 15) == 0);
+            if (aligned4) {
+                const size_t nvec = (size_t) (nelem / 4);
+                e_done = q0->parallel_for(sycl::range<1>(nvec), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    auto * v0 = reinterpret_cast<sycl::float4 *>(out0);
+                    auto * v1 = reinterpret_cast<sycl::float4 *>(out1);
+                    const sycl::float4 s = v0[i] + v1[i];
+                    v0[i] = s;
+                    v1[i] = s;
+                });
+            } else {
+                e_done = q0->parallel_for(sycl::range<1>((size_t) nelem), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    const float s = out0[i] + out1[i];
+                    out0[i] = s;
+                    out1[i] = s;
+                });
+            }
+        } else {
+            sycl::half * out0 = (sycl::half *) tensors[0]->data;
+            sycl::half * out1 = (sycl::half *) tensors[1]->data;
+            const bool aligned4 = (nelem % 4 == 0) &&
+                                  (((uintptr_t) out0 & 7) == 0) &&
+                                  (((uintptr_t) out1 & 7) == 0);
+            if (aligned4) {
+                const size_t nvec = (size_t) (nelem / 4);
+                e_done = q0->parallel_for(sycl::range<1>(nvec), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    auto * v0 = reinterpret_cast<sycl::half4 *>(out0);
+                    auto * v1 = reinterpret_cast<sycl::half4 *>(out1);
+                    const sycl::float4 a = v0[i].convert<float>();
+                    const sycl::float4 b = v1[i].convert<float>();
+                    const sycl::half4 s = (a + b).convert<sycl::half>();
+                    v0[i] = s;
+                    v1[i] = s;
+                });
+            } else {
+                e_done = q0->parallel_for(sycl::range<1>((size_t) nelem), [=](sycl::id<1> idx) {
+                    const size_t i = idx[0];
+                    const sycl::half s = (sycl::half) ((float) out0[i] + (float) out1[i]);
+                    out0[i] = s;
+                    out1[i] = s;
+                });
+            }
+        }
+
+        q1->ext_oneapi_submit_barrier({e_done});
+        return true;
+    }
+
     // Grow per-device byte buffers if needed (4 * nelem bytes each).
     if (comm_ctx->buf_nelem < nelem) {
         comm_ctx->buf0->realloc(nelem * 4);
@@ -8354,9 +8463,7 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     uint8_t * buf0 = comm_ctx->buf0->get();
     uint8_t * buf1 = comm_ctx->buf1->get();
 
-    // F16 native path: direct 2-byte cross-device copy + add, skipping the
-    // F32 round-trip the meta-backend fallback would force. The devices are in separate SYCL
-    // contexts (a raw peer-USM q->memcpy would be a silent no-op), so copies go through host memory.
+    // F16 native path: direct 2-byte cross-device copy + add.
     if (tensors[0]->type == GGML_TYPE_F16) {
         sycl::half * f16_out0 = (sycl::half *) tensors[0]->data;
         sycl::half * f16_out1 = (sycl::half *) tensors[1]->data;
@@ -8383,16 +8490,12 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
 
     // BF16 threshold: above this, the PCIe savings from halving the
     // cross-device bytes outweigh the 2 extra compress kernels.
-    // Below: stay on the FP32 fast path.  Threshold mirrors the CUDA
-    // NCCL allreduce pattern for n_backends=2.
     static constexpr int64_t BF16_THRESHOLD = 32768;
 
     if (nelem < BF16_THRESHOLD) {
-        // FP32 small path: 4 SYCL submissions per allreduce.
         float * tmp0 = (float *) buf0;
         float * tmp1 = (float *) buf1;
 
-        // separate SYCL contexts: a raw peer-USM q->memcpy is a silent no-op, so stage through host memory
         comm_ctx->comm_exchange(comm_ctx, q0, q1, tmp0, tensors[1]->data, tmp1, tensors[0]->data, nbytes);
 
         q0->submit([&](sycl::handler & h) {
@@ -8408,39 +8511,79 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
         return true;
     }
 
-    // BF16 large path: 6 SYCL submissions per allreduce, but the
-    // cross-device memcpy is HALF the bytes. Pure bit-shift
-    // conversion (no rounding) — matches ggml's truncating fp32->bf16.
+    // BF16 large path: vectorized 4-wide pack/unpack + double-buffered host exchange.
     uint16_t * outbox0 = (uint16_t *) buf0;
     uint16_t * inbox0  = outbox0 + nelem;
     uint16_t * outbox1 = (uint16_t *) buf1;
     uint16_t * inbox1  = outbox1 + nelem;
 
+    const bool aligned4 = (nelem % 4 == 0) &&
+                          (((uintptr_t) out0 & 15) == 0) &&
+                          (((uintptr_t) out1 & 15) == 0) &&
+                          (((uintptr_t) outbox0 & 7) == 0) &&
+                          (((uintptr_t) outbox1 & 7) == 0) &&
+                          (((uintptr_t) inbox0 & 7) == 0) &&
+                          (((uintptr_t) inbox1 & 7) == 0);
+
     // Phase A: compress each device's local partial in parallel.
-    q0->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
-        outbox0[i] = (uint16_t) (sycl::bit_cast<uint32_t>(out0[i]) >> 16);
-    });
+    if (aligned4) {
+        const size_t nvec = (size_t) (nelem / 4);
+        q0->parallel_for(sycl::range<1>(nvec), [=](sycl::id<1> idx) {
+            const size_t i = idx[0];
+            const sycl::uint4 u = sycl::bit_cast<sycl::uint4>(reinterpret_cast<const sycl::float4 *>(out0)[i]);
+            reinterpret_cast<sycl::ushort4 *>(outbox0)[i] = sycl::ushort4(
+                (uint16_t) (u.x() >> 16), (uint16_t) (u.y() >> 16),
+                (uint16_t) (u.z() >> 16), (uint16_t) (u.w() >> 16));
+        });
+        q1->parallel_for(sycl::range<1>(nvec), [=](sycl::id<1> idx) {
+            const size_t i = idx[0];
+            const sycl::uint4 u = sycl::bit_cast<sycl::uint4>(reinterpret_cast<const sycl::float4 *>(out1)[i]);
+            reinterpret_cast<sycl::ushort4 *>(outbox1)[i] = sycl::ushort4(
+                (uint16_t) (u.x() >> 16), (uint16_t) (u.y() >> 16),
+                (uint16_t) (u.z() >> 16), (uint16_t) (u.w() >> 16));
+        });
+    } else {
+        q0->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+            outbox0[i] = (uint16_t) (sycl::bit_cast<uint32_t>(out0[i]) >> 16);
+        });
+        q1->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+            outbox1[i] = (uint16_t) (sycl::bit_cast<uint32_t>(out1[i]) >> 16);
+        });
+    }
 
-    q1->parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
-        outbox1[i] = (uint16_t) (sycl::bit_cast<uint32_t>(out1[i]) >> 16);
-    });
-
-    // Phase B: exchange the compressed bytes (in-order queues keep this after the compress kernels).
+    // Phase B: exchange the compressed bytes.
     const size_t bf16_bytes = nelem * sizeof(uint16_t);
     comm_ctx->comm_exchange(comm_ctx, q0, q1, inbox0, outbox1, inbox1, outbox0, bf16_bytes);
 
     // Phase C: decompress + add into local FP32 partial.
-    q0->submit([&](sycl::handler & h) {
-        h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
-            out0[i] += sycl::bit_cast<float>(((uint32_t) inbox0[i]) << 16);
+    if (aligned4) {
+        const size_t nvec = (size_t) (nelem / 4);
+        q0->parallel_for(sycl::range<1>(nvec), [=](sycl::id<1> idx) {
+            const size_t i = idx[0];
+            const sycl::ushort4 b = reinterpret_cast<const sycl::ushort4 *>(inbox0)[i];
+            const sycl::uint4 u(((uint32_t) b.x()) << 16, ((uint32_t) b.y()) << 16,
+                                ((uint32_t) b.z()) << 16, ((uint32_t) b.w()) << 16);
+            reinterpret_cast<sycl::float4 *>(out0)[i] += sycl::bit_cast<sycl::float4>(u);
         });
-    });
-
-    q1->submit([&](sycl::handler & h) {
-        h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
-            out1[i] += sycl::bit_cast<float>(((uint32_t) inbox1[i]) << 16);
+        q1->parallel_for(sycl::range<1>(nvec), [=](sycl::id<1> idx) {
+            const size_t i = idx[0];
+            const sycl::ushort4 b = reinterpret_cast<const sycl::ushort4 *>(inbox1)[i];
+            const sycl::uint4 u(((uint32_t) b.x()) << 16, ((uint32_t) b.y()) << 16,
+                                ((uint32_t) b.z()) << 16, ((uint32_t) b.w()) << 16);
+            reinterpret_cast<sycl::float4 *>(out1)[i] += sycl::bit_cast<sycl::float4>(u);
         });
-    });
+    } else {
+        q0->submit([&](sycl::handler & h) {
+            h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+                out0[i] += sycl::bit_cast<float>(((uint32_t) inbox0[i]) << 16);
+            });
+        });
+        q1->submit([&](sycl::handler & h) {
+            h.parallel_for(sycl::range<1>(nelem), [=](sycl::id<1> i) {
+                out1[i] += sycl::bit_cast<float>(((uint32_t) inbox1[i]) << 16);
+            });
+        });
+    }
 
     return true;
 }
