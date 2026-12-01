@@ -404,6 +404,7 @@ template <> struct fg_block_traits<block_q3_K>    { static constexpr int qk = QK
 template <> struct fg_block_traits<block_q4_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q5_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q6_K>    { static constexpr int qk = QK_K; };
+template <> struct fg_block_traits<block_nvfp4>   { static constexpr int qk = QK_NVFP4; };
 
 // The A stages below are the dequantize_block_iq* kernels rewritten for one k step. There a
 // work-item handled one quarter (il) of one 32-wide sub-block (ib); here one lane produces the
@@ -687,6 +688,26 @@ static __dpct_inline__ void fg_decode_q6_K(const uint8_t * __restrict__ ql, cons
         const int   q0 = (((q[l] >> (4 * (r / 2))) & 0xF) | (((hb[l] >> (2 * r)) & 3) << 4)) - 32;
         const int   q1 = (((q[l + 1] >> (4 * (r / 2))) & 0xF) | (((hb[l + 1] >> (2 * r)) & 3) << 4)) - 32;
         a[j] = E::make(dl * q0, dl * q1);
+    }
+}
+
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_nvfp4 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    static_assert(QK_NVFP4 == 64 && QK_NVFP4_SUB == 16, "nvfp4 A stage assumes 4x16 sub-blocks");
+    const block_nvfp4 * blk  = xrow + kb / 2;
+    const int           sub0 = (kb % 2) * 2;
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        const int       sub = sub0 + s;
+        const float     d   = ggml_sycl_ue4m3_to_fp32(blk->d[sub]);
+        const uint8_t * q   = blk->qs + sub * (QK_NVFP4_SUB / 2);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t q0 = q[2 * j];
+            const uint8_t q1 = q[2 * j + 1];
+            a[8 * s + j]     = E::make(d * kvalues_mxfp4[q0 & 0xf], d * kvalues_mxfp4[q1 & 0xf]);
+            a[8 * s + j + 4] = E::make(d * kvalues_mxfp4[q0 >> 4],  d * kvalues_mxfp4[q1 >> 4]);
+        }
     }
 }
 
@@ -1100,6 +1121,7 @@ template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, 
         case GGML_TYPE_Q4_K:    return fg_visit_layout<block_q4_K>(reordered, f);
         case GGML_TYPE_Q5_K:    return fg_visit_layout<block_q5_K>(reordered, f);
         case GGML_TYPE_Q6_K:    return fg_visit_layout<block_q6_K>(reordered, f);
+        case GGML_TYPE_NVFP4:   return fg_visit_layout<block_nvfp4>(reordered, f);
         default:                return false;
     }
 }
