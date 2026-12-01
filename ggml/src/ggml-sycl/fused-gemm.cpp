@@ -407,10 +407,6 @@ template <> struct fg_block_traits<block_q6_K>    { static constexpr int qk = QK
 template <> struct fg_block_traits<block_nvfp4>   { static constexpr int qk = QK_NVFP4; };
 template <> struct fg_block_traits<block_q5_0>    { static constexpr int qk = QK5_0; };
 template <> struct fg_block_traits<block_q2_0>    { static constexpr int qk = QK2_0; };
-struct fg_block_bf16 {
-    ggml_bf16_t v[32];
-};
-static_assert(sizeof(fg_block_bf16) == 32 * sizeof(ggml_bf16_t), "unexpected fg_block_bf16 padding");
 template <> struct fg_block_traits<fg_block_bf16> { static constexpr int qk = 32; };
 
 // The A stages below are the dequantize_block_iq* kernels rewritten for one k step. There a
@@ -912,6 +908,32 @@ template <ggml_type type> struct fg_soa_iq4 {
         constexpr int groups = ggml_sycl_reordered::block_q_t<type>::traits::qk / QK4_NL;
         const int64_t g      = (int64_t) ib * groups + kb % groups;
         fg_decode_iq4<E>(x + 16 * g, ggml_sycl_reordered::iq4_group_scale<type>(x + nblocks * groups * 16, g), a);
+    }
+};
+
+template <> struct fg_soa<block_nvfp4> {
+    static constexpr bool supported = true;
+    // [qs (32B/blk)][d (4B/blk)]
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib, const int kb,
+                                      typename E::pair * a) {
+        static_assert(QK_NVFP4 == 64 && QK_NVFP4_SUB == 16, "nvfp4 SoA stage assumes 4x16 sub-blocks");
+        const int       sub0 = (kb % 2) * 2;
+        const uint8_t * d_b  = x + nblocks * (QK_NVFP4 / 2) + ib * 4;
+        const uint8_t * qs_b = x + ib * (QK_NVFP4 / 2);
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int       sub = sub0 + s;
+            const float     d   = ggml_sycl_ue4m3_to_fp32(d_b[sub]);
+            const uint8_t * q   = qs_b + sub * (QK_NVFP4_SUB / 2);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint8_t q0 = q[2 * j];
+                const uint8_t q1 = q[2 * j + 1];
+                a[8 * s + j]     = E::make(d * kvalues_mxfp4[q0 & 0xf], d * kvalues_mxfp4[q1 & 0xf]);
+                a[8 * s + j + 4] = E::make(d * kvalues_mxfp4[q0 >> 4],  d * kvalues_mxfp4[q1 >> 4]);
+            }
+        }
     }
 };
 
