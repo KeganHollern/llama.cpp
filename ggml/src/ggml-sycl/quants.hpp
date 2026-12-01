@@ -290,6 +290,28 @@ template <ggml_type type> inline float iq4_group_scale(const uint8_t * tail, con
     return block_t::group_scale(tail + g / groups * block_t::record_size, (int) (g % groups));
 }
 
+template <> struct block_q_t<GGML_TYPE_Q5_0> {
+    struct traits {
+        static constexpr uint32_t qk       = QK5_0; // 32
+        static constexpr uint32_t qi       = QI5_0; // 4
+        static constexpr uint32_t qr       = QR5_0; // 2
+        static constexpr uint32_t vdr_mmvq = 2;
+    };
+
+    // Reordered layout: [qs (16B/blk)][qh (4B/blk)][d (2B/blk)]
+    static constexpr std::pair<int, int> get_block_offset(const int block_index, const int /* nblocks */) {
+        return { block_index * (QK5_0 / 2), 0 };
+    }
+
+    static constexpr std::pair<int, int> get_d_offset(int nrows, int ncols, const int block_index) {
+        const int nblocks = nrows * (ncols / QK5_0);
+        return { nblocks * (QK5_0 / 2) + block_index * (int) sizeof(uint32_t),
+                 nblocks * (QK5_0 / 2 + (int) sizeof(uint32_t)) + block_index * (int) sizeof(ggml_half) };
+    }
+
+    static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; } // 1
+};
+
 template <> struct block_q_t<GGML_TYPE_Q8_0> {
     struct traits {
         static constexpr uint32_t qk       = QK8_0;      // 32

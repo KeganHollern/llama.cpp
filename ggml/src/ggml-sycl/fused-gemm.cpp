@@ -405,6 +405,8 @@ template <> struct fg_block_traits<block_q4_K>    { static constexpr int qk = QK
 template <> struct fg_block_traits<block_q5_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q6_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_nvfp4>   { static constexpr int qk = QK_NVFP4; };
+template <> struct fg_block_traits<block_q5_0>    { static constexpr int qk = QK5_0; };
+template <> struct fg_block_traits<block_q2_0>    { static constexpr int qk = QK2_0; };
 struct fg_block_bf16 {
     ggml_bf16_t v[32];
 };
@@ -697,6 +699,44 @@ static __dpct_inline__ void fg_decode_q6_K(const uint8_t * __restrict__ ql, cons
 }
 
 template <typename E>
+static __dpct_inline__ void fg_decode_q5_0(const uint8_t * __restrict__ qs, const uint32_t qh, const float d,
+                                           typename E::pair * a) {
+#pragma unroll
+    for (int j = 0; j < QK5_0 / 2; j += 2) {
+        const uint8_t q0   = qs[j];
+        const uint8_t q1   = qs[j + 1];
+        const int     x0_l = (int) ((q0 & 0xf) | (((qh >> (j +  0)) << 4) & 0x10)) - 16;
+        const int     x1_l = (int) ((q1 & 0xf) | (((qh >> (j +  1)) << 4) & 0x10)) - 16;
+        const int     x0_h = (int) ((q0 >>  4) | (((qh >> (j + 12))     ) & 0x10)) - 16;
+        const int     x1_h = (int) ((q1 >>  4) | (((qh >> (j + 13))     ) & 0x10)) - 16;
+        a[j / 2]     = E::make(d * x0_l, d * x1_l);
+        a[j / 2 + 8] = E::make(d * x0_h, d * x1_h);
+    }
+}
+
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_q5_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    const block_q5_0 blk = xrow[kb];
+    uint32_t qh;
+    memcpy(&qh, blk.qh, sizeof(qh));
+    fg_decode_q5_0<E>(blk.qs, qh, (float) blk.d, a);
+}
+
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_q2_0 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    static_assert(QK2_0 == 64, "the q2_0 A stage assumes 2x32 half-blocks");
+    const block_q2_0 * blk = xrow + kb / 2;
+    const uint8_t *    qs  = blk->qs + (kb % 2) * 8;
+    const float        d   = (float) blk->d;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t q = qs[j];
+        a[2 * j + 0] = E::make(d * ((int) ((q >> 0) & 3) - 1), d * ((int) ((q >> 2) & 3) - 1));
+        a[2 * j + 1] = E::make(d * ((int) ((q >> 4) & 3) - 1), d * ((int) ((q >> 6) & 3) - 1));
+    }
+}
+
+template <typename E>
 static __dpct_inline__ void fg_stage_a(const block_nvfp4 * __restrict__ xrow, const int kb, typename E::pair * a) {
     static_assert(QK_NVFP4 == 64 && QK_NVFP4_SUB == 16, "nvfp4 A stage assumes 4x16 sub-blocks");
     const block_nvfp4 * blk  = xrow + kb / 2;
@@ -872,6 +912,19 @@ template <ggml_type type> struct fg_soa_iq4 {
         constexpr int groups = ggml_sycl_reordered::block_q_t<type>::traits::qk / QK4_NL;
         const int64_t g      = (int64_t) ib * groups + kb % groups;
         fg_decode_iq4<E>(x + 16 * g, ggml_sycl_reordered::iq4_group_scale<type>(x + nblocks * groups * 16, g), a);
+    }
+};
+
+template <> struct fg_soa<block_q5_0> {
+    static constexpr bool supported = true;
+    // [qs (16B/blk)][qh (4B/blk)][d (2B/blk)]
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib, const int /* kb */,
+                                      typename E::pair * a) {
+        const uint8_t * qs = x + ib * (QK5_0 / 2);
+        const uint32_t  qh = reinterpret_cast<const uint32_t *>(x + nblocks * (QK5_0 / 2))[ib];
+        const float     d  = (float) reinterpret_cast<const ggml_half *>(x + nblocks * (QK5_0 / 2 + sizeof(uint32_t)))[ib];
+        fg_decode_q5_0<E>(qs, qh, d, a);
     }
 };
 
@@ -1212,6 +1265,8 @@ template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, 
         case GGML_TYPE_Q6_K:    return fg_visit_layout<block_q6_K>(reordered, f);
         case GGML_TYPE_NVFP4:   return fg_visit_layout<block_nvfp4>(reordered, f);
         case GGML_TYPE_BF16:    return fg_visit_layout<fg_block_bf16>(reordered, f);
+        case GGML_TYPE_Q5_0:    return fg_visit_layout<block_q5_0>(reordered, f);
+        case GGML_TYPE_Q2_0:    return fg_visit_layout<block_q2_0>(reordered, f);
         default:                return false;
     }
 }

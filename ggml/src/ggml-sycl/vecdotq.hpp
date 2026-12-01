@@ -1250,6 +1250,33 @@ vec_dot_q5_0_q8_1(const void *__restrict__ vbq,
     return vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ>(vl, vh, u, bq5_0->d, bq8_1->ds);
 }
 
+template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q5_0> {
+    static constexpr ggml_type gtype = GGML_TYPE_Q5_0;
+
+    using q5_0_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q5_0>;
+    using q5_0_traits = typename q5_0_block::traits;
+
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        static_assert(q5_0_traits::vdr_mmvq == VDR_Q5_0_Q8_1_MMVQ, "vdr mismatch for Q5_0 reorder");
+        const uint8_t * base = static_cast<const uint8_t *>(vbq);
+
+        const sycl::int2 vl2 = *reinterpret_cast<const sycl::int2 *>(base + ibx_offset.first + sizeof(int) * iqs);
+        const uint32_t   qh  = *reinterpret_cast<const uint32_t *>(base + d_offset.first);
+        const float      d5  = static_cast<float>(*reinterpret_cast<const ggml_half *>(base + d_offset.second));
+
+        const sycl::int2 u_lo = *reinterpret_cast<const sycl::int2 *>(q8_1_quant_ptr + sizeof(int) * iqs);
+        const sycl::int2 u_hi = *reinterpret_cast<const sycl::int2 *>(q8_1_quant_ptr + sizeof(int) * (iqs + QI5_0));
+
+        const int vl[2] = { vl2.x(), vl2.y() };
+        const int vh[2] = { (int) (qh >> (4 * (iqs + 0))), (int) (qh >> (4 * (iqs + 1))) };
+        const int u[4]  = { u_lo.x(), u_hi.x(), u_lo.y(), u_hi.y() };
+
+        return vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ>(vl, vh, u, d5, *q8_1_ds);
+    }
+};
+
 static __dpct_inline__ float
 vec_dot_q5_1_q8_1(const void *__restrict__ vbq,
                   const block_q8_1 *__restrict__ bq8_1, const int &iqs) {
