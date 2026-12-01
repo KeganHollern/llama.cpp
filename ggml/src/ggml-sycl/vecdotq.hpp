@@ -1726,26 +1726,26 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_XXS> {
                                      const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
 #if DPCT_COMPATIBILITY_TEMP >= MIN_CC_DP4A && QK_K == 256
-        const uint8_t * base = static_cast<const uint8_t *>(vbq);
-        const uint8_t * qs   = base + ibx_offset.first;
-        const uint8_t * q3   = qs + 8 * iqs;
-        const uint16_t * gas = reinterpret_cast<const uint16_t *>(qs + QK_K / 4) + 2 * iqs;
-        const int8_t * q8    = q8_1_quant_ptr + iqs * QK8_1;
-        uint32_t aux32       = gas[0] | (gas[1] << 16);
+        const uint8_t *  base   = static_cast<const uint8_t *>(vbq);
+        const uint8_t *  qs     = base + ibx_offset.first;
+        const sycl::uint2 q3_v  = *reinterpret_cast<const sycl::uint2 *>(qs + 8 * iqs);
+        uint32_t         aux32  = *reinterpret_cast<const uint32_t *>(qs + QK_K / 4 + 4 * iqs);
+        const int *      u      = reinterpret_cast<const int *>(q8_1_quant_ptr + iqs * QK8_1);
+        const uint32_t   q3_w[2] = { q3_v.x(), q3_v.y() };
 
         int sumi = 0;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint32_t grid1 = iq3xxs_grid[q3[2*l+0]];
-            const uint32_t grid2 = iq3xxs_grid[q3[2*l+1]];
+            const uint32_t w     = q3_w[l >> 1] >> (16 * (l & 1));
+            const uint32_t grid1 = iq3xxs_grid[w & 0xffu];
+            const uint32_t grid2 = iq3xxs_grid[(w >> 8) & 0xffu];
             const uint32_t sign_bits = iq_sign_bits(aux32);
             const uint32_t signs0 = iq_sign_mask(sign_bits);
             const uint32_t signs1 = iq_sign_mask(sign_bits >> 4);
             const int grid_l = (grid1 ^ signs0) + (signs0 & 0x01010101);
             const int grid_h = (grid2 ^ signs1) + (signs1 & 0x01010101);
-            sumi = dpct::dp4a(grid_l, *((const int *) q8 + 0), sumi);
-            sumi = dpct::dp4a(grid_h, *((const int *) q8 + 1), sumi);
-            q8 += 8;
+            sumi = dpct::dp4a(grid_l, u[2 * l + 0], sumi);
+            sumi = dpct::dp4a(grid_h, u[2 * l + 1], sumi);
             aux32 >>= 7;
         }
 
