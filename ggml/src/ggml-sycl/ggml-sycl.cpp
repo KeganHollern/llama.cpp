@@ -5814,10 +5814,15 @@ static bool ggml_sycl_mul_mat_id_mmvq_eligible(
 }
 
 // returns true when ggml_sycl_mul_mat_id takes the fused MMVQ path
+static bool ggml_sycl_mul_mat_id_bf16_mv_ok(const ggml_tensor * src0) {
+    return src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0) &&
+           ((uintptr_t) src0->data % 8) == 0 && (src0->nb[2] % 8) == 0;
+}
+
 static bool ggml_sycl_mul_mat_id_should_use_mmvq(const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     return ggml_sycl_mul_mat_id_mmvq_eligible(src0, dst->src[1], dst->src[2], dst) &&
-           ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
+           (ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type) || ggml_sycl_mul_mat_id_bf16_mv_ok(src0));
 }
 
 static ggml_sycl_scale_args ggml_sycl_make_mul_mat_id_scale_args(const ggml_tensor * dst) {
@@ -5842,6 +5847,15 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     ggml_sycl_scale_args scale)
 {
     if (!ggml_sycl_mul_mat_id_should_use_mmvq(dst)) return false;
+
+    if (src0->type == GGML_TYPE_BF16) {
+        const size_t src1_row_stride = (src1->ne[1] == 1) ? 0 : src1->nb[1];
+        ggml_sycl_mul_mat_vec_bf16_id(
+            src0->data, (const float *) src1->data, (const int32_t *) ids->data,
+            (float *) dst->data, (int) src1->ne[0], (int) src0->ne[1], (int) ids->ne[0],
+            src0->nb[2], dst->nb[1], src1_row_stride, ctx.stream(), scale);
+        return true;
+    }
 
     const int64_t ne10 = src1->ne[0];
     const int64_t ne11 = src1->ne[1];
@@ -7269,6 +7283,9 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
     }
     const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
     if (ggml_sycl_mul_mat_id_mmvq_eligible(src0, src1, ids, dst)) {
+        if (ggml_sycl_mul_mat_id_bf16_mv_ok(src0)) {
+            return false;
+        }
         return reordered ? !ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type) :
                            !ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
     }
