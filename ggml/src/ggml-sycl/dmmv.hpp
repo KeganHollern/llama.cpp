@@ -16,6 +16,19 @@
 #include "common.hpp"
 
 
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_reorder_esimd(
+    const void * vx_base, const float * y_base, const int32_t * ids_dev,
+    float * dst_base, int ncols, int nrows, int n_experts_used,
+    size_t expert_weight_stride, size_t dst_row_stride, size_t src1_row_stride,
+    dpct::queue_ptr stream, ggml_sycl_scale_args scale = {});
+
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_glu_reorder_esimd(
+    enum ggml_glu_op glu_op, const void * vgate_base, const void * vup_base,
+    const float * y_base, const int32_t * ids_dev, float * dst_base,
+    int ncols, int nrows_weight, int n_ff, bool split_gate_up, bool swapped,
+    int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
+    size_t src1_row_stride, dpct::queue_ptr stream);
+
 void ggml_sycl_op_dequantize_mul_mat_vec(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
