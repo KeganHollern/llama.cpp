@@ -4399,6 +4399,122 @@ static void ggml_sycl_mul_mat_batched_sycl(ggml_backend_sycl_context & ctx, cons
     std::exit(1);
 }
 
+static bool can_use_mul_mat_batched_f32(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (src1->ne[2] * src1->ne[3] <= 1) {
+        return false;
+    }
+    if (src0->nb[0] != sizeof(float) || src1->nb[0] != sizeof(float)) {
+        return false;
+    }
+    if (src0->nb[1] % sizeof(float) != 0 || src1->nb[1] % sizeof(float) != 0 ||
+        src0->nb[2] % sizeof(float) != 0 || src0->nb[3] % sizeof(float) != 0 ||
+        src1->nb[2] % sizeof(float) != 0 || src1->nb[3] % sizeof(float) != 0) {
+        return false;
+    }
+    if (src0->nb[1] < (size_t) src0->ne[0] * sizeof(float) ||
+        src1->nb[1] < (size_t) src1->ne[0] * sizeof(float)) {
+        return false;
+    }
+    if (src0->ne[0] <= 0 || src0->ne[1] <= 0 || src1->ne[1] <= 0) {
+        return false;
+    }
+    return true;
+}
+
+static void ggml_sycl_mul_mat_batched_f32(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                          const ggml_tensor * src1, ggml_tensor * dst) try {
+    GGML_TENSOR_BINARY_OP_LOCALS
+    GGML_ASSERT(ne12 % ne02 == 0);
+    GGML_ASSERT(ne13 % ne03 == 0);
+    GGML_ASSERT(ne10 == ne00);
+    GGML_ASSERT(ne0 == ne01 && ne1 == ne11);
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    queue_ptr queue = ctx.stream();
+
+    const float * src0_f = static_cast<const float *>(src0->data);
+    const float * src1_f = static_cast<const float *>(src1->data);
+    float *       dst_f  = static_cast<float *>(dst->data);
+
+    const float alpha = 1.0f;
+    const float beta  = 0.0f;
+
+    const int64_t lda  = nb01 / sizeof(float);
+    const int64_t ldb  = nb11 / sizeof(float);
+    const int64_t ldc  = ne0;
+    const int64_t r2   = ne12 / ne02;
+    const int64_t r3   = ne13 / ne03;
+    const int64_t ne23 = ne12 * ne13;
+
+    // Broadcast of a single src0 matrix over contiguous src1 batches collapses into one 2D SGEMM.
+    const bool b_flat_2d = nb11 == (size_t) ne10 * sizeof(float) &&
+                           nb12 == (size_t) ne11 * nb11 &&
+                           (ne13 == 1 || nb13 == (size_t) ne12 * nb12);
+    if (ne02 == 1 && ne03 == 1 && b_flat_2d && ne11 * ne23 <= INT32_MAX) {
+        SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm(
+            *queue, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+            (int) ne01, (int) (ne11 * ne23), (int) ne10, &alpha,
+            src0_f, dpct::library_data_t::real_float, (int) lda,
+            src1_f, dpct::library_data_t::real_float, (int) ldb, &beta,
+            dst_f, dpct::library_data_t::real_float, (int) ldc,
+            dpct::library_data_t::real_float)));
+        return;
+    }
+
+    const bool a_strided_ok = (ne02 == 1 && ne03 == 1) || ne03 == 1 || ne02 == 1 || nb03 == (size_t) ne02 * nb02;
+    const bool b_strided_ok = ne13 == 1 || ne12 == 1 || nb13 == (size_t) ne12 * nb12;
+    if (a_strided_ok && b_strided_ok && ((r2 == 1 && r3 == 1) || (ne02 == 1 && ne03 == 1))) {
+        const long long sma = (ne02 == 1 && ne03 == 1) ? 0LL : (long long) ((ne02 == 1 ? nb03 : nb02) / sizeof(float));
+        const long long smb = (long long) ((ne12 == 1 ? nb13 : nb12) / sizeof(float));
+        const long long smc = (long long) (ne1 * ne0);
+        SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm_batch(
+            *queue, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+            (int) ne01, (int) ne11, (int) ne10, &alpha,
+            src0_f, dpct::library_data_t::real_float, (int) lda, sma,
+            src1_f, dpct::library_data_t::real_float, (int) ldb, smb, &beta,
+            dst_f, dpct::library_data_t::real_float, (int) ldc, smc,
+            (int) ne23, dpct::library_data_t::real_float)));
+        return;
+    }
+
+    // General broadcast / strided dim-3 fallback: fill pointer arrays on device and run one pointer-array gemm_batch.
+    ggml_sycl_pool_alloc<const void *>         ptrs_src(ctx.pool(), 2 * ne23);
+    ggml_sycl_pool_alloc<void *>               ptrs_dst(ctx.pool(), ne23);
+    ggml_sycl_pool_alloc<matrix_info_t<float>> matrix_info(ctx.host_pool(), 1);
+
+    const void ** ptrs_a = ptrs_src.get();
+    const void ** ptrs_b = ptrs_src.get() + ne23;
+    void **       ptrs_c = ptrs_dst.get();
+    const size_t  s_nb02 = nb02, s_nb03 = nb03, s_nb12 = nb12, s_nb13 = nb13, s_nb2 = nb2, s_nb3 = nb3;
+    queue->parallel_for(sycl::range<1>((size_t) ne23), [=](sycl::id<1> id) {
+        const int64_t idx = (int64_t) id[0];
+        const int64_t i13 = idx / ne12;
+        const int64_t i12 = idx - i13 * ne12;
+        const int64_t i03 = i13 / r3;
+        const int64_t i02 = i12 / r2;
+        ptrs_a[idx] = (const char *) src0_f + i02 * s_nb02 + i03 * s_nb03;
+        ptrs_b[idx] = (const char *) src1_f + i12 * s_nb12 + i13 * s_nb13;
+        ptrs_c[idx] = (char *) dst_f + i12 * s_nb2 + i13 * s_nb3;
+    });
+
+    SYCL_CHECK(CHECK_TRY_ERROR(dpct::gemm_batch(
+        *queue, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans,
+        (int) ne01, (int) ne11, (int) ne10, &alpha,
+        ptrs_a, dpct::library_data_t::real_float, (int) lda,
+        ptrs_b, dpct::library_data_t::real_float, (int) ldb, &beta,
+        ptrs_c, dpct::library_data_t::real_float, (int) ldc,
+        (int) ne23, dpct::library_data_t::real_float, matrix_info.get())));
+} catch (const sycl::exception & exc) {
+    std::cerr << exc.what() << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
+    std::exit(1);
+}
+
 enum class mul_mat_algo {
     DMMV         = 0,
     MMVQ         = 1,
@@ -5314,6 +5430,8 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
         // KQ + KQV multi-batch
         ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
+    } else if (!split && can_use_mul_mat_batched_f32(src0, src1, dst)) {
+        ggml_sycl_mul_mat_batched_f32(ctx, src0, src1, dst);
     } else if (use_dequantize_mul_mat_vec) {
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
@@ -7104,6 +7222,9 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
         if (!ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
             return false;
         }
+    }
+    if (can_use_mul_mat_batched_f32(src0, src1, dst)) {
+        return false;
     }
 
     // ggml_sycl_op_mul_mat_sycl() is the last resort of the dispatch and the only user of oneDNN.
