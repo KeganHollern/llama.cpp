@@ -5413,6 +5413,8 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
 
     if (reorder_qw(src0, ctx->stream())) {
         extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
+        // Drain one-time reorder BCS memcpy + async_free before any cross-device P2P barrier.
+        ctx->stream()->wait();
     }
 }
 
@@ -5453,6 +5455,8 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     }
     if (reorder_qw(src0, ctx->stream())) {
         extra->optimized_feature.reorder = true;
+        // Drain one-time reorder BCS memcpy + async_free before any cross-device P2P barrier.
+        ctx->stream()->wait();
     }
 }
 
@@ -8976,6 +8980,7 @@ struct ggml_backend_sycl_comm_context {
     bool    p2p_enabled   = false;
     int64_t p2p_max_nelem = 65536;
     bool    async_host    = true;
+    int     last_path     = 0; // 0=none, 1=p2p, 2=host
 
     // SYCL_ENABLE_DEFAULT_CONTEXTS=1 (or default on Linux oneAPI) sets comm_exchange_fast
     using exchange_fn_t = void (*)(ggml_backend_sycl_comm_context * comm, queue_ptr q0, queue_ptr q1,
@@ -9195,8 +9200,18 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     // Direct P2P unidirectional fused kernel path for latency-bound decode/verify tensors.
     // q1 signals ready -> q0 reads both tensors, adds, writes both -> q1 waits on q0 kernel.
     if (comm_ctx->p2p_enabled && nelem <= comm_ctx->p2p_max_nelem) {
-        sycl::event e1_ready = q1->ext_oneapi_submit_barrier();
-        q0->ext_oneapi_submit_barrier({e1_ready});
+        // Drain both queues on host -> P2P transitions to avoid Level Zero v2 cross-engine
+        // (BCS memcpy barrier vs CCS kernel barrier) deadlocks on mixed prefill graphs.
+        const bool from_host = (comm_ctx->last_path == 2);
+        if (from_host) {
+            q0->wait();
+            q1->wait();
+            comm_ctx->prev_h2d_valid[0] = false;
+            comm_ctx->prev_h2d_valid[1] = false;
+        } else {
+            sycl::event e1_ready = q1->ext_oneapi_submit_barrier();
+            q0->ext_oneapi_submit_barrier({e1_ready});
+        }
 
         sycl::event e_done;
         if (tensors[0]->type == GGML_TYPE_F32) {
@@ -9251,12 +9266,27 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
             }
         }
 
-        q1->ext_oneapi_submit_barrier({e_done});
+        if (from_host) {
+            e_done.wait();
+        } else {
+            q1->ext_oneapi_submit_barrier({e_done});
+        }
+        comm_ctx->last_path = 1;
         return true;
     }
 
+    if (comm_ctx->last_path == 1) {
+        q0->wait();
+        q1->wait();
+    }
+    comm_ctx->last_path = 2;
+
     // Grow per-device byte buffers if needed (4 * nelem bytes each).
     if (comm_ctx->buf_nelem < nelem) {
+        q0->wait();
+        q1->wait();
+        comm_ctx->prev_h2d_valid[0] = false;
+        comm_ctx->prev_h2d_valid[1] = false;
         comm_ctx->buf0->realloc(nelem * 4);
         comm_ctx->buf1->realloc(nelem * 4);
         comm_ctx->buf_nelem = nelem;
