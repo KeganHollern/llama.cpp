@@ -333,6 +333,27 @@ template <> struct block_q_t<GGML_TYPE_Q8_0> {
     static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; }  // 1
 };
 
+template <> struct block_q_t<GGML_TYPE_NVFP4> {
+    struct traits {
+        static constexpr uint32_t qk       = QK_NVFP4; // 64
+        static constexpr uint32_t qi       = QI_NVFP4; // 8
+        static constexpr uint32_t qr       = QR_NVFP4; // 2
+        static constexpr uint32_t vdr_mmvq = 4;
+    };
+
+    // NVFP4 reorder layout: [qs (32B/blk)][d (4B/blk)]
+    static constexpr std::pair<int, int> get_block_offset(const int block_index, const int /* nblocks */) {
+        return { block_index * (QK_NVFP4 / 2), 0 };
+    }
+
+    static constexpr std::pair<int, int> get_d_offset(int nrows, int ncols, const int block_index) {
+        const int nblocks = nrows * (ncols / QK_NVFP4);
+        return { nblocks * (QK_NVFP4 / 2) + block_index * (QK_NVFP4 / QK_NVFP4_SUB), 0 };
+    }
+
+    static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; } // 2
+};
+
 template <> struct block_q_t<GGML_TYPE_MXFP4> {
     struct traits {
         static constexpr uint32_t qk       = QK_MXFP4;  // 32

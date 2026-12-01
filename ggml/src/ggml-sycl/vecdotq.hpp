@@ -1229,6 +1229,46 @@ static __dpct_inline__ float vec_dot_nvfp4_q8_1(const void * __restrict__ vbq,
     return sum;
 }
 
+template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_NVFP4> {
+    static constexpr ggml_type gtype = GGML_TYPE_NVFP4;
+
+    using nvfp4_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_NVFP4>;
+    using nvfp4_traits = typename nvfp4_block::traits;
+
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        static_assert(nvfp4_traits::vdr_mmvq == VDR_NVFP4_Q8_1_MMVQ, "vdr mismatch for NVFP4 reorder");
+        const uint8_t * base = static_cast<const uint8_t *>(vbq);
+
+        // iqs is 0 or 4: 16 contiguous qs bytes (2 x 16-element sub-blocks) -> one aligned 16B load.
+        const sycl::int4 q4 = *reinterpret_cast<const sycl::int4 *>(base + ibx_offset.first + sizeof(int) * iqs);
+        const uint8_t *  dp = base + d_offset.first + (iqs >> 1);
+        const int        b8 = iqs >> 2; // 0 or 1 (matches one 32-element q8_1 block)
+
+        const sycl::int4 u0 = *reinterpret_cast<const sycl::int4 *>(q8_1_quant_ptr + b8 * QK8_1);
+        const sycl::int4 u1 = *reinterpret_cast<const sycl::int4 *>(q8_1_quant_ptr + b8 * QK8_1 + 16);
+        const float      d8 = static_cast<float>(q8_1_ds[b8][0]);
+
+        const sycl::int2 v0 = get_int_from_mxfp4(q4.x());
+        const sycl::int2 v1 = get_int_from_mxfp4(q4.y());
+        int sumi0 = ggml_sycl_dp4a(v0.x(), u0.x(), 0);
+        sumi0     = ggml_sycl_dp4a(v1.x(), u0.y(), sumi0);
+        sumi0     = ggml_sycl_dp4a(v0.y(), u0.z(), sumi0);
+        sumi0     = ggml_sycl_dp4a(v1.y(), u0.w(), sumi0);
+
+        const sycl::int2 v2 = get_int_from_mxfp4(q4.z());
+        const sycl::int2 v3 = get_int_from_mxfp4(q4.w());
+        int sumi1 = ggml_sycl_dp4a(v2.x(), u1.x(), 0);
+        sumi1     = ggml_sycl_dp4a(v3.x(), u1.y(), sumi1);
+        sumi1     = ggml_sycl_dp4a(v2.y(), u1.z(), sumi1);
+        sumi1     = ggml_sycl_dp4a(v3.y(), u1.w(), sumi1);
+
+        return d8 * (ggml_sycl_ue4m3_to_fp32(dp[0]) * float(sumi0) +
+                     ggml_sycl_ue4m3_to_fp32(dp[1]) * float(sumi1));
+    }
+};
+
 static __dpct_inline__ float
 vec_dot_q5_0_q8_1(const void *__restrict__ vbq,
                   const block_q8_1 *__restrict__ bq8_1, const int &iqs) {

@@ -848,7 +848,8 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
             case GGML_TYPE_IQ3_S:
             case GGML_TYPE_IQ4_NL:
             case GGML_TYPE_IQ4_XS:
-            case GGML_TYPE_MXFP4:{
+            case GGML_TYPE_MXFP4:
+            case GGML_TYPE_NVFP4:{
                 ggml_tensor_extra_gpu * extra = new ggml_tensor_extra_gpu{};
                 tensor->extra                 = extra;
                 ctx->tensor_extras.push_back(extra);
@@ -5208,6 +5209,17 @@ static bool reorder_qw_planar_moe(const char * name, uint8_t * data_device, size
     return true;
 }
 
+static bool reorder_qw_nvfp4_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
+    return reorder_qw_planar_moe<block_nvfp4>(__func__, data_device, expert_bytes, n_expert,
+        offsetof(block_nvfp4, qs), QK_NVFP4 / 2,
+        [](const block_nvfp4 & x, int64_t ib, uint8_t * tail, int64_t) {
+            uint8_t * d = tail + (size_t) ib * (QK_NVFP4 / QK_NVFP4_SUB);
+            for (int j = 0; j < QK_NVFP4 / QK_NVFP4_SUB; ++j) {
+                d[j] = x.d[j];
+            }
+        }, stream);
+}
+
 static bool reorder_qw_q5_0_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
     return reorder_qw_planar_moe<block_q5_0>(__func__, data_device, expert_bytes, n_expert,
         offsetof(block_q5_0, qs), QK5_0 / 2,
@@ -5300,6 +5312,8 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
                 return reorder_qw_q6_k_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_MXFP4:
                 return reorder_qw_mxfp4_moe(data_device, src0->nb[2], src0->ne[2], stream);
+            case GGML_TYPE_NVFP4:
+                return reorder_qw_nvfp4_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_IQ3_XXS:
                 return reorder_qw_iq3_xxs_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_IQ3_S:
@@ -5391,13 +5405,14 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     }
     if (src0->type != GGML_TYPE_Q5_0 && src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q2_K &&
         src0->type != GGML_TYPE_Q3_K && src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K &&
-        src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4 && src0->type != GGML_TYPE_IQ3_XXS &&
-        src0->type != GGML_TYPE_IQ3_S && src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_IQ4_XS) {
+        src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4 && src0->type != GGML_TYPE_NVFP4 &&
+        src0->type != GGML_TYPE_IQ3_XXS && src0->type != GGML_TYPE_IQ3_S && src0->type != GGML_TYPE_IQ4_NL &&
+        src0->type != GGML_TYPE_IQ4_XS) {
         return;
     }
-    // Q5_0, MXFP4, IQ4_NL, and IQ4_XS reorder kernels use 8/16-byte vector loads, so every expert slice must stay aligned.
-    if ((src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_IQ4_NL ||
-         src0->type == GGML_TYPE_IQ4_XS) &&
+    // Q5_0, MXFP4, NVFP4, IQ4_NL, and IQ4_XS reorder kernels use 8/16-byte vector loads, so every expert slice must stay aligned.
+    if ((src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_NVFP4 ||
+         src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_IQ4_XS) &&
         (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
         return;
     }
