@@ -47,6 +47,21 @@ bool ggml_sycl_mul_mat_vec_q_id(
     dpct::queue_ptr    stream,
     ggml_sycl_scale_args scale = {});
 
+// Fused BF16 MoE expert GEMV (ne12 == 1): reads BF16 expert weights and F32 src1 directly without Q8_1 quantization.
+void ggml_sycl_mul_mat_vec_bf16_id(
+    const void *       vx_base,
+    const float *      vy,
+    const int32_t *    ids_dev,
+    float *            dst_base,
+    int                ncols,
+    int                nrows,
+    int                n_experts_used,
+    size_t             expert_weight_stride,
+    size_t             dst_row_stride,
+    size_t             src1_row_stride,
+    dpct::queue_ptr    stream,
+    ggml_sycl_scale_args scale = {});
+
 // Reorder (SoA) variant of the fused MoE expert GEMV.
 // vx_base: each expert slice (stride expert_weight_stride == src0->nb[2]) is a self-contained reorder/SoA layout.
 // vy: src1 quantized with quantize_and_reorder_q8_1_soa (per-row SoA). Returns false if src0_type isn't handled.

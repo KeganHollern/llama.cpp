@@ -405,6 +405,11 @@ template <> struct fg_block_traits<block_q4_K>    { static constexpr int qk = QK
 template <> struct fg_block_traits<block_q5_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_q6_K>    { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_nvfp4>   { static constexpr int qk = QK_NVFP4; };
+struct fg_block_bf16 {
+    ggml_bf16_t v[32];
+};
+static_assert(sizeof(fg_block_bf16) == 32 * sizeof(ggml_bf16_t), "unexpected fg_block_bf16 padding");
+template <> struct fg_block_traits<fg_block_bf16> { static constexpr int qk = 32; };
 
 // The A stages below are the dequantize_block_iq* kernels rewritten for one k step. There a
 // work-item handled one quarter (il) of one 32-wide sub-block (ib); here one lane produces the
@@ -708,6 +713,17 @@ static __dpct_inline__ void fg_stage_a(const block_nvfp4 * __restrict__ xrow, co
             a[8 * s + j]     = E::make(d * kvalues_mxfp4[q0 & 0xf], d * kvalues_mxfp4[q1 & 0xf]);
             a[8 * s + j + 4] = E::make(d * kvalues_mxfp4[q0 >> 4],  d * kvalues_mxfp4[q1 >> 4]);
         }
+    }
+}
+
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const fg_block_bf16 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    const uint16_t * q = (const uint16_t *) xrow[kb].v;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        const float v0 = sycl::bit_cast<float>((uint32_t) q[2 * j]     << 16);
+        const float v1 = sycl::bit_cast<float>((uint32_t) q[2 * j + 1] << 16);
+        a[j] = E::make(v0, v1);
     }
 }
 
@@ -1088,7 +1104,7 @@ static void grouped_gemm_pack_b(const float * y, typename S::tsb * packed, const
 template <typename T> static constexpr bool fg_plain_ok() {
     return !std::is_same_v<T, block_q8_0> && !std::is_same_v<T, block_q2_K> && !std::is_same_v<T, block_q3_K> &&
            !std::is_same_v<T, block_q4_K> && !std::is_same_v<T, block_q5_K> &&
-           !std::is_same_v<T, block_q6_K>;
+           !std::is_same_v<T, block_q6_K> && !std::is_same_v<T, fg_block_bf16>;
 }
 
 template <typename T, bool R> struct fg_tag {
@@ -1127,6 +1143,7 @@ template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, 
         case GGML_TYPE_Q5_K:    return fg_visit_layout<block_q5_K>(reordered, f);
         case GGML_TYPE_Q6_K:    return fg_visit_layout<block_q6_K>(reordered, f);
         case GGML_TYPE_NVFP4:   return fg_visit_layout<block_nvfp4>(reordered, f);
+        case GGML_TYPE_BF16:    return fg_visit_layout<fg_block_bf16>(reordered, f);
         default:                return false;
     }
 }
