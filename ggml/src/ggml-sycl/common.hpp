@@ -456,6 +456,16 @@ struct mmid_row_mapping {
     int32_t i2;
 };
 
+struct ggml_sycl_scale_args {
+    const char * data       = nullptr;
+    size_t       ch_stride  = 0;
+    size_t       exp_stride = 0;
+
+    inline float load(int64_t ch, int32_t expert) const {
+        return *(const float *) (data + ch * ch_stride + (int64_t) expert * exp_stride);
+    }
+};
+
 struct ggml_sycl_grouped_gemm_tile {
     int32_t expert;
     int32_t n0;
