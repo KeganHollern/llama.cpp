@@ -7418,6 +7418,145 @@ static bool ggml_sycl_get_pure_scale(const ggml_tensor * t, float & scale_out) {
     return true;
 }
 
+// Match {UNARY(tanh|sigmoid|silu), MUL, ADD|SUB} for contiguous same-shape F32 tensors.
+static bool ggml_sycl_try_fuse_unary_mul_bin(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    if (!g_ggml_sycl_enable_fusion || i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * u   = cgraph->nodes[i + 0];
+    const ggml_tensor * m   = cgraph->nodes[i + 1];
+    ggml_tensor *       bin = cgraph->nodes[i + 2];
+    if (u->op != GGML_OP_UNARY || m->op != GGML_OP_MUL ||
+        (bin->op != GGML_OP_ADD && bin->op != GGML_OP_SUB)) {
+        return false;
+    }
+    const ggml_unary_op uop = ggml_get_unary_op(u);
+    if (uop != GGML_UNARY_OP_TANH && uop != GGML_UNARY_OP_SIGMOID && uop != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, bin->op }, { i + 2 })) {
+        return false;
+    }
+    const ggml_tensor * sc = (m->src[0] == u) ? m->src[1] : ((m->src[1] == u) ? m->src[0] : nullptr);
+    if (sc == nullptr) {
+        return false;
+    }
+    int sub_mode = 0;
+    const ggml_tensor * acc = nullptr;
+    if (bin->op == GGML_OP_ADD) {
+        acc = (bin->src[0] == m) ? bin->src[1] : ((bin->src[1] == m) ? bin->src[0] : nullptr);
+        sub_mode = 0;
+    } else {
+        if (bin->src[1] == m) {
+            acc = bin->src[0];
+            sub_mode = 1; // acc - op(x)*sc
+        } else if (bin->src[0] == m) {
+            acc = bin->src[1];
+            sub_mode = 2; // op(x)*sc - acc
+        }
+    }
+    const ggml_tensor * x = u->src[0];
+    if (!acc || !x || x->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+        acc->type != GGML_TYPE_F32 || bin->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(x) || !ggml_is_contiguous(sc) || !ggml_is_contiguous(acc) || !ggml_is_contiguous(bin) ||
+        !ggml_are_same_shape(x, bin) || !ggml_are_same_shape(sc, bin) || !ggml_are_same_shape(acc, bin)) {
+        return false;
+    }
+    const size_t nbytes = ggml_nbytes(bin);
+    if ((bin->data != x->data   && ggml_sycl_ranges_overlap(bin->data, nbytes, x->data,   ggml_nbytes(x))) ||
+        (bin->data != sc->data  && ggml_sycl_ranges_overlap(bin->data, nbytes, sc->data,  ggml_nbytes(sc))) ||
+        (bin->data != acc->data && ggml_sycl_ranges_overlap(bin->data, nbytes, acc->data, ggml_nbytes(acc)))) {
+        return false;
+    }
+    ggml_sycl_op_unary_mul_bin_fused(ctx, uop, sub_mode, x, sc, acc, bin);
+    return true;
+}
+
+// Match MoE weighted expert reduction: {MUL(experts, weights), VIEW x K, ADD x (K-1)}
+// Returns nodes_to_skip (2*K - 1) on match, or 0 if not matched.
+static int ggml_sycl_try_fuse_moe_weighted_sum(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    if (!g_ggml_sycl_enable_fusion) {
+        return 0;
+    }
+    const ggml_tensor * mul_n = cgraph->nodes[i];
+    if (mul_n->op != GGML_OP_MUL || mul_n->type != GGML_TYPE_F32 || (mul_n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    const ggml_tensor * s0 = mul_n->src[0];
+    const ggml_tensor * s1 = mul_n->src[1];
+    if (!s0 || !s1 || s0->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    const ggml_tensor * experts = nullptr;
+    const ggml_tensor * weights = nullptr;
+    if (s0->ne[0] > 1 && s1->ne[0] == 1) {
+        experts = s0;
+        weights = s1;
+    } else if (s1->ne[0] > 1 && s0->ne[0] == 1) {
+        experts = s1;
+        weights = s0;
+    } else {
+        return 0;
+    }
+    const int64_t n_embd   = experts->ne[0];
+    const int64_t n_exp    = experts->ne[1];
+    const int64_t n_tokens = experts->ne[2];
+    if (n_exp < 2 || n_exp > 16 || experts->ne[3] != 1 || n_tokens < 1 ||
+        weights->ne[1] != n_exp || (weights->ne[2] != n_tokens && weights->ne[2] != 1) || weights->ne[3] != 1 ||
+        experts->nb[0] != sizeof(float) || experts->nb[1] % sizeof(float) != 0 || experts->nb[2] % sizeof(float) != 0 ||
+        weights->nb[1] % sizeof(float) != 0 || weights->nb[2] % sizeof(float) != 0 ||
+        mul_n->ne[0] != n_embd || mul_n->ne[1] != n_exp || mul_n->ne[2] != n_tokens || mul_n->ne[3] != 1) {
+        return 0;
+    }
+    const int K = (int) n_exp;
+    if (i + 2 * K - 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    if (ggml_node_get_use_count(cgraph, i) != K) {
+        return 0;
+    }
+    const ggml_tensor * views[16] = {};
+    for (int j = 0; j < K; ++j) {
+        const ggml_tensor * v = cgraph->nodes[i + 1 + j];
+        if (v->op != GGML_OP_VIEW || v->view_src != mul_n || (v->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            v->ne[0] != n_embd || v->ne[1] != n_tokens || v->ne[2] != 1 || v->ne[3] != 1 ||
+            v->nb[0] != sizeof(float) || v->nb[1] != mul_n->nb[2] ||
+            v->view_offs != (size_t) j * mul_n->nb[1] ||
+            ggml_node_get_use_count(cgraph, i + 1 + j) != 1) {
+            return 0;
+        }
+        views[j] = v;
+    }
+    const ggml_tensor * acc = views[0];
+    ggml_tensor * dst = nullptr;
+    for (int j = 1; j < K; ++j) {
+        const int idx = i + 1 + K + (j - 1);
+        ggml_tensor * a = cgraph->nodes[idx];
+        if (a->op != GGML_OP_ADD || a->type != GGML_TYPE_F32 ||
+            a->ne[0] != n_embd || a->ne[1] != n_tokens || a->ne[2] != 1 || a->ne[3] != 1 ||
+            a->nb[0] != sizeof(float) || a->nb[1] % sizeof(float) != 0) {
+            return 0;
+        }
+        if (!((a->src[0] == acc && a->src[1] == views[j]) || (a->src[0] == views[j] && a->src[1] == acc))) {
+            return 0;
+        }
+        if (j < K - 1) {
+            if ((a->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, idx) != 1) {
+                return 0;
+            }
+        }
+        acc = a;
+        dst = a;
+    }
+    if (!dst ||
+        ggml_sycl_ranges_overlap(dst->data, ggml_nbytes(dst), experts->data, ggml_nbytes(experts)) ||
+        ggml_sycl_ranges_overlap(dst->data, ggml_nbytes(dst), weights->data, ggml_nbytes(weights))) {
+        return 0;
+    }
+    ggml_sycl_op_moe_weighted_sum_fused(ctx, experts, weights, dst);
+    return 2 * K - 1;
+}
+
 static int ggml_sycl_try_fuse_situ(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     if (!g_ggml_sycl_enable_fusion || i + 8 >= cgraph->n_nodes) {
         return 0;
@@ -7591,11 +7730,16 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             i++;
             continue;
         }
-        if (node->op == GGML_OP_UNARY &&
-            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { ggml_get_unary_op(node) })) {
-            ggml_sycl_op_unary_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
-            i++;
-            continue;
+        if (node->op == GGML_OP_UNARY) {
+            if (ggml_sycl_try_fuse_unary_mul_bin(*sycl_ctx, cgraph, i)) {
+                i += 2;
+                continue;
+            }
+            if (ggml_sycl_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { ggml_get_unary_op(node) })) {
+                ggml_sycl_op_unary_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
+                i++;
+                continue;
+            }
         }
         // ADD(bias) + UNARY + MUL(scale) with both broadcast over dim 0, the form the branch
         // above cannot take; ggml_get_unary_op() asserts, so check the op first.
@@ -7608,12 +7752,18 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
-        // Inkling clip(): MUL(x, scale) -> L2_NORM -> SCALE(threshold)
-        if (node->op == GGML_OP_MUL &&
-            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE }, {})) {
-            ggml_sycl_op_mul_l2_norm_scale_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
-            i += 2;
-            continue;
+        if (node->op == GGML_OP_MUL) {
+            const int moe_sum_skip = ggml_sycl_try_fuse_moe_weighted_sum(*sycl_ctx, cgraph, i);
+            if (moe_sum_skip > 0) {
+                i += moe_sum_skip;
+                continue;
+            }
+            // Inkling clip(): MUL(x, scale) -> L2_NORM -> SCALE(threshold)
+            if (ggml_sycl_can_fuse(cgraph, i, { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE }, {})) {
+                ggml_sycl_op_mul_l2_norm_scale_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+                i += 2;
+                continue;
+            }
         }
 
         // Batch consecutive independent same-shape F32 L2_NORM siblings (the GDN q/k
