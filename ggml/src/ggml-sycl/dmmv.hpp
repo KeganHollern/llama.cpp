@@ -59,4 +59,15 @@ bool ggml_sycl_mul_mat_bf16_esimd(
     int             ldd,
     dpct::queue_ptr stream);
 
+
+bool ggml_sycl_mul_mat_f32_small(
+    const float *   vx,
+    const float *   vy,
+    float *         dst,
+    int             ncols,
+    int             nrows,
+    int             ncols_dst,
+    int             ldd,
+    dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_DMMV_HPP

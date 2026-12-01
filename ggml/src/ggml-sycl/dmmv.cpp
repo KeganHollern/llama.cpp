@@ -2457,6 +2457,190 @@ bool ggml_sycl_mul_mat_bf16_esimd(
 #endif
 }
 
+
+// Direct vectorized F32 small-batch MUL_MAT (N = 1..16) bypassing oneMKL launch overhead
+// on MoE router gates, shared-expert gates (e.g. [3072x1]), and small F32 projections.
+template <int NC, int N_SG>
+static void f32_small_mm_vec4_launch(const float * vx, const float * vy, float * dst,
+                                     const int ncols, const int nrows, const int ncols_dst,
+                                     const int ldd, dpct::queue_ptr stream) {
+    const int nvec = ncols / 4;
+    if constexpr (N_SG == 1) {
+        constexpr int ROWS_PER_WG = 4;
+        const int n_wg = (nrows + ROWS_PER_WG - 1) / ROWS_PER_WG;
+        stream->parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) n_wg * ROWS_PER_WG, WARP_SIZE),
+                              sycl::range<2>(ROWS_PER_WG, WARP_SIZE)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const int row = (int) it.get_global_id(0);
+                if (row >= nrows) {
+                    return;
+                }
+                const int            lane = (int) it.get_local_id(1);
+                const sycl::float4 * xv   = (const sycl::float4 *) (vx + (size_t) row * ncols);
+                const sycl::float4 * yv   = (const sycl::float4 *) vy;
+
+                float acc[NC];
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    acc[c] = 0.0f;
+                }
+                for (int i = lane; i < nvec; i += WARP_SIZE) {
+                    const sycl::float4 w = xv[i];
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const int cc = (c < ncols_dst) ? c : 0;
+                        const sycl::float4 a = yv[(size_t) cc * nvec + i];
+                        acc[c] = sycl::fma(w.x(), a.x(),
+                                 sycl::fma(w.y(), a.y(),
+                                 sycl::fma(w.z(), a.z(),
+                                 sycl::fma(w.w(), a.w(), acc[c]))));
+                    }
+                }
+                auto sg = it.get_sub_group();
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const float sum = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+                    if (lane == 0 && c < ncols_dst) {
+                        dst[(size_t) c * ldd + row] = sum;
+                    }
+                }
+            });
+    } else {
+        static_assert(N_SG <= WARP_SIZE, "N_SG must fit in one subgroup for final reduction");
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> smem(sycl::range<1>((size_t) N_SG * NC), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>((size_t) nrows * N_SG, WARP_SIZE),
+                                  sycl::range<2>(N_SG, WARP_SIZE)),
+                [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const int            row   = (int) it.get_group(0);
+                    const int            sg_id = (int) it.get_local_id(0);
+                    const int            lane  = (int) it.get_local_id(1);
+                    const int            tid   = sg_id * WARP_SIZE + lane;
+                    const sycl::float4 * xv    = (const sycl::float4 *) (vx + (size_t) row * ncols);
+                    const sycl::float4 * yv    = (const sycl::float4 *) vy;
+
+                    float acc[NC];
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        acc[c] = 0.0f;
+                    }
+                    for (int i = tid; i < nvec; i += N_SG * WARP_SIZE) {
+                        const sycl::float4 w = xv[i];
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            const int cc = (c < ncols_dst) ? c : 0;
+                            const sycl::float4 a = yv[(size_t) cc * nvec + i];
+                            acc[c] = sycl::fma(w.x(), a.x(),
+                                     sycl::fma(w.y(), a.y(),
+                                     sycl::fma(w.z(), a.z(),
+                                     sycl::fma(w.w(), a.w(), acc[c]))));
+                        }
+                    }
+                    auto sg = it.get_sub_group();
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const float sum = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+                        if (lane == 0) {
+                            smem[sg_id * NC + c] = sum;
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (sg_id == 0) {
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) {
+                            const float v = (lane < N_SG) ? smem[lane * NC + c] : 0.0f;
+                            const float total = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                            if (lane == 0 && c < ncols_dst) {
+                                dst[(size_t) c * ldd + row] = total;
+                            }
+                        }
+                    }
+                });
+        });
+    }
+}
+
+template <int NC>
+static void f32_small_mm_pick_nsg(const float * vx, const float * vy, float * dst,
+                                  const int ncols, const int nrows, const int ncols_dst,
+                                  const int ldd, dpct::queue_ptr stream) {
+    const int nvec = ncols / 4;
+    if (nrows <= 32 && nvec >= 16 * WARP_SIZE) {
+        f32_small_mm_vec4_launch<NC, 16>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
+    } else if (nrows <= 256 && nvec >= 4 * WARP_SIZE) {
+        f32_small_mm_vec4_launch<NC, 4>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
+    } else {
+        f32_small_mm_vec4_launch<NC, 1>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
+    }
+}
+
+static void f32_small_mm_scalar_launch(const float * vx, const float * vy, float * dst,
+                                       const int ncols, const int nrows, const int ncols_dst,
+                                       const int ldd, dpct::queue_ptr stream) {
+    constexpr int ROWS_PER_WG = 4;
+    const int n_wg = (nrows + ROWS_PER_WG - 1) / ROWS_PER_WG;
+    stream->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>((size_t) n_wg * ROWS_PER_WG, WARP_SIZE),
+                          sycl::range<2>(ROWS_PER_WG, WARP_SIZE)),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int row = (int) it.get_global_id(0);
+            if (row >= nrows) {
+                return;
+            }
+            const int     lane  = (int) it.get_local_id(1);
+            const float * x_row = vx + (size_t) row * ncols;
+            float acc[16];
+            for (int c = 0; c < ncols_dst; ++c) {
+                acc[c] = 0.0f;
+            }
+            for (int i = lane; i < ncols; i += WARP_SIZE) {
+                const float w = x_row[i];
+                for (int c = 0; c < ncols_dst; ++c) {
+                    acc[c] = sycl::fma(w, vy[(size_t) c * ncols + i], acc[c]);
+                }
+            }
+            auto sg = it.get_sub_group();
+            for (int c = 0; c < ncols_dst; ++c) {
+                const float sum = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+                if (lane == 0) {
+                    dst[(size_t) c * ldd + row] = sum;
+                }
+            }
+        });
+}
+
+bool ggml_sycl_mul_mat_f32_small(
+        const float * vx, const float * vy, float * dst,
+        int ncols, int nrows, int ncols_dst, int ldd, dpct::queue_ptr stream) {
+    static const int mode = ggml_sycl_get_env("GGML_SYCL_F32_SMALL_MM", 1);
+    if (mode <= 0 || ncols < 1 || nrows < 1 || ncols_dst < 1 || ncols_dst > 16) {
+        return false;
+    }
+    const bool vec4_ok = ((ncols % 4) == 0) && (((uintptr_t) vx % 16) == 0) && (((uintptr_t) vy % 16) == 0);
+    if (!vec4_ok) {
+        f32_small_mm_scalar_launch(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
+        return true;
+    }
+    switch (ncols_dst) {
+        case 1:  f32_small_mm_pick_nsg<1>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+        case 2:  f32_small_mm_pick_nsg<2>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+        case 3:  f32_small_mm_pick_nsg<3>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+        case 4:  f32_small_mm_pick_nsg<4>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+        case 5:
+        case 6:  f32_small_mm_pick_nsg<6>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+        case 7:
+        case 8:  f32_small_mm_pick_nsg<8>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+        case 9:  f32_small_mm_pick_nsg<9>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+        case 10: f32_small_mm_pick_nsg<10>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+        case 11:
+        case 12: f32_small_mm_pick_nsg<12>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+        default: f32_small_mm_pick_nsg<16>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+    }
+    return true;
+}
+
 void ggml_sycl_op_dequantize_mul_mat_vec(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
