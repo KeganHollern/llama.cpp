@@ -364,7 +364,10 @@ void ggml_sycl_ssm_conv_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 }
 
 static const ggml_tensor * conv_window_base(const ggml_tensor * t) {
-    return t->view_src ? t->view_src : t;
+    while (t->view_src != nullptr) {
+        t = t->view_src;
+    }
+    return t;
 }
 
 static bool conv_window_f32_strides(const ggml_tensor * t) {
@@ -398,16 +401,19 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
     const int64_t state_cols = state->ne[0];
     const int64_t channels   = concat->ne[1];
     const int64_t n_seqs     = concat->ne[2];
+    const int64_t n_t        = xt->ne[0];
     if (state_cols != 3 || channels <= 0 || channels > INT_MAX - 255 ||
-        xt->ne[0] <= 0 || xt->ne[0] > INT_MAX - 7 || n_seqs <= 0 || n_seqs > INT_MAX) {
+        n_t <= 0 || n_t > INT_MAX - 7 || n_seqs <= 0 || n_seqs > INT_MAX) {
         return false;
     }
 
+    constexpr size_t fs = sizeof(float);
     ggml_sycl_conv_window_match r;
     r.concat = concat;
 
     const ggml_tensor * cache   = nullptr;
     const ggml_tensor * pending = nullptr;  // a cont still waiting for its cpy
+    const ggml_tensor * windows = nullptr;  // 4D view of concat used by build_conv_state_store SET_ROWS
     int                 n_views = 0;
 
     // Check intervening nodes after the cache is known.
@@ -415,27 +421,38 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
     for (int j = node_idx + 1; j < end && r.conv == nullptr; ++j) {
         ggml_tensor * n = cgraph->nodes[j];
         if (n->op == GGML_OP_VIEW && n->src[0] == concat) {
-            if ((n->flags & GGML_TENSOR_FLAG_OUTPUT) || n->ne[0] != state_cols || n->ne[1] != channels || n->ne[2] != n_seqs || n->ne[3] != 1 ||
-                n->nb[1] != concat->nb[1] || n->nb[2] != concat->nb[2] || n->view_offs % sizeof(float) != 0 ||
-                ggml_node_get_use_count(cgraph, j) != 1) {
+            if ((n->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, j) != 1) {
                 return false;
             }
-            n_views++;
+            if (r.set_rows == nullptr && windows == nullptr &&
+                n->ne[0] == state_cols && n->ne[1] == channels && n->ne[2] == n_seqs && n->ne[3] == 1 &&
+                n->nb[1] == concat->nb[1] && n->nb[2] == concat->nb[2] && n->view_offs % fs == 0) {
+                n_views++;
+            } else if (n_views == 0 && r.n_slots == 0 && windows == nullptr &&
+                       n->ne[0] == state_cols && n->ne[1] >= 1 && n->ne[1] <= GGML_SYCL_CONV_WINDOW_MAX_SLOTS &&
+                       n->ne[2] == channels && n->ne[3] == n_seqs &&
+                       n->nb[0] == fs && n->nb[1] == fs && n->nb[2] == concat->nb[1] && n->nb[3] == concat->nb[2] &&
+                       n->view_offs == (size_t) (n_t - (n->ne[1] - 1)) * fs) {
+                windows = n;
+            } else {
+                return false;
+            }
         } else if (n->op == GGML_OP_CONT && n->src[0]->op == GGML_OP_VIEW && n->src[0]->src[0] == concat) {
-            if (pending != nullptr || r.n_slots == GGML_SYCL_CONV_WINDOW_MAX_SLOTS ||
+            if (windows != nullptr || pending != nullptr || r.n_slots == GGML_SYCL_CONV_WINDOW_MAX_SLOTS ||
                 !ggml_node_has_n_uses(cgraph, j, 1)) {
                 return false;
             }
             pending = n;
         } else if (n->op == GGML_OP_CPY && ((pending != nullptr && n->src[0] == pending) ||
                    (pending == nullptr && n->src[0]->op == GGML_OP_VIEW && n->src[0]->src[0] == concat))) {
-            if (r.n_slots == GGML_SYCL_CONV_WINDOW_MAX_SLOTS) {
+            if (windows != nullptr || r.n_slots == GGML_SYCL_CONV_WINDOW_MAX_SLOTS) {
                 return false;
             }
             // dst is a [state_cols * channels, n_seqs] view of the cache rows
             const ggml_tensor * dst = n->src[1];
             if (dst->type != GGML_TYPE_F32 || dst->ne[0] != state_cols * channels || dst->ne[1] != n_seqs ||
-                dst->ne[2] != 1 || dst->ne[3] != 1 || dst->nb[0] != sizeof(float) || dst->nb[1] % sizeof(float) != 0 || dst->nb[1] < dst->ne[0] * sizeof(float)) {
+                dst->ne[2] != 1 || dst->ne[3] != 1 || dst->nb[0] != fs || dst->nb[1] % fs != 0 ||
+                dst->nb[1] < (size_t) dst->ne[0] * fs) {
                 return false;
             }
             if (cache == nullptr) {
@@ -443,7 +460,7 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
             }
             // one seq stride for all slots, and the tail must stay inside one channel row
             const ggml_tensor * tail = pending != nullptr ? pending->src[0] : n->src[0];
-            const int64_t s_idx = tail->view_offs / sizeof(float);
+            const int64_t s_idx = tail->view_offs / fs;
             if (conv_window_base(dst) != cache || (r.n_slots > 0 && dst->nb[1] != r.cpy[0]->src[1]->nb[1]) ||
                 s_idx + state_cols > concat->ne[0]) {
                 return false;
@@ -459,14 +476,84 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
             r.cpy[r.n_slots]  = n;
             r.n_slots++;
             pending = nullptr;
+        } else if (n->op == GGML_OP_SET_ROWS && windows != nullptr && n->src[0] == windows) {
+            if (r.set_rows != nullptr || r.n_slots != 0 || (n->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                ggml_node_get_use_count(cgraph, j) != 0) {
+                return false;
+            }
+            const ggml_tensor * slot_order = n->src[1];
+            const ggml_tensor * slots_t    = n->src[2];
+            const int64_t       Kw         = windows->ne[1];
+            const int64_t       K          = slots_t->ne[1];
+            if (slots_t->type != GGML_TYPE_F32 || slots_t->ne[0] != state_cols || K < 1 ||
+                Kw != std::min<int64_t>(n_t, K) || slots_t->ne[2] != channels || slots_t->ne[3] != n_seqs ||
+                slots_t->nb[0] != fs || slots_t->nb[1] % fs != 0 || slots_t->nb[2] != (size_t) state_cols * fs ||
+                slots_t->nb[3] % fs != 0 || slots_t->nb[3] < (size_t) state_cols * channels * fs ||
+                (K > 1 && slots_t->nb[1] < (size_t) n_seqs * slots_t->nb[3])) {
+                return false;
+            }
+            // Validate build_conv_state_store() reverse slot order: {Kw-1, ..., 0}
+            if (slot_order->op != GGML_OP_VIEW || slot_order->type != GGML_TYPE_I32 ||
+                slot_order->ne[0] != Kw || slot_order->ne[1] != 1 || slot_order->ne[2] != 1 || slot_order->ne[3] != 1 ||
+                slot_order->view_offs != (size_t) (K - Kw) * sizeof(int32_t)) {
+                return false;
+            }
+            const ggml_tensor * cast_rev = slot_order->src[0];
+            if (!cast_rev || cast_rev->op != GGML_OP_CPY || cast_rev->src[1] != cast_rev || cast_rev->type != GGML_TYPE_I32 ||
+                cast_rev->ne[0] != K || cast_rev->ne[1] != 1 || cast_rev->ne[2] != 1 || cast_rev->ne[3] != 1) {
+                return false;
+            }
+            const ggml_tensor * scale_rev = cast_rev->src[0];
+            if (!scale_rev || scale_rev->op != GGML_OP_SCALE || scale_rev->type != GGML_TYPE_F32) {
+                return false;
+            }
+            float sc_s = 0.0f, sc_b = 0.0f;
+            memcpy(&sc_s, (const float *) scale_rev->op_params + 0, sizeof(float));
+            memcpy(&sc_b, (const float *) scale_rev->op_params + 1, sizeof(float));
+            if (sc_s != -1.0f || sc_b != (float) (K - 1)) {
+                return false;
+            }
+            const ggml_tensor * arange = scale_rev->src[0];
+            if (!arange || arange->op != GGML_OP_ARANGE || arange->type != GGML_TYPE_F32) {
+                return false;
+            }
+            float ar_start = 0.0f, ar_stop = 0.0f, ar_step = 0.0f;
+            memcpy(&ar_start, (const float *) arange->op_params + 0, sizeof(float));
+            memcpy(&ar_stop,  (const float *) arange->op_params + 1, sizeof(float));
+            memcpy(&ar_step,  (const float *) arange->op_params + 2, sizeof(float));
+            if (ar_start != 0.0f || ar_stop != (float) K || ar_step != 1.0f) {
+                return false;
+            }
+            // If arange -> scale -> cast -> slot_order are private to this SET_ROWS inside (node_idx, j), skip them too.
+            int ar_idx = -1, sc_idx = -1, ca_idx = -1, so_idx = -1;
+            for (int k = node_idx + 1; k < j; ++k) {
+                if (cgraph->nodes[k] == arange)     ar_idx = k;
+                if (cgraph->nodes[k] == scale_rev)  sc_idx = k;
+                if (cgraph->nodes[k] == cast_rev)   ca_idx = k;
+                if (cgraph->nodes[k] == slot_order) so_idx = k;
+            }
+            if (ar_idx > 0 && sc_idx > 0 && ca_idx > 0 && so_idx > 0 &&
+                !(arange->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, ar_idx) == 1 &&
+                !(scale_rev->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, sc_idx) == 1 &&
+                !(cast_rev->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, ca_idx) == 2 &&
+                !(slot_order->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, so_idx) == 1) {
+                r.arange    = arange;
+                r.scale_rev = scale_rev;
+                r.cast_rev  = cast_rev;
+            }
+            cache      = conv_window_base(slots_t);
+            r.set_rows = n;
         } else if (n->op == GGML_OP_SSM_CONV && n->src[0] == concat) {
             r.conv     = n;
             r.conv_idx = j;
         }
     }
 
-    if (r.conv == nullptr || r.n_slots == 0 || pending != nullptr || n_views != r.n_slots ||
-        ggml_node_get_use_count(cgraph, node_idx) != n_views + 1) {
+    const bool cpy_ok      = r.set_rows == nullptr && r.n_slots > 0 && pending == nullptr && n_views == r.n_slots &&
+                             ggml_node_get_use_count(cgraph, node_idx) == n_views + 1;
+    const bool set_rows_ok = r.set_rows != nullptr && r.n_slots == 0 && pending == nullptr && n_views == 0 &&
+                             windows != nullptr && ggml_node_get_use_count(cgraph, node_idx) == 2;
+    if (r.conv == nullptr || (!cpy_ok && !set_rows_ok)) {
         return false;
     }
 
@@ -476,11 +563,25 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
         return false;
     }
 
-    // the window reads state and x, the kernel writes the cache: they must not overlap
+    // the window reads state and x, the kernel writes the cache: x must not overlap cache;
+    // state may alias the exact same single CPY cell (build_rs from_cache=true) when n_t <= 8:
+    // the kernel uses TT=8 so n_tb==1, meaning one work-item per (s, c) loads sp[0..2] into
+    // registers before writing cd[0..2]. Larger n_t keeps full multi-block prefill parallelism.
     const ggml_tensor * state_base = conv_window_base(state);
     const ggml_tensor * x_base     = conv_window_base(xt);
-    if (state_base == cache || x_base == cache) {
+    if (x_base == cache) {
         return false;
+    }
+    if (state_base == cache) {
+        if (n_t > 8 || r.set_rows != nullptr || r.n_slots != 1) {
+            return false;
+        }
+        const ggml_tensor * cell = r.cpy[0]->src[1];
+        if (state->view_offs != cell->view_offs ||
+            state->nb[0] != fs || state->nb[1] != (size_t) state_cols * fs ||
+            state->nb[2] != cell->nb[1]) {
+            return false;
+        }
     }
 
     // Delayed cache copies must not cross a reader or an input write.
@@ -491,7 +592,8 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
             continue;
         }
         if (std::find(r.cont, r.cont + r.n_slots, n) != r.cont + r.n_slots ||
-            std::find(r.cpy, r.cpy + r.n_slots, n) != r.cpy + r.n_slots) {
+            std::find(r.cpy, r.cpy + r.n_slots, n) != r.cpy + r.n_slots ||
+            n == r.arange || n == r.scale_rev || n == r.cast_rev || n == r.set_rows) {
             continue;
         }
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
@@ -500,7 +602,10 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
                 continue;
             }
             const ggml_tensor * b = conv_window_base(src);
-            if (b == cache || b == concat || std::find(r.cont, r.cont + r.n_slots, b) != r.cont + r.n_slots) {
+            if (b == cache || b == concat ||
+                std::find(r.cont, r.cont + r.n_slots, b) != r.cont + r.n_slots ||
+                (r.arange && b == r.arange) || (r.scale_rev && b == r.scale_rev) ||
+                (r.cast_rev && b == r.cast_rev) || (r.set_rows && b == r.set_rows)) {
                 return false;
             }
         }
@@ -511,16 +616,70 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
     }
 
     if (ggml_sycl_can_fuse(cgraph, r.conv_idx, { GGML_OP_SSM_CONV, GGML_OP_ADD, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
-        r.add      = cgraph->nodes[r.conv_idx + 1];
-        r.silu     = cgraph->nodes[r.conv_idx + 2];
-        r.last_idx = r.conv_idx + 2;
+        r.add        = cgraph->nodes[r.conv_idx + 1];
+        r.out        = cgraph->nodes[r.conv_idx + 2];
+        r.last_idx   = r.conv_idx + 2;
+        r.apply_silu = true;
     } else if (ggml_sycl_can_fuse(cgraph, r.conv_idx, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
-        r.silu     = cgraph->nodes[r.conv_idx + 1];
-        r.last_idx = r.conv_idx + 1;
+        r.out        = cgraph->nodes[r.conv_idx + 1];
+        r.last_idx   = r.conv_idx + 1;
+        r.apply_silu = true;
     } else {
+        // Check for Inkling-style residual + scale epilogue: SSM_CONV -> [RESHAPE] -> ADD(cur, out) -> SCALE(k, 0)
+        bool matched_res_scale = false;
+        if (!(r.conv->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, r.conv_idx) == 1) {
+            int           conv_out_idx = r.conv_idx;
+            ggml_tensor * conv_out     = r.conv;
+            if (conv_out_idx + 1 < cgraph->n_nodes &&
+                cgraph->nodes[conv_out_idx + 1]->op == GGML_OP_RESHAPE &&
+                cgraph->nodes[conv_out_idx + 1]->src[0] == r.conv &&
+                !(cgraph->nodes[conv_out_idx + 1]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                ggml_node_get_use_count(cgraph, conv_out_idx + 1) == 1) {
+                conv_out_idx++;
+                conv_out = cgraph->nodes[conv_out_idx];
+            }
+            if (conv_out_idx + 2 < cgraph->n_nodes) {
+                ggml_tensor * add_n = cgraph->nodes[conv_out_idx + 1];
+                ggml_tensor * sc_n  = cgraph->nodes[conv_out_idx + 2];
+                if (add_n->op == GGML_OP_ADD && add_n->type == GGML_TYPE_F32 &&
+                    !(add_n->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, conv_out_idx + 1) == 1 &&
+                    (add_n->src[0] == conv_out || add_n->src[1] == conv_out) &&
+                    sc_n->op == GGML_OP_SCALE && sc_n->src[0] == add_n && sc_n->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(sc_n)) {
+                    const ggml_tensor * other = (add_n->src[0] == conv_out) ? add_n->src[1] : add_n->src[0];
+                    float sc_k = 0.0f, sc_b = 0.0f;
+                    memcpy(&sc_k, (const float *) sc_n->op_params + 0, sizeof(float));
+                    memcpy(&sc_b, (const float *) sc_n->op_params + 1, sizeof(float));
+                    if (sc_b == 0.0f && other->type == GGML_TYPE_F32 && ggml_is_contiguous(other) &&
+                        ggml_are_same_shape(other, conv_out) &&
+                        conv_window_base(other) == x_base && other->view_offs == xt->view_offs &&
+                        xt->nb[1] == fs && xt->nb[0] == (size_t) channels * fs &&
+                        xt->nb[2] == (size_t) channels * (size_t) n_t * fs) {
+                        r.residual_x      = true;
+                        r.out_scale       = sc_k;
+                        r.out             = sc_n;
+                        r.last_idx        = conv_out_idx + 2;
+                        r.apply_silu      = false;
+                        matched_res_scale = true;
+                    }
+                }
+            }
+        }
+        if (!matched_res_scale) {
+            if (!ggml_is_contiguous(r.conv)) {
+                return false;
+            }
+            r.out        = r.conv;
+            r.last_idx   = r.conv_idx;
+            r.apply_silu = false;
+        }
+    }
+
+    if (r.out->type != GGML_TYPE_F32 || !ggml_is_contiguous(r.out)) {
         return false;
     }
-    if (r.silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(r.silu)) {
+    const ggml_tensor * out_base = conv_window_base(r.out);
+    if (out_base == cache || out_base == state_base || out_base == x_base) {
         return false;
     }
 
@@ -546,7 +705,8 @@ struct conv_window_slots {
 static void kernel_ssm_conv_window(queue & q, const float * state, const float * x, const float * weights,
                                    const float * bias, float * dst, conv_window_slots slots, int d_inner, int n_t,
                                    int n_s, int64_t st_col, int64_t st_ch, int64_t st_seq, int64_t x_tok,
-                                   int64_t x_ch, int64_t x_seq, int64_t cache_seq) {
+                                   int64_t x_ch, int64_t x_seq, int64_t cache_seq,
+                                   bool apply_silu, bool residual_x, float out_scale) {
     constexpr int DC = 4;
     constexpr int NC = DC - 1;
     constexpr int TT = 8;
@@ -597,7 +757,17 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
             if (bias != nullptr) {
                 sumf += b;
             }
-            dst[(static_cast<size_t>(s) * n_t + t) * d_inner + c] = op_silu(sumf);
+            if (apply_silu) {
+                sumf = op_silu(sumf);
+            } else {
+                if (residual_x) {
+                    sumf += win[NC];
+                }
+                if (out_scale != 1.0f) {
+                    sumf *= out_scale;
+                }
+            }
+            dst[(static_cast<size_t>(s) * n_t + t) * d_inner + c] = sumf;
 
             // constant win[] indices keep the window in registers
             for (int p = 0; p < slots.n; ++p) {
@@ -625,15 +795,30 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
 
     GGML_ASSERT(m.conv->ne[0] == d_inner && m.conv->ne[1] == n_t && m.conv->ne[2] == n_s);
 
+    constexpr int64_t fs = sizeof(float);
     conv_window_slots slots = {};
-    slots.n = m.n_slots;
-    for (int p = 0; p < m.n_slots; ++p) {
-        const ggml_tensor * tail = m.cpy[p]->src[0];
-        if (tail->op == GGML_OP_CONT) {
-            tail = tail->src[0];
+    int64_t           cache_seq = 0;
+    if (m.set_rows != nullptr) {
+        const ggml_tensor * slots_t = m.set_rows->src[2];
+        const int           Kw      = (int) m.set_rows->src[0]->ne[1];
+        const int64_t       slot_st = slots_t->nb[1] / fs;
+        slots.n = Kw;
+        for (int p = 0; p < Kw; ++p) {
+            slots.dst[p]   = static_cast<float *>(slots_t->data) + p * slot_st;
+            slots.s_idx[p] = n_t - p;
         }
-        slots.dst[p]   = static_cast<float *>(m.cpy[p]->src[1]->data);
-        slots.s_idx[p] = static_cast<int>(tail->view_offs / sizeof(float));
+        cache_seq = slots_t->nb[3] / fs;
+    } else {
+        slots.n = m.n_slots;
+        for (int p = 0; p < m.n_slots; ++p) {
+            const ggml_tensor * tail = m.cpy[p]->src[0];
+            if (tail->op == GGML_OP_CONT) {
+                tail = tail->src[0];
+            }
+            slots.dst[p]   = static_cast<float *>(m.cpy[p]->src[1]->data);
+            slots.s_idx[p] = static_cast<int>(tail->view_offs / fs);
+        }
+        cache_seq = m.cpy[0]->src[1]->nb[1] / fs;
     }
 
     const float * bias = nullptr;
@@ -642,10 +827,9 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
         bias = static_cast<const float *>(bias_t->data);
     }
 
-    constexpr int64_t fs = sizeof(float);
     kernel_ssm_conv_window(*ctx.stream(), static_cast<const float *>(state->data),
                            static_cast<const float *>(xt->data), static_cast<const float *>(m.conv->src[1]->data),
-                           bias, static_cast<float *>(m.silu->data), slots, d_inner, n_t, n_s, state->nb[0] / fs,
+                           bias, static_cast<float *>(m.out->data), slots, d_inner, n_t, n_s, state->nb[0] / fs,
                            state->nb[1] / fs, state->nb[2] / fs, xt->nb[0] / fs, xt->nb[1] / fs, xt->nb[2] / fs,
-                           m.cpy[0]->src[1]->nb[1] / fs);
+                           cache_seq, m.apply_silu, m.residual_x, m.out_scale);
 }
