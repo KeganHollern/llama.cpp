@@ -879,6 +879,74 @@ template <> struct fg_soa<block_iq4_nl> : fg_soa_iq4<GGML_TYPE_IQ4_NL> {};
 
 template <> struct fg_soa<block_iq4_xs> : fg_soa_iq4<GGML_TYPE_IQ4_XS> {};
 
+template <> struct fg_soa<block_iq3_xxs> {
+    static constexpr bool supported = true;
+    // [qs (3 * QK_K / 8)][d]
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib, const int kb,
+                                      typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq3_xxs A stage assumes 8 sub-blocks per superblock");
+        const int        sub   = kb % (QK_K / 32);
+        const uint8_t *  qs    = x + ib * (3 * QK_K / 8);
+        const uint8_t *  q3    = qs + 8 * sub;
+        const uint16_t * gas   = (const uint16_t *) (qs + QK_K / 4) + 2 * sub;
+        const uint32_t   aux32 = gas[0] | (gas[1] << 16);
+        const float      bd    = (float) ((const sycl::half *) (x + nblocks * (3 * QK_K / 8)))[ib];
+        const float      d     = bd * (0.5f + (aux32 >> 28)) * 0.5f;
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint8_t * grid1 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 0]);
+            const uint8_t * grid2 = (const uint8_t *) (iq3xxs_grid + q3[2 * il + 1]);
+            const uint8_t   signs = ksigns_iq2xs[(aux32 >> (7 * il)) & 127];
+            float t[8];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                t[j + 0] = d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
+                t[j + 4] = d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+            }
+            fg_pack_quarter<E>(t, a, il);
+        }
+    }
+};
+
+template <> struct fg_soa<block_iq3_s> {
+    static constexpr bool supported = true;
+    // [qs (QK_K / 4)][qh (QK_K / 32)][signs (QK_K / 8)][{d, scales} (sizeof(ggml_half) + IQ3S_N_SCALE)]
+    template <typename E>
+    static __dpct_inline__ void stage(const uint8_t * x, const size_t nblocks, const size_t ib, const int kb,
+                                      typename E::pair * a) {
+        static_assert(QK_K == 256, "the iq3_s A stage assumes 8 sub-blocks per superblock");
+        const int       ib8     = kb % (QK_K / 32);
+        const uint8_t * qs      = x + ib * (QK_K / 4) + 8 * ib8;
+        const uint8_t * qh_base = x + nblocks * (QK_K / 4);
+        const uint8_t * sg_base = qh_base + nblocks * (QK_K / 32);
+        const uint8_t * meta    = sg_base + nblocks * (QK_K / 8) + ib * (sizeof(ggml_half) + IQ3S_N_SCALE);
+        const int       qh      = qh_base[ib * (QK_K / 32) + ib8];
+        const uint8_t * signs_b = sg_base + ib * (QK_K / 8) + 4 * ib8;
+        const uint8_t * scales  = meta + sizeof(ggml_half);
+        const float     bd      = (float) *reinterpret_cast<const ggml_half *>(meta);
+        const float     d       = bd * (1 + 2 * ((scales[ib8 / 2] >> (4 * (ib8 % 2))) & 0xf));
+#pragma unroll
+        for (int il = 0; il < 4; ++il) {
+            const uint32_t grid1 = iq3s_grid[qs[2 * il + 0] | ((qh << (8 - 2 * il)) & 256)];
+            const uint32_t grid2 = iq3s_grid[qs[2 * il + 1] | ((qh << (7 - 2 * il)) & 256)];
+            const int      signs = signs_b[il];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float g1a = (float) ((grid1 >> (16 * j + 0)) & 0xff);
+                const float g1b = (float) ((grid1 >> (16 * j + 8)) & 0xff);
+                const float g2a = (float) ((grid2 >> (16 * j + 0)) & 0xff);
+                const float g2b = (float) ((grid2 >> (16 * j + 8)) & 0xff);
+                const int   s   = 2 * j;
+                a[4 * il + j]     = E::make(d * ((signs & (1 << (s + 0))) ? -g1a : g1a),
+                                            d * ((signs & (1 << (s + 1))) ? -g1b : g1b));
+                a[4 * il + j + 2] = E::make(d * ((signs & (1 << (s + 4))) ? -g2a : g2a),
+                                            d * ((signs & (1 << (s + 5))) ? -g2b : g2b));
+            }
+        }
+    }
+};
+
 
 // one SG_ROWS x BN output tile: B columns [b0, b0 + BN) of packed_b go to dst columns [n0, n1),
 // n1 - n0 <= BN
