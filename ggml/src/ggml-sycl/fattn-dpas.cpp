@@ -38,7 +38,9 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     GGML_UNUSED(dst);
     return false;
 #else
-    if (!g_ggml_sycl_fa_dpas || ggml_flash_attn_ext_has_bias(dst) || !fattn_dpas_support_arch(ggml_sycl_info().devices[device].hw_info.arch)) {
+    const bool has_bias     = ggml_flash_attn_ext_has_bias(dst);
+    const bool bias_indexed = ggml_flash_attn_ext_bias_is_indexed(dst);
+    if (!g_ggml_sycl_fa_dpas || (has_bias && !bias_indexed) || !fattn_dpas_support_arch(ggml_sycl_info().devices[device].hw_info.arch)) {
         return false;
     }
 
@@ -48,8 +50,37 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     const ggml_tensor * mask  = dst->src[3];
     const ggml_tensor * sinks = dst->src[4];
 
-    if (Q->type != GGML_TYPE_F32 || (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q8_0) || V->type != K->type ||
-        (sinks && sinks->type != GGML_TYPE_F32)) {
+    static const int fa_dpas_f16 = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_F16", 1);
+    const bool is_f16_kv = (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16);
+    if (is_f16_kv) {
+        if (!fa_dpas_f16) {
+            return false;
+        }
+        if (K->nb[0] != sizeof(sycl::half) || V->nb[0] != sizeof(sycl::half) ||
+            (uintptr_t) K->data % 4 != 0 || (uintptr_t) V->data % 4 != 0 ||
+            K->nb[1] % 4 != 0 || K->nb[2] % 4 != 0 || K->nb[3] % 4 != 0 ||
+            V->nb[1] % 4 != 0 || V->nb[2] % 4 != 0 || V->nb[3] % 4 != 0) {
+            return false;
+        }
+        if (bias_indexed) {
+            const ggml_tensor * bias      = dst->src[6];
+            const ggml_tensor * bias_idxs = dst->src[7];
+            if (!bias || !bias_idxs || Q->ne[3] != 1 ||
+                bias->type != GGML_TYPE_F32 || bias_idxs->type != GGML_TYPE_I32 ||
+                !ggml_is_contiguous(bias) || !ggml_is_contiguous(bias_idxs)) {
+                return false;
+            }
+        }
+    } else {
+        if (bias_indexed) {
+            return false;
+        }
+        if ((K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q8_0) || V->type != K->type) {
+            return false;
+        }
+    }
+
+    if (Q->type != GGML_TYPE_F32 || (sinks && sinks->type != GGML_TYPE_F32)) {
         return false;
     }
     if (!fattn_dpas_head_ok(K->ne[0]) || V->ne[0] != K->ne[0] || Q->ne[0] != K->ne[0]) {
@@ -60,6 +91,13 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     }
     if (K->ne[2] < 1 || V->ne[2] != K->ne[2] || Q->ne[2] % K->ne[2] != 0 || Q->ne[2] / K->ne[2] > FA_DPAS_MAX_G) {
         return false;
+    }
+    if (is_f16_kv && !bias_indexed) {
+        // Below 6 query rows (ne01 * G < 6), the 8-row XMX DPAS tile is under-filled and fattn-vec/tile is faster.
+        const int64_t gqa = Q->ne[2] / K->ne[2];
+        if (Q->ne[1] * gqa < 6) {
+            return false;
+        }
     }
     if (Q->ne[3] != K->ne[3] || V->ne[3] != K->ne[3]) {
         return false;
@@ -196,6 +234,7 @@ struct fa_dpas_params {
     int64_t        nb11, nb12, nb13;
     int64_t        nb21, nb22, nb23;
     int64_t        nb31, nb33;
+    fattn_bias_indexed bias;
 };
 
 // One work-group = one KV head x nq query tokens x one slice of the keys: S = Q K^T by s8 x s4 / s8 x s8 DPAS on the
@@ -703,8 +742,523 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
 #undef FATTN_DPAS_D
 }
 
+// Native F16 KV cache Xe2 DPAS FlashAttention kernel (optional indexed_bias).
+// Uses fa_dpas_f16 (dpas.hf.hf.8.8) for both S = Q K^T and O^T += V^T P^T with zero dequantization.
+template <int D, int NR16, int KG, int TC, int ST, bool LG, bool BIAS>
+static void fattn_dpas_f16_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
+    constexpr int RMAX  = 16 * NR16;
+    constexpr int RTMAX = RMAX / 8;
+    constexpr int TK    = 16 * KG;
+    constexpr int NB16  = D / 16;                           // 16-dim DPAS k-blocks per row
+    constexpr int DPS   = D <= 128 ? 8 : D <= 256 ? 16 : 32;
+    constexpr int NPV   = D / DPS;
+    constexpr bool ALLPV = NPV == FA_DPAS_NSG;
+    constexpr int XT    = DPS / 8;                          // 8-dim tiles per sub-group in P.V
+    constexpr int PS    = TK + 16;
+    constexpr int RW    = D / 2;                            // uint32_t dwords per F16 row
+    constexpr int SW    = RW + 1;                           // odd SLM stride: bank-conflict-free for lane = key
+    static_assert(D % 16 == 0 && D % DPS == 0 && NPV <= FA_DPAS_NSG, "unsupported F16 head size");
+    static_assert(ST != 1 || RW % 4 == 0, "16-byte staging needs rows of 16-byte multiples");
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<fa_dpas_short8, 1> sQ16(sycl::range<1>(RTMAX * NB16 * 16), cgh); // Q f16 [tile][b16][lane]
+        sycl::local_accessor<float, 1>          sS(sycl::range<1>(RMAX * TK), cgh);
+        sycl::local_accessor<fa_dpas_int8, 1>   sP(sycl::range<1>(RMAX * PS / 16), cgh);
+        sycl::local_accessor<float, 1>          sM(sycl::range<1>(RMAX), cgh);
+        sycl::local_accessor<float, 1>          sL(sycl::range<1>(RMAX), cgh);
+        sycl::local_accessor<float, 1>          sA(sycl::range<1>(RMAX), cgh);
+        sycl::local_accessor<uint32_t, 1>       sKV(sycl::range<1>(ST ? TK * SW : 1), cgh);
+        const sycl::nd_range<3> ndr(sycl::range<3>((size_t) ne03 * p.nqc, nkvh, (size_t) p.nsplit * FA_DPAS_WG),
+                                    sycl::range<3>(1, 1, FA_DPAS_WG));
+        auto kern = [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int tid   = it.get_local_id(2);
+                const int split = it.get_group(2);
+                const int kvh   = it.get_group(1);
+                const int seq   = it.get_group(0) / p.nqc;
+                const int c0    = (it.get_group(0) % p.nqc) * p.nq;
+                const int G     = p.G;
+                const int R     = p.nq * G;
+                const int RT    = (R + 7) / 8;
+                auto      sg    = it.get_sub_group();
+                const int w     = tid / 16;
+                const int lane  = tid % 16;
+                short *   sQs   = (short *) &sQ16[0];
+                short *   sPs   = (short *) &sP[0];
+
+                // Stage Q * scale directly as f16 into sQ16: lane l holds dim b*16+l for 8 rows m=0..7.
+                for (int e = tid; e < RT * 8 * NB16; e += FA_DPAS_WG) {
+                    const int  r    = e / NB16;
+                    const int  b    = e % NB16;
+                    const int  c    = c0 + r / G;
+                    const bool real = r < R && c < p.ne01;
+                    const float * qr = (const float *) (p.Q + seq * p.nb03 + (int64_t) (real ? c : 0) * p.nb01 +
+                                                        (int64_t) (kvh * G + (real ? r % G : 0)) * p.nb02) + b * 16;
+                    const int t = r / 8;
+                    const int m = r % 8;
+#pragma unroll
+                    for (int l = 0; l < 16; ++l) {
+                        const float qv = real ? qr[l] * p.scale : 0.0f;
+                        sQs[((t * NB16 + b) * 16 + l) * 8 + m] = (short) sycl::bit_cast<uint16_t>(sycl::half(qv));
+                    }
+                }
+                if (tid < RMAX) {
+                    const bool has_sink = p.sinks && split == 0 && tid < R && c0 + tid / G < p.ne01;
+                    sM[tid] = has_sink ? p.sinks[kvh * G + tid % G] : FA_DPAS_MINF;
+                    sL[tid] = has_sink ? 1.0f : 0.0f;
+                    sA[tid] = 0.0f;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+
+                const int k_begin = split * p.chunk;
+                const int k_end   = sycl::min(k_begin + p.chunk, p.ne11);
+                if (k_begin >= k_end) {
+                    if (p.nsplit > 1 && tid < R && c0 + tid / G < p.ne01) {
+                        const int64_t jdu = ((int64_t) seq * p.ne01 + c0 + tid / G) * p.ne02 + kvh * G + tid % G;
+                        p.meta[jdu * p.nsplit + split] = sycl::float2(-INFINITY, 0.0f);
+                    }
+                    return;
+                }
+
+                const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
+                const char * Vh      = p.V + seq * p.nb23 + kvh * p.nb22;
+                const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
+
+                fa_dpas_float8 o[NR16][XT];
+#pragma unroll
+                for (int t = 0; t < NR16; ++t) {
+#pragma unroll
+                    for (int x = 0; x < XT; ++x) {
+                        o[t][x] = 0.0f;
+                    }
+                }
+
+                auto stage = [&](const char * base, int64_t nb, int t0) {
+                    if constexpr (ST == 2) {
+                        for (int e = tid; e < TK * RW; e += FA_DPAS_WG) {
+                            const int key = e / RW;
+                            const int q   = e - key * RW;
+                            const int j   = t0 + key < k_end ? t0 + key : k_begin;
+                            sKV[key * SW + q] = ((const uint32_t *) (base + (int64_t) j * nb))[q];
+                        }
+                        return;
+                    }
+                    constexpr int RV  = ST == 1 ? RW / 4 : 1;
+                    constexpr int NV  = TK * RV;
+                    constexpr int PER = (NV + FA_DPAS_WG - 1) / FA_DPAS_WG;
+                    sycl::uint4 v[PER];
+#pragma unroll
+                    for (int i = 0; i < PER; ++i) {
+                        const int e = tid + i * FA_DPAS_WG;
+                        if (e < NV) {
+                            const int key = e / RV;
+                            const int q   = e - key * RV;
+                            const int j   = t0 + key < k_end ? t0 + key : k_begin;
+                            v[i] = ((const sycl::uint4 *) (base + (int64_t) j * nb))[q];
+                        }
+                    }
+#pragma unroll
+                    for (int i = 0; i < PER; ++i) {
+                        const int e = tid + i * FA_DPAS_WG;
+                        if (e < NV) {
+                            const int key = e / RV;
+                            const int q   = e - key * RV;
+                            const int o_idx = key * SW + 4 * q;
+                            sKV[o_idx + 0] = v[i][0];
+                            sKV[o_idx + 1] = v[i][1];
+                            sKV[o_idx + 2] = v[i][2];
+                            sKV[o_idx + 3] = v[i][3];
+                        }
+                    }
+                };
+
+                auto prefetch_rows = [&](const char * base, int64_t nb, int t0) {
+                    constexpr int NL = RW * 4 / 64;
+                    for (int e = tid; e < TK * NL; e += FA_DPAS_WG) {
+                        const int j = t0 + e / NL;
+                        if (j < k_end) {
+                            char * pa = const_cast<char *>(base) + (int64_t) j * nb + (e % NL) * 64;
+                            sycl::ext::oneapi::experimental::prefetch(pa, sycl::ext::oneapi::experimental::properties{ sycl::ext::oneapi::experimental::prefetch_hint_L1 });
+                        }
+                    }
+                };
+
+                for (int t0 = k_begin; t0 < k_end; t0 += TK) {
+                    if constexpr (ST) {
+                        stage(Kh, p.nb11, t0);
+                        it.barrier(sycl::access::fence_space::local_space);
+                    }
+                    prefetch_rows(Vh, p.nb21, t0);
+
+                    // S = Q K^T via native fa_dpas_f16
+                    const int nch = (RT + TC - 1) / TC;
+                    for (int job = w; job < KG * nch; job += FA_DPAS_NSG) {
+                        const int  kg = job % KG;
+                        const int  ch = job / KG;
+                        const int  j  = t0 + kg * 16 + lane;
+                        const bool jv = j < k_end;
+                        const uint32_t * kr = (const uint32_t *) (Kh + (int64_t) (jv ? j : k_begin) * p.nb11);
+                        fa_dpas_float8 s[TC];
+#pragma unroll
+                        for (int tt = 0; tt < TC; ++tt) {
+                            s[tt] = 0.0f;
+                        }
+#pragma unroll
+                        for (int b = 0; b < NB16; ++b) {
+                            fa_dpas_int8 bv;
+                            if constexpr (ST) {
+                                const int base = (kg * 16 + lane) * SW + b * 8;
+                                bv = { (int) sKV[base + 0], (int) sKV[base + 1], (int) sKV[base + 2], (int) sKV[base + 3],
+                                       (int) sKV[base + 4], (int) sKV[base + 5], (int) sKV[base + 6], (int) sKV[base + 7] };
+                            } else {
+                                const int base = b * 8;
+                                bv = { (int) kr[base + 0], (int) kr[base + 1], (int) kr[base + 2], (int) kr[base + 3],
+                                       (int) kr[base + 4], (int) kr[base + 5], (int) kr[base + 6], (int) kr[base + 7] };
+                            }
+#pragma unroll
+                            for (int tt = 0; tt < TC; ++tt) {
+                                const int t = ch * TC + tt;
+                                if (t < RT) {
+                                    fa_dpas_f16(sQ16[(t * NB16 + b) * 16 + lane], bv, s[tt]);
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int tt = 0; tt < TC; ++tt) {
+                            const int t = ch * TC + tt;
+                            if (t < RT) {
+#pragma unroll
+                                for (int m = 0; m < 8; ++m) {
+                                    const int r = t * 8 + m;
+                                    const int c = c0 + r / G;
+                                    if (r < R) {
+                                        const bool ok = jv && c < p.ne01;
+                                        float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
+                                        if constexpr (BIAS) {
+                                            if (ok) {
+                                                const int h   = kvh * G + r % G;
+                                                const int bin = p.bias.bias_idxs[(int64_t) c * p.bias.n_keys + j];
+                                                if (bin >= 0 && bin < p.bias.n_bins) {
+                                                    mv += p.bias.bias[(int64_t) c * p.bias.query_stride + (int64_t) h * p.bias.n_bins + bin];
+                                                }
+                                            }
+                                        }
+                                        sS[r * TK + kg * 16 + lane] = ok ? s[tt][m] + mv : -INFINITY;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                    if constexpr (ST) {
+                        stage(Vh, p.nb21, t0);
+                    }
+
+                    // online softmax per row -> P
+                    for (int r = w; r < R; r += FA_DPAS_NSG) {
+                        float sv[KG];
+                        float mt = -INFINITY;
+#pragma unroll
+                        for (int i = 0; i < KG; ++i) {
+                            sv[i] = sS[r * TK + i * 16 + lane];
+                            mt    = sycl::fmax(mt, sv[i]);
+                        }
+                        mt = sycl::reduce_over_group(sg, mt, sycl::maximum<float>());
+                        const float m_old = sM[r];
+                        const float m_new = sycl::fmax(m_old, mt);
+                        float       lt    = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < KG; ++i) {
+                            const float pv = sycl::native::exp(sv[i] - m_new);
+                            sPs[r * PS + i * 16 + lane] = (short) sycl::bit_cast<uint16_t>(sycl::half(pv));
+                            lt += pv;
+                        }
+                        lt = sycl::reduce_over_group(sg, lt, sycl::plus<float>());
+                        if (lane == 0) {
+                            const float a = sycl::native::exp(m_old - m_new);
+                            sA[r] = a;
+                            sL[r] = sL[r] * a + lt;
+                            sM[r] = m_new;
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+
+                    prefetch_rows(Kh, p.nb11, t0 + TK);
+
+                    // O^T = diag(alpha) O^T + V^T P^T
+#pragma unroll
+                    for (int t = 0; t < NR16; ++t) {
+                        const float a = sA[t * 16 + lane];
+#pragma unroll
+                        for (int x = 0; x < XT; ++x) {
+                            o[t][x] *= a;
+                        }
+                    }
+#pragma unroll 1
+                    for (int kg = 0; kg < ((ALLPV || w < NPV) ? KG : 0); ++kg) {
+                        const int  j  = t0 + kg * 16 + lane;
+                        const bool jv = j < k_end;
+                        const uint32_t * vr = (const uint32_t *) (Vh + (int64_t) (jv ? j : k_begin) * p.nb21);
+                        fa_dpas_short8 va[XT];
+#pragma unroll
+                        for (int x = 0; x < XT; ++x) {
+                            if (jv) {
+                                const int dw = (w * DPS + x * 8) / 2;
+                                uint32_t w0, w1, w2, w3;
+                                if constexpr (ST) {
+                                    const int base = (kg * 16 + lane) * SW + dw;
+                                    w0 = sKV[base + 0]; w1 = sKV[base + 1];
+                                    w2 = sKV[base + 2]; w3 = sKV[base + 3];
+                                } else {
+                                    w0 = vr[dw + 0]; w1 = vr[dw + 1];
+                                    w2 = vr[dw + 2]; w3 = vr[dw + 3];
+                                }
+                                va[x] = { (short) (w0 & 0xFFFFu), (short) (w0 >> 16),
+                                          (short) (w1 & 0xFFFFu), (short) (w1 >> 16),
+                                          (short) (w2 & 0xFFFFu), (short) (w2 >> 16),
+                                          (short) (w3 & 0xFFFFu), (short) (w3 >> 16) };
+                            } else {
+                                va[x] = 0;
+                            }
+                        }
+#pragma unroll
+                        for (int t = 0; t < NR16; ++t) {
+                            const fa_dpas_int8 pb = sP[((t * 16 + lane) * PS + kg * 16) / 16];
+#pragma unroll
+                            for (int x = 0; x < XT; ++x) {
+                                fa_dpas_f16(va[x], pb, o[t][x]);
+                            }
+                        }
+                    }
+                    it.barrier(sycl::access::fence_space::local_space);
+                }
+
+#pragma unroll
+                for (int t = 0; t < NR16; ++t) {
+                    const int r = t * 16 + lane;
+                    const int c = c0 + r / G;
+                    if ((ALLPV || w < NPV) && r < R && c < p.ne01) {
+                        const int64_t jdu = ((int64_t) seq * p.ne01 + c) * p.ne02 + kvh * G + r % G;
+                        const float   l   = sL[r];
+#pragma unroll
+                        for (int x = 0; x < XT; ++x) {
+#pragma unroll
+                            for (int m = 0; m < 8; ++m) {
+                                const int d = w * DPS + x * 8 + m;
+                                if (p.nsplit == 1) {
+                                    p.dst[jdu * D + d] = l > 0.0f ? o[t][x][m] / l : 0.0f;
+                                } else {
+                                    p.parts[(jdu * p.nsplit + split) * D + d] = o[t][x][m];
+                                }
+                            }
+                        }
+                    }
+                }
+                if (p.nsplit > 1 && tid < R && c0 + tid / G < p.ne01) {
+                    const int64_t jdu = ((int64_t) seq * p.ne01 + c0 + tid / G) * p.ne02 + kvh * G + tid % G;
+                    p.meta[jdu * p.nsplit + split] = sycl::float2(sM[tid], sL[tid]);
+                }
+            };
+        if constexpr (LG) {
+            cgh.parallel_for(ndr, sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<256> }, kern);
+        } else {
+            cgh.parallel_for(ndr, kern);
+        }
+    });
+}
+
+template <int D, int NR16, int KG, int TC, int ST, bool BIAS>
+static void fattn_dpas_f16_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    constexpr int TK = 16 * KG;
+
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * V    = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+
+    const int ne01 = Q->ne[1];
+    const int ne11 = K->ne[1];
+    const int nkvh = K->ne[2];
+    const int ne03 = Q->ne[3];
+
+    fa_dpas_params p;
+    p.Q     = (const char *) Q->data;
+    p.K     = (const char *) K->data;
+    p.V     = (const char *) V->data;
+    p.mask  = mask ? (const char *) mask->data : nullptr;
+    p.sinks = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
+    p.dst   = (float *) dst->data;
+    memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
+    p.G     = Q->ne[2] / K->ne[2];
+    p.nq    = std::max(1, std::min(ne01, 16 * NR16 / p.G));
+    p.nqc   = (ne01 + p.nq - 1) / p.nq;
+    p.ne01  = ne01;
+    p.ne02  = Q->ne[2];
+    p.ne11  = ne11;
+    p.ne33  = mask ? mask->ne[3] : 1;
+    p.nb01  = Q->nb[1];
+    p.nb02  = Q->nb[2];
+    p.nb03  = Q->nb[3];
+    p.nb11  = K->nb[1];
+    p.nb12  = K->nb[2];
+    p.nb13  = K->nb[3];
+    p.nb21  = V->nb[1];
+    p.nb22  = V->nb[2];
+    p.nb23  = V->nb[3];
+    p.nb31  = mask ? mask->nb[1] : 0;
+    p.nb33  = mask ? mask->nb[3] : 0;
+    if constexpr (BIAS) {
+        const ggml_tensor * bias      = dst->src[6];
+        const ggml_tensor * bias_idxs = dst->src[7];
+        p.bias = { (const float *) bias->data, (const int32_t *) bias_idxs->data,
+                   bias->ne[0], bias_idxs->ne[0], bias->ne[0] * bias->ne[1] };
+    } else {
+        p.bias = { nullptr, nullptr, 0, 0, 0 };
+    }
+
+    constexpr int RMAX       = 16 * NR16;
+    constexpr int PS         = TK + 16;
+    constexpr int SW         = D / 2 + 1;
+    constexpr int slm_bytes  = RMAX * D * 2 + RMAX * TK * 4 + RMAX * PS * 2 + (ST ? TK * SW * 4 : 4) + RMAX * 12;
+    constexpr int max_wg_slm = (128 * 1024) / slm_bytes;
+    constexpr int base_wg    = NR16 == 1 ? 4 : 2;
+    constexpr int wg_per_xe  = max_wg_slm < 1 ? 1 : (max_wg_slm < base_wg ? max_wg_slm : base_wg);
+
+    const int xe_cores = std::max(1, ggml_sycl_info().devices[ctx.device].nsm * 2);
+    const int target   = xe_cores * wg_per_xe;
+    const int base     = std::max(1, nkvh * ne03 * p.nqc);
+    const int tiles    = (ne11 + TK - 1) / TK;
+    int nsplit         = tiles <= 2 ? 1 : std::max(1, std::min({ target / base, tiles, 256 }));
+    p.chunk            = ((tiles + nsplit - 1) / nsplit) * TK;
+    nsplit             = (ne11 + p.chunk - 1) / p.chunk;
+    p.nsplit           = nsplit;
+
+    ggml_sycl_pool_alloc<float>        parts(ctx.pool());
+    ggml_sycl_pool_alloc<sycl::float2> meta(ctx.pool());
+    if (nsplit > 1) {
+        const size_t nq_total = (size_t) ne03 * ne01 * p.ne02;
+        parts.alloc(nq_total * nsplit * D);
+        meta.alloc(nq_total * nsplit);
+    }
+    p.parts = parts.get();
+    p.meta  = meta.get();
+
+    dpct::queue_ptr stream = ctx.stream();
+    if constexpr (NR16 == 2) {
+        if (ne11 >= 4096) {
+            fattn_dpas_f16_kernel<D, NR16, KG, TC, ST, true, BIAS>(p, nkvh, ne03, stream);
+        } else {
+            fattn_dpas_f16_kernel<D, NR16, KG, TC, ST, false, BIAS>(p, nkvh, ne03, stream);
+        }
+    } else {
+        fattn_dpas_f16_kernel<D, NR16, KG, TC, ST, false, BIAS>(p, nkvh, ne03, stream);
+    }
+
+    if (nsplit > 1) {
+        float *        parts_p = parts.get();
+        sycl::float2 * meta_p  = meta.get();
+        float *        dst_p   = (float *) dst->data;
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(nsplit * sizeof(sycl::float2)), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<3>(sycl::range<3>(Q->ne[3], Q->ne[2], (size_t) ne01 * D), sycl::range<3>(1, 1, D)),
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+                    flash_attn_combine_results<D>(parts_p, meta_p, dst_p, nsplit,
+                                                  lm.get_multi_ptr<sycl::access::decorated::no>().get());
+                });
+        });
+    }
+}
+
+template <bool BIAS> static void fattn_dpas_f16_dispatch(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+
+    const int  D      = K->ne[0];
+    const int  G      = Q->ne[2] / K->ne[2];
+    const int  ne01   = Q->ne[1];
+    const int  nrows  = ne01 * G;
+    const bool rows16 = nrows <= 16;
+
+    bool aligned16 = true;
+    for (const ggml_tensor * t : { K, V }) {
+        aligned16 = aligned16 && t->nb[1] % 16 == 0 && t->nb[2] % 16 == 0 && t->nb[3] % 16 == 0 &&
+                    (uintptr_t) t->data % 16 == 0;
+    }
+
+    // Single query-chunk launches (nrows <= 32) stream K/V once from DRAM: 16-byte coalesced SLM staging (ST=1)
+    // reaches ~95-100% of GDDR6 bandwidth. Multi-chunk launches (nrows > 32) reuse K/V in L2 across chunks,
+    // where direct global loads (ST=0) with wider KG=8 tiles halve barrier/softmax overhead.
+    if (aligned16 && nrows <= 32) {
+        switch (D) {
+            case 64:
+                if (rows16) {
+                    fattn_dpas_f16_case<64, 1, 8, 1, 1, BIAS>(ctx, dst);
+                } else {
+                    fattn_dpas_f16_case<64, 2, 8, 2, 1, BIAS>(ctx, dst);
+                }
+                return;
+            case 96:
+                if (rows16) {
+                    fattn_dpas_f16_case<96, 1, 8, 1, 1, BIAS>(ctx, dst);
+                } else {
+                    fattn_dpas_f16_case<96, 2, 4, 1, 1, BIAS>(ctx, dst);
+                }
+                return;
+            case 128:
+                if (rows16) {
+                    fattn_dpas_f16_case<128, 1, 8, 1, 1, BIAS>(ctx, dst);
+                } else {
+                    fattn_dpas_f16_case<128, 2, 4, 1, 1, BIAS>(ctx, dst);
+                }
+                return;
+            case 256:
+                if (rows16) {
+                    fattn_dpas_f16_case<256, 1, 4, 1, 1, BIAS>(ctx, dst);
+                } else {
+                    fattn_dpas_f16_case<256, 2, 4, 1, 1, BIAS>(ctx, dst);
+                }
+                return;
+            case 512:
+                if (rows16) {
+                    fattn_dpas_f16_case<512, 1, 2, 1, 1, BIAS>(ctx, dst);
+                } else {
+                    fattn_dpas_f16_case<512, 2, 2, 1, 1, BIAS>(ctx, dst);
+                }
+                return;
+            default:
+                break;
+        }
+    }
+
+#define FATTN_DPAS_F16_D(D_, KG16_, KG32_)                                                             \
+    case D_:                                                                                           \
+        if (rows16) {                                                                                  \
+            fattn_dpas_f16_case<D_, 1, KG16_, 1, 0, BIAS>(ctx, dst);                                   \
+        } else {                                                                                       \
+            fattn_dpas_f16_case<D_, 2, KG32_, 2, 0, BIAS>(ctx, dst);                                   \
+        }                                                                                              \
+        break;
+    switch (D) {
+        FATTN_DPAS_F16_D( 64, 16, 8)
+        FATTN_DPAS_F16_D( 96, 16, 8)
+        FATTN_DPAS_F16_D(128, 16, 8)
+        FATTN_DPAS_F16_D(256, 16, 8)
+        FATTN_DPAS_F16_D(512,  8, 4)
+        default:
+            GGML_ABORT("fattn-dpas-f16: unsupported head size %d", D);
+    }
+#undef FATTN_DPAS_F16_D
+}
+
 void ggml_sycl_flash_attn_ext_dpas(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    if (dst->src[1]->type == GGML_TYPE_Q8_0) {
+    if (dst->src[1]->type == GGML_TYPE_F16) {
+        if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+            fattn_dpas_f16_dispatch<true>(ctx, dst);
+        } else {
+            fattn_dpas_f16_dispatch<false>(ctx, dst);
+        }
+    } else if (dst->src[1]->type == GGML_TYPE_Q8_0) {
         fattn_dpas_dispatch<true>(ctx, dst);
     } else {
         fattn_dpas_dispatch<false>(ctx, dst);
