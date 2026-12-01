@@ -3452,6 +3452,13 @@ inline void ggml_sycl_op_mul_mat_sycl(
         const float * src0_ddf_i = src0->type == GGML_TYPE_F32 ? (const float *) src0_dd_i : src0_ddq_as_f32.get();
         const float * src1_ddf1_i = src1->type == GGML_TYPE_F32 ? (const float *) src1_ddf_i : src1_ddq_as_f32.get();
 
+        if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+            src1_ncols <= 16 &&
+            ggml_sycl_mul_mat_f32_small(src0_ddf_i, src1_ddf1_i, dst_dd_i,
+                                        (int) ne00, (int) row_diff, (int) src1_ncols, ldc, stream)) {
+            return;
+        }
+
         {
 #if GGML_SYCL_DNNL
             const int64_t gemm_flops = (int64_t)row_diff * src1_ncols * ne10;
