@@ -652,6 +652,7 @@ template <bool SR, int NC_WIDE, xmx_scale_kind KIND> struct xmx_traits_base {
     static constexpr bool has_min    = KIND == xmx_scale_kind::min;
     static constexpr bool plain      = KIND == xmx_scale_kind::plain;
     static constexpr bool min16      = KIND == xmx_scale_kind::min16;
+    static constexpr bool has_iq4_slm = false;
 };
 
 // The part of a context every quant type shares: the last row (the clamp of 2D loads), this thread's first row and
@@ -1027,6 +1028,146 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
     static ESIMD_INLINE simd<uint32_t, 128> unpack(const part_t & p, int g, int /*part*/) { return p.q[g]; }
 };
 
+// Populate 256-entry IQ4 byte->(lo_i8, hi_i8) pair LUT in SLM at byte offset slm_off (1024 bytes).
+ESIMD_INLINE void xmx_init_iq4_slm(uint32_t slm_off, int lid, int ks) {
+    using namespace sycl::ext::intel::esimd;
+    static constexpr int8_t kv[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
+    for (int base = lid * 16; base < 256; base += ks * 16) {
+        simd<uint32_t, 16> entries;
+        const uint8_t hi = (uint8_t) kv[base >> 4];
+#pragma unroll
+        for (int lo = 0; lo < 16; ++lo) {
+            entries[lo] = (uint32_t) (uint8_t) kv[lo] | ((uint32_t) hi << 8);
+        }
+        slm_block_store<uint32_t, 16>(slm_off + (uint32_t) base * 4u, entries);
+    }
+}
+
+ESIMD_INLINE simd<uint32_t, 128> xmx_iq4_unpack_slm(simd<uint32_t, 64> q, uint32_t slm_off) {
+    using namespace sycl::ext::intel::esimd;
+    simd<uint8_t, 256>  qb = q.template bit_cast_view<uint8_t>();
+    simd<uint8_t, 256>  lo8, hi8;
+#pragma unroll
+    for (int i = 0; i < 256; i += 32) {
+        simd<uint32_t, 32> off  = simd<uint32_t, 32>(qb.template select<32, 1>(i)) * 4u + slm_off;
+        simd<uint32_t, 32> pair = slm_gather<uint32_t, 32>(off);
+        lo8.template select<32, 1>(i) = pair & 0xFFu;
+        hi8.template select<32, 1>(i) = (pair >> 8) & 0xFFu;
+    }
+    simd<uint32_t, 128> out;
+    out.template select<64, 1>(0)  = lo8.template bit_cast_view<uint32_t>();
+    out.template select<64, 1>(64) = hi8.template bit_cast_view<uint32_t>();
+    return out;
+}
+
+// IQ4_XS reorder layout: [qs: nb*128 bytes] [meta: nb*8 bytes ({half d, u16 scales_h, u8 scales_l[4]})]
+// Each 16-byte group holds 32 nibbles: low nibbles = weights 0..15, high nibbles = weights 16..31.
+template <bool SR> struct xmx_traits_iq4_xs : xmx_traits_base<SR, 16, xmx_scale_kind::plain> {
+    static constexpr bool has_iq4_slm = true;
+    struct ctx : xmx_ctx_base {
+        const uint8_t * qs;
+        const uint8_t * meta;
+        unsigned        pq;
+    };
+
+    static ESIMD_INLINE ctx make(const void * vx, int nrows, int bpr, int row0) {
+        const size_t nb = (size_t) nrows * bpr;
+        ctx          c;
+        xmx_ctx_init(c, nrows, bpr, row0);
+        c.qs   = (const uint8_t *) vx;
+        c.meta = c.qs + nb * (QK_K / 2);
+        c.pq   = xmx_pitch(bpr, QK_K / 2);
+        return c;
+    }
+
+    struct scales_t {
+        xmx_row_scales<8> d;
+    };
+
+    static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
+        using namespace sycl::ext::intel::esimd;
+        scales_t           s;
+        simd<uint32_t, 16> bi = rows * c.bpr + sb;
+        simd<uint32_t, 16> w0 = gather<uint32_t, 16>((const uint32_t *) c.meta, bi * 8u);
+        simd<uint32_t, 16> sl = gather<uint32_t, 16>((const uint32_t *) c.meta, bi * 8u + 4u);
+        simd<uint16_t, 16> du = w0 & 0xFFFFu;
+        simd<sycl::half, 16> dh = du.template bit_cast_view<sycl::half>();
+        simd<float, 16>    d  = convert<float>(dh);
+        simd<uint32_t, 16> sh = w0 >> 16;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            simd<int, 16> ls = simd<int, 16>(((sl >> (4 * j)) & 0xFu) | (((sh >> (2 * j)) & 3u) << 4)) - 32;
+            s.d.v[j]         = d * convert<float>(ls);
+        }
+        return s;
+    }
+
+    struct part_t {
+        simd<uint32_t, 128> a, b;
+    };
+
+    static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
+        part_t p;
+        p.a = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
+        p.b = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
+        return p;
+    }
+
+    static ESIMD_INLINE simd<uint32_t, 128> unpack_slm(const part_t & p, int g, uint32_t slm_off) {
+        simd<uint32_t, 128> src = (g < 2) ? p.a : p.b;
+        simd<uint32_t, 64>  q   = src.template select<64, 1>((g & 1) * 64);
+        return xmx_iq4_unpack_slm(q, slm_off);
+    }
+};
+
+// IQ4_NL reorder layout: [qs: nrows*bpr*128 bytes] [d: 8 halfs per 256 weights]
+template <bool SR> struct xmx_traits_iq4_nl : xmx_traits_base<SR, 16, xmx_scale_kind::plain> {
+    static constexpr bool has_iq4_slm = true;
+    struct ctx : xmx_ctx_base {
+        const uint8_t *    qs;
+        const sycl::half * dh;
+        unsigned           pq;
+    };
+
+    static ESIMD_INLINE ctx make(const void * vx, int nrows, int bpr, int row0) {
+        const size_t nb = (size_t) nrows * bpr;
+        ctx          c;
+        xmx_ctx_init(c, nrows, bpr, row0);
+        c.qs = (const uint8_t *) vx;
+        c.dh = (const sycl::half *) (c.qs + nb * (QK_K / 2));
+        c.pq = xmx_pitch(bpr, QK_K / 2);
+        return c;
+    }
+
+    struct scales_t {
+        xmx_row_scales<8> d;
+    };
+
+    static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
+        using namespace sycl::ext::intel::esimd;
+        scales_t           s;
+        simd<uint32_t, 16> blk = (rows * c.bpr + sb) * (QK_K / QK4_NL);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            s.d.v[j] = convert<float>(gather<sycl::half, 16>(c.dh, (blk + j) * (uint32_t) sizeof(sycl::half)));
+        }
+        return s;
+    }
+
+    using part_t = typename xmx_traits_iq4_xs<SR>::part_t;
+
+    static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
+        part_t p;
+        p.a = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
+        p.b = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
+        return p;
+    }
+
+    static ESIMD_INLINE simd<uint32_t, 128> unpack_slm(const part_t & p, int g, uint32_t slm_off) {
+        return xmx_traits_iq4_xs<SR>::unpack_slm(p, g, slm_off);
+    }
+};
+
 template <bool SR> using xmx_traits_q4_k = xmx_traits_q45_k<false, SR>;
 template <bool SR> using xmx_traits_q5_k = xmx_traits_q45_k<true, SR>;
 
@@ -1061,7 +1202,8 @@ ESIMD_INLINE void xmx_group(simd<float, NC * XMX_ROWS> & Cf,
                             simd<int8_t, 512> &          Bh,
                             const simd<int8_t, 512> &    Ol,
                             const int                    g,
-                            const int                    part) {
+                            const int                    part,
+                            const uint32_t               slm_lut_off = 0) {
     using namespace sycl::ext::intel::esimd;
 
     constexpr int  NT    = XMX_ROWS;
@@ -1072,7 +1214,12 @@ ESIMD_INLINE void xmx_group(simd<float, NC * XMX_ROWS> & Cf,
 
     const int gi = 4 * part + g;
 
-    simd<uint32_t, 128> x = T::unpack(pd, g, part);
+    simd<uint32_t, 128> x;
+    if constexpr (T::has_iq4_slm) {
+        x = T::unpack_slm(pd, g, slm_lut_off);
+    } else {
+        x = T::unpack(pd, g, part);
+    }
     simd<int8_t, 512>   B = x.template bit_cast_view<int8_t>();
     if constexpr (split) {
         Bl.template select<256, 1>(0)   = B.template select<256, 1>(0);
@@ -1182,8 +1329,14 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
     constexpr int  N_ACC = FUSED ? 2 : 1;
     constexpr bool pair  = (RC * 32) % 64 == 0;  // a block of RC rows fills whole registers
 
-    if constexpr (KS > 1) {
-        slm_init<N_ACC * KS * NC * NT * sizeof(float)>();
+    constexpr uint32_t slm_red_bytes = (KS > 1) ? (uint32_t) (N_ACC * KS * NC * NT * sizeof(float)) : 0u;
+    constexpr uint32_t slm_lut_bytes = T::has_iq4_slm ? 1024u : 0u;
+    if constexpr (slm_red_bytes + slm_lut_bytes > 0) {
+        slm_init<slm_red_bytes + slm_lut_bytes>();
+    }
+    if constexpr (T::has_iq4_slm) {
+        xmx_init_iq4_slm(slm_red_bytes, lid, ks);
+        barrier();
     }
 
     const int  bpr  = ncols / QK_K;
@@ -1259,9 +1412,9 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
                     }
                 }
 
-                xmx_group<T, NC>(Cf, pd, sc, A2, d8f, Bl, Bh, Ol, g, part);
+                xmx_group<T, NC>(Cf, pd, sc, A2, d8f, Bl, Bh, Ol, g, part, slm_red_bytes);
                 if constexpr (FUSED) {
-                    xmx_group<T, NC>(Cfg, pdg, scg, A2, d8f, Bl, Bh, Ol, g, part);
+                    xmx_group<T, NC>(Cfg, pdg, scg, A2, d8f, Bl, Bh, Ol, g, part, slm_red_bytes);
                 }
             }
         }
