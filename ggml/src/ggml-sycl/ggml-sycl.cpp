@@ -3311,6 +3311,17 @@ inline void ggml_sycl_op_mul_mat_sycl(
     bool use_fp16 = false;
 #endif
 
+#ifdef GGML_SYCL_HAS_BF16
+    // Direct Xe2 ESIMD XMX path for small-batch BF16 MUL_MAT (reads F32 src1 directly, no to_bf16 or oneDNN overhead)
+    if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && row_diff == src0->ne[1] &&
+        src1_ncols <= 16 && ggml_sycl_xmx_enabled(id)) {
+        if (ggml_sycl_mul_mat_bf16_esimd(src0_dd_i, (const float *) src1_ddf_i, dst_dd_i,
+                                         (int) ne00, (int) row_diff, (int) src1_ncols, ldc, stream)) {
+            return;
+        }
+    }
+#endif
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_HAS_BF16)
     // Fast path for bf16 src0
     if (src0->type == GGML_TYPE_BF16 && g_ggml_sycl_enable_dnn &&

@@ -2225,6 +2225,238 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
 
 #endif // GGML_SYCL_DMMV_HAS_ESIMD
 
+
+#if defined(GGML_SYCL_DMMV_HAS_ESIMD) && defined(GGML_SYCL_MMVQ_HAS_XMX) && defined(GGML_SYCL_HAS_BF16)
+template <int RC, bool L2D>
+ESIMD_INLINE sycl::ext::intel::esimd::simd<sycl::ext::oneapi::bfloat16, RC * 16> bf16_load_a_tile(
+        const float * vy, unsigned vy_w, unsigned vy_h, int col0, int ncols_dst, int ncols, int kb) {
+    using namespace sycl::ext::intel::esimd;
+    using bf16 = sycl::ext::oneapi::bfloat16;
+    simd<float, RC * 16> yf;
+    if constexpr (L2D) {
+        yf = load_2d<float, 16, RC, 1, false, false>(vy, vy_w, vy_h, vy_w, kb * 16, col0);
+    } else {
+#pragma unroll
+        for (int c = 0; c < RC; ++c) {
+            const int col = col0 + c;
+            const int cc  = (col < ncols_dst) ? col : (ncols_dst - 1);
+            yf.template select<16, 1>(c * 16) =
+                block_load<float, 16>(vy + (size_t) cc * ncols + (size_t) kb * 16, element_aligned);
+        }
+    }
+    simd<uint32_t, RC * 16> u = yf.template bit_cast_view<uint32_t>();
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    simd<uint16_t, RC * 16> b16 = (u >> 16);
+    return b16.template bit_cast_view<bf16>();
+}
+
+template <int RC>
+ESIMD_INLINE void bf16_slm_store_tile(uint32_t off, sycl::ext::intel::esimd::simd<float, RC * 16> Cf) {
+    using namespace sycl::ext::intel::esimd;
+    if constexpr (RC == 1 || RC == 2 || RC == 4 || RC == 8) {
+        slm_block_store<float, RC * 16>(off, Cf);
+    } else {
+#pragma unroll
+        for (int c = 0; c < RC; ++c) {
+            slm_block_store<float, 16>(off + (uint32_t) (c * 16 * sizeof(float)), Cf.template select<16, 1>(c * 16));
+        }
+    }
+}
+
+template <int RC>
+ESIMD_INLINE void bf16_slm_acc_tile(uint32_t off, sycl::ext::intel::esimd::simd<float, RC * 16> & Cf) {
+    using namespace sycl::ext::intel::esimd;
+    if constexpr (RC == 1 || RC == 2 || RC == 4 || RC == 8) {
+        Cf += slm_block_load<float, RC * 16>(off);
+    } else {
+#pragma unroll
+        for (int c = 0; c < RC; ++c) {
+            Cf.template select<16, 1>(c * 16) += slm_block_load<float, 16>(off + (uint32_t) (c * 16 * sizeof(float)));
+        }
+    }
+}
+
+template <int RC>
+ESIMD_INLINE void bf16_store_c_tile(float * dst, sycl::ext::intel::esimd::simd<float, RC * 16> Cf,
+                                    int col0, int ncols_dst, int row0, int nrows, int ldd) {
+    using namespace sycl::ext::intel::esimd;
+    constexpr int NT = 16;
+    const bool aligned_blk = (row0 + NT <= nrows) && ((ldd % 4) == 0) && (((uintptr_t) dst % 16) == 0);
+#pragma unroll
+    for (int c = 0; c < RC; ++c) {
+        const int col = col0 + c;
+        if (col < ncols_dst) {
+            simd<float, NT> col_v = Cf.template select<NT, 1>(c * NT);
+            if (aligned_blk) {
+                block_store<float, NT>(dst + (size_t) col * ldd + row0, col_v);
+            } else {
+                for (int r = 0; r < NT && row0 + r < nrows; ++r) {
+                    dst[(size_t) col * ldd + row0 + r] = col_v[r];
+                }
+            }
+        }
+    }
+}
+
+// RC0 = first DPAS block width (1..8), RC1 = optional second DPAS block width (0..8).
+// Exact column coverage (e.g. NC=9 -> RC0=8, RC1=1) avoids wasted loads/DPAS/SLM.
+template <int RC0, int RC1, int KS, bool L2D>
+static void bf16_esimd_xmx_launch(const void * vx, const float * vy, float * dst,
+                                  const int ncols, const int nrows, const int ncols_dst,
+                                  const int ldd, const int ks, dpct::queue_ptr stream) {
+    using namespace sycl::ext::intel::esimd;
+    namespace xmx = sycl::ext::intel::esimd::xmx;
+    using bf16    = sycl::ext::oneapi::bfloat16;
+
+    constexpr int NT  = 16;
+    constexpr int NC  = RC0 + RC1;
+    constexpr int GRF = (NC >= 6) ? 256 : 128;
+
+    const int      n_tiles = (nrows + NT - 1) / NT;
+    const int      n_k     = ncols / 16;
+    const unsigned pitch   = (unsigned) ncols * 2u - 1u;
+    const unsigned h       = (unsigned) nrows - 1u;
+    const unsigned vy_w    = (unsigned) ncols * 4u - 1u;
+    const unsigned vy_h    = (unsigned) ncols_dst - 1u;
+
+    sycl::ext::oneapi::experimental::properties props{ sycl::ext::intel::experimental::grf_size<GRF> };
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_tiles * ks), sycl::range<1>((size_t) ks)),
+            props,
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                constexpr uint32_t slm_bytes = (KS > 1) ? (uint32_t) (KS * NC * NT * sizeof(float)) : 0u;
+                if constexpr (slm_bytes > 0) {
+                    slm_init<slm_bytes>();
+                }
+                const int tile = (int) it.get_group(0);
+                const int lid  = (int) it.get_local_id(0);
+                const int row0 = tile * NT;
+
+                simd<float, RC0 * NT> C0 = 0.0f;
+                simd<float, (RC1 > 0 ? RC1 : 1) * NT> C1 = 0.0f;
+
+                for (int kb = lid; kb < n_k; kb += ks) {
+                    simd<uint32_t, 128> bu;
+                    if constexpr (L2D) {
+                        bu = load_2d<uint32_t, 8, NT, 1, true, false>(
+                            (const uint32_t *) vx, pitch, h, pitch, kb * 8, row0);
+                    } else {
+                        for (int n = 0; n < NT; ++n) {
+                            const int r = (row0 + n < nrows) ? (row0 + n) : (nrows - 1);
+                            bu.template select<8, NT>(n) = block_load<uint32_t, 8>(
+                                (const uint32_t *) ((const uint16_t *) vx + (size_t) r * ncols + (size_t) kb * 16),
+                                element_aligned);
+                        }
+                    }
+                    simd<bf16, 256> B = bu.template bit_cast_view<bf16>();
+
+                    simd<bf16, RC0 * 16> A0 = bf16_load_a_tile<RC0, L2D>(vy, vy_w, vy_h, 0, ncols_dst, ncols, kb);
+                    C0 = xmx::dpas<8, RC0, float, float>(C0, B, A0);
+
+                    if constexpr (RC1 > 0) {
+                        simd<bf16, RC1 * 16> A1 = bf16_load_a_tile<RC1, L2D>(vy, vy_w, vy_h, RC0, ncols_dst, ncols, kb);
+                        C1 = xmx::dpas<8, RC1, float, float>(C1, B, A1);
+                    }
+                }
+
+                if constexpr (KS > 1) {
+                    if (ks > 1) {
+                        const uint32_t base0 = (uint32_t) (lid * NC * NT * sizeof(float));
+                        bf16_slm_store_tile<RC0>(base0, C0);
+                        if constexpr (RC1 > 0) {
+                            bf16_slm_store_tile<RC1>(base0 + (uint32_t) (RC0 * NT * sizeof(float)), C1);
+                        }
+                        barrier();
+                        if (lid != 0) {
+                            return;
+                        }
+                        for (int p = 1; p < ks; ++p) {
+                            const uint32_t bp = (uint32_t) (p * NC * NT * sizeof(float));
+                            bf16_slm_acc_tile<RC0>(bp, C0);
+                            if constexpr (RC1 > 0) {
+                                bf16_slm_acc_tile<RC1>(bp + (uint32_t) (RC0 * NT * sizeof(float)), C1);
+                            }
+                        }
+                    }
+                }
+
+                bf16_store_c_tile<RC0>(dst, C0, 0, ncols_dst, row0, nrows, ldd);
+                if constexpr (RC1 > 0) {
+                    bf16_store_c_tile<RC1>(dst, C1, RC0, ncols_dst, row0, nrows, ldd);
+                }
+            });
+    });
+}
+
+template <int RC0, int RC1, bool L2D>
+static void bf16_esimd_xmx_pick_ks(const void * vx, const float * vy, float * dst,
+                                   const int ncols, const int nrows, const int ncols_dst,
+                                   const int ldd, dpct::queue_ptr stream) {
+    constexpr int NC = RC0 + RC1;
+    constexpr int KS_MAX = (NC <= 8) ? 32 : (NC <= 12 ? 16 : 8);
+    const int n_tiles = (nrows + 15) / 16;
+    const int n_k     = ncols / 16;
+    int ks = 1;
+    while (ks * 2 <= KS_MAX && ks * 2 <= n_k && n_tiles * ks < 1536) {
+        ks *= 2;
+    }
+    if (ks == 1) {
+        bf16_esimd_xmx_launch<RC0, RC1, 1, L2D>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, 1, stream);
+    } else {
+        bf16_esimd_xmx_launch<RC0, RC1, KS_MAX, L2D>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, ks, stream);
+    }
+}
+#endif
+
+bool ggml_sycl_mul_mat_bf16_esimd(
+        const void * vx, const float * vy, float * dst,
+        int ncols, int nrows, int ncols_dst, int ldd, dpct::queue_ptr stream) {
+#if defined(GGML_SYCL_DMMV_HAS_ESIMD) && defined(GGML_SYCL_MMVQ_HAS_XMX) && defined(GGML_SYCL_HAS_BF16)
+    static const int bf16_esimd = ggml_sycl_get_env("GGML_SYCL_BF16_ESIMD", 1);
+    if (!bf16_esimd || !g_ggml_sycl_enable_esimd || !g_ggml_sycl_enable_xmx_esimd) {
+        return false;
+    }
+    if (ncols < 16 || (ncols % 16) != 0 || nrows < 1 || ncols_dst < 1 || ncols_dst > 16) {
+        return false;
+    }
+    const bool l2d = (((uintptr_t) vx % 64) == 0) && (((uintptr_t) vy % 64) == 0) &&
+                     ((ncols * 2) >= 64) && (((ncols * 2) % 16) == 0);
+    if (l2d) {
+        switch (ncols_dst) {
+            case 1:  bf16_esimd_xmx_pick_ks<1, 0, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+            case 2:  bf16_esimd_xmx_pick_ks<2, 0, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+            case 3:  bf16_esimd_xmx_pick_ks<3, 0, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+            case 4:  bf16_esimd_xmx_pick_ks<4, 0, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+            case 5:
+            case 6:  bf16_esimd_xmx_pick_ks<6, 0, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+            case 7:
+            case 8:  bf16_esimd_xmx_pick_ks<8, 0, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+            case 9:  bf16_esimd_xmx_pick_ks<8, 1, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+            case 10: bf16_esimd_xmx_pick_ks<8, 2, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+            case 11:
+            case 12: bf16_esimd_xmx_pick_ks<8, 4, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+            default: bf16_esimd_xmx_pick_ks<8, 8, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
+        }
+    } else {
+        if (ncols_dst == 1) {
+            bf16_esimd_xmx_pick_ks<1, 0, false>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
+        } else if (ncols_dst <= 4) {
+            bf16_esimd_xmx_pick_ks<4, 0, false>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
+        } else if (ncols_dst <= 8) {
+            bf16_esimd_xmx_pick_ks<8, 0, false>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
+        } else {
+            bf16_esimd_xmx_pick_ks<8, 8, false>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED(vx); GGML_UNUSED(vy); GGML_UNUSED(dst);
+    GGML_UNUSED(ncols); GGML_UNUSED(nrows); GGML_UNUSED(ncols_dst); GGML_UNUSED(ldd); GGML_UNUSED(stream);
+    return false;
+#endif
+}
+
 void ggml_sycl_op_dequantize_mul_mat_vec(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -2393,9 +2625,15 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             convert_mul_mat_vec_f16_sycl(src0_dd_i, src1_dfloat, dst_dd_i, ne00, row_diff, stream);
             break;
 #ifdef GGML_SYCL_DMMV_HAS_BF16
-        case GGML_TYPE_BF16:
+        case GGML_TYPE_BF16: {
+            static const int bf16_esimd_n1 = ggml_sycl_get_env("GGML_SYCL_BF16_ESIMD_N1", 1);
+            if (bf16_esimd_n1 && ggml_sycl_xmx_enabled(ctx.device) &&
+                ggml_sycl_mul_mat_bf16_esimd(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, 1, row_diff, stream)) {
+                break;
+            }
             convert_mul_mat_vec_bf16_f32_sycl(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, stream);
             break;
+        }
 #endif
         default:
             printf("ggml_sycl_op_dequantize_mul_mat_vec unsupported GGML_TYPE %d\n", src0->type);

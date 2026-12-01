@@ -49,4 +49,14 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(
     const void * vx, const void * vgate, const float * y,
     float * dst, int ncols, int nrows, dpct::queue_ptr stream);
 
+bool ggml_sycl_mul_mat_bf16_esimd(
+    const void *    vx,
+    const float *   vy,
+    float *         dst,
+    int             ncols,
+    int             nrows,
+    int             ncols_dst,
+    int             ldd,
+    dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_DMMV_HPP
