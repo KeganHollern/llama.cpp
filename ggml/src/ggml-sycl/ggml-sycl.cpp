@@ -5431,7 +5431,10 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
     if (reorder_qw(src0, ctx->stream())) {
         extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
         // Drain one-time reorder BCS memcpy + async_free before any cross-device P2P barrier.
-        ctx->stream()->wait();
+        // Safe only outside active SYCL command_graph recording.
+        if (ggml_sycl_info().active_device_count > 1 && !g_ggml_sycl_enable_graph) {
+            ctx->stream()->wait();
+        }
     }
 }
 
@@ -5473,7 +5476,10 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (reorder_qw(src0, ctx->stream())) {
         extra->optimized_feature.reorder = true;
         // Drain one-time reorder BCS memcpy + async_free before any cross-device P2P barrier.
-        ctx->stream()->wait();
+        // Safe only outside active SYCL command_graph recording.
+        if (ggml_sycl_info().active_device_count > 1 && !g_ggml_sycl_enable_graph) {
+            ctx->stream()->wait();
+        }
     }
 }
 
@@ -7856,8 +7862,34 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 }
 
 #ifdef GGML_SYCL_GRAPH
-static const void * ggml_sycl_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+static int64_t ggml_sycl_graph_batch_tokens(ggml_cgraph * cgraph) {
+    int64_t max_tok = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+            // For MUL_MAT, ne[1] is n_tokens; for MUL_MAT_ID, src[2] (ids) ne[1] is n_tokens.
+            const int64_t nt = (node->op == GGML_OP_MUL_MAT_ID && node->src[2]) ? node->src[2]->ne[1] : node->ne[1];
+            if (nt > max_tok) {
+                max_tok = nt;
+            }
+        }
+    }
+    return max_tok;
+}
+
+static uint64_t ggml_sycl_graph_get_key(ggml_cgraph * cgraph) {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix((uint64_t) (uintptr_t) cgraph->nodes[0]);
+    mix((uint64_t) cgraph->n_nodes);
+    mix((uint64_t) ggml_sycl_graph_batch_tokens(cgraph));
+    return h;
 }
 
 static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph * cgraph) {
@@ -7937,6 +7969,13 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
     // row_diff == src0->ne[1] and src1_ncols == src1->ne[1] there
 #if defined(GGML_SYCL_HAS_BF16)
     if (src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0)) {
+        // Direct Xe2 ESIMD XMX kernel handles small-batch BF16 without oneDNN.
+        if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
+            src1->ne[1] <= 16 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            (src0->ne[0] % 32) == 0 && (src0->ne[1] % 32) == 0 &&
+            ((uintptr_t) src0->data % 64) == 0 && ggml_sycl_xmx_enabled(device)) {
+            return false;
+        }
         return true;
     }
 #endif
@@ -7946,6 +7985,12 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
         return true;
     }
 #endif
+    // Small-batch F32 MUL_MAT uses ggml_sycl_mul_mat_f32_small() without oneDNN/oneMKL.
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->ne[1] <= 16 && (src0->ne[0] % 4) == 0 &&
+        ((uintptr_t) src0->data % 16) == 0 && ((uintptr_t) src1->data % 16) == 0) {
+        return false;
+    }
     // the F32 branch only uses oneDNN for large GEMMs and calls oneMKL directly otherwise
     const int64_t gemm_flops = src0->ne[1] * src1->ne[1] * src0->ne[0];
     return gemm_flops >= SYCL_F32_DNNL_MIN_GEMM_FLOPS;
@@ -8008,9 +8053,16 @@ static bool graph_node_is_in_local_device(ggml_backend_buffer_type_t device_buft
 }
 
 static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgraph * cgraph) {
-    if (ggml_sycl_info().active_device_count > 1) {
+    static const int allow_multi_dev_graph = ggml_sycl_get_env("GGML_SYCL_GRAPH_MULTI_DEV", 0);
+    if (ggml_sycl_info().active_device_count > 1 && !allow_multi_dev_graph) {
         // A sycl_ex::command_graph object can only be created for a single device
         GGML_LOG_DEBUG("%s: disabling SYCL graphs due to multiple devices\n", __func__);
+        return false;
+    }
+    // Only capture SYCL graphs for decode / small speculative verify batches (<= 16 tokens).
+    // Prompt prefills are compute-bound and incur one-time graph finalization overhead.
+    static const int graph_max_tokens = ggml_sycl_get_env("GGML_SYCL_GRAPH_MAX_TOKENS", 16);
+    if (graph_max_tokens > 0 && ggml_sycl_graph_batch_tokens(cgraph) > graph_max_tokens) {
         return false;
     }
 
@@ -8052,13 +8104,11 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
                 }
                 break;
             case GGML_OP_FLASH_ATTN_EXT:
-#ifndef GGML_SYCL_GRAPH_DNNL_SUPPORTED
                 if (ggml_sycl_flash_attn_ext_uses_onednn(ctx->device, node)) {
                     GGML_LOG_DEBUG("%s: disabling SYCL graphs due to %s using oneDNN\n", __func__,
                                    ggml_op_name(node_op));
                     return false;
                 }
-#endif
                 break;
             case GGML_OP_MUL_MAT:
                 // We cannot use graphs with ggml_sycl_mul_mat() when SYCL async memory allocation extensions are not available,
