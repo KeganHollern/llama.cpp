@@ -334,6 +334,60 @@ template <int MR> struct grouped_gemm_esimd_a<block_q8_0, MR> {
     }
 };
 
+// [qs 16][qh 4][d 2], one block a k step
+template <int MR> struct grouped_gemm_esimd_a<block_q5_0, MR> {
+    static constexpr bool supported = true;
+    static constexpr int  qk        = QK5_0;
+    static constexpr bool whole     = false;
+    static constexpr int  slm_bytes = 0;
+    static ESIMD_INLINE void init_slm() {}
+    struct raw {
+        grouped_gemm_esimd::simd<uint32_t, MR * 4> q;
+        grouped_gemm_esimd::simd<uint32_t, MR>     qh;
+        grouped_gemm_esimd::simd<sycl::half, MR>   d;
+    };
+
+    static constexpr grouped_gemm_esimd::field QS = { 0, QK5_0 / 2, 6 },
+                                               QH = { QK5_0 / 2, 4, 2 },
+                                               D  = { QK5_0 / 2 + 4, 2, 0 };
+    static bool ok(const int K, const bool aos) {
+        return K % qk == 0 && (aos || grouped_gemm_esimd::surface_ok(K / 2));
+    }
+    struct sb_t {};
+    template <typename Sl> static ESIMD_INLINE void load_sb(sb_t &, const Sl &, const int) {}
+    template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t &, const Sl & s, const int kb, const int) {
+        using namespace grouped_gemm_esimd;
+        r.q                   = s.template rows<4>(QS, kb, 0);
+        r.qh                  = s.u32(QH, kb, 0);
+        simd<uint16_t, MR> dh = s.u16(D, kb, 0);
+        r.d                   = dh.template bit_cast_view<sycl::half>();
+    }
+    template <int g> static ESIMD_INLINE grouped_gemm_esimd::a_halves decode(raw & r) {
+        using namespace grouped_gemm_esimd;
+        auto qb = r.q.template select<GROUPED_GEMM_RC * 4, 1>(g * GROUPED_GEMM_RC * 4).template bit_cast_view<uint8_t>();
+        simd<uint32_t, GROUPED_GEMM_RC * 16> qhr =
+            r.qh.template select<GROUPED_GEMM_RC, 1>(g * GROUPED_GEMM_RC)
+                .template replicate_vs_w_hs<GROUPED_GEMM_RC, 1, 16, 0>(0);
+        simd<uint32_t, GROUPED_GEMM_RC * 16> k0(0, 1);
+        k0 &= 15;
+        simd<sycl::half, GROUPED_GEMM_RC * 16> dr =
+            r.d.template select<GROUPED_GEMM_RC, 1>(g * GROUPED_GEMM_RC)
+                .template replicate_vs_w_hs<GROUPED_GEMM_RC, 1, 16, 0>(0);
+        simd<int16_t, GROUPED_GEMM_RC * 16> q0 =
+            simd<int16_t, GROUPED_GEMM_RC * 16>(qb & 0x0Fu) |
+            simd<int16_t, GROUPED_GEMM_RC * 16>(((qhr >> k0) & 1u) << 4);
+        simd<int16_t, GROUPED_GEMM_RC * 16> q1 =
+            simd<int16_t, GROUPED_GEMM_RC * 16>(qb >> 4) |
+            simd<int16_t, GROUPED_GEMM_RC * 16>(((qhr >> (k0 + 16)) & 1u) << 4);
+        a_halves v;
+        v.template select<GROUPED_GEMM_RC * 16, 1>(0) =
+            simd<sycl::half, GROUPED_GEMM_RC * 16>(q0 - 16) * dr;
+        v.template select<GROUPED_GEMM_RC * 16, 1>(GROUPED_GEMM_RC * 16) =
+            simd<sycl::half, GROUPED_GEMM_RC * 16>(q1 - 16) * dr;
+        return v;
+    }
+};
+
 // [qs 16][d], one block a k step
 template <int MR> struct grouped_gemm_esimd_a<block_iq4_nl, MR> {
     static constexpr bool supported = true;
@@ -1187,3 +1241,4 @@ GROUPED_GEMM_ESIMD_INSTANCE(block_q2_K)
 GROUPED_GEMM_ESIMD_INSTANCE(block_q6_K)
 GROUPED_GEMM_ESIMD_INSTANCE(block_q5_K)
 GROUPED_GEMM_ESIMD_INSTANCE(block_q4_K)
+GROUPED_GEMM_ESIMD_INSTANCE(block_q5_0)

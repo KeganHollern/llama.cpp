@@ -100,6 +100,8 @@ enum ggml_sycl_xmx_gather_type {
     GGML_SYCL_XMX_GATHER_Q3_K     = 1 << 14,
     GGML_SYCL_XMX_GATHER_NVFP4    = 1 << 15,
     GGML_SYCL_XMX_GATHER_BF16     = 1 << 16,
+    GGML_SYCL_XMX_GATHER_Q5_0     = 1 << 17,
+    GGML_SYCL_XMX_GATHER_Q2_0     = 1 << 18,
 };
 static constexpr int GGML_SYCL_XMX_GATHER_TYPES_DEFAULT = ~0;
 extern int g_ggml_sycl_xmx_gather_types;

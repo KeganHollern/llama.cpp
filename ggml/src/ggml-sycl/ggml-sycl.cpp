@@ -854,6 +854,7 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
         // set reorder extra buffer based on supported type
         switch (tensor->type) {
             case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q5_0:
             case GGML_TYPE_Q8_0:
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q3_K:
@@ -5224,6 +5225,18 @@ static bool reorder_qw_planar_moe(const char * name, uint8_t * data_device, size
     return true;
 }
 
+static bool reorder_qw_q5_0_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
+    return reorder_qw_planar_moe<block_q5_0>(__func__, data_device, expert_bytes, n_expert,
+        offsetof(block_q5_0, qs), QK5_0 / 2,
+        [](const block_q5_0 & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+            uint8_t * qh = tail + (size_t) ib * sizeof(uint32_t);
+            for (int j = 0; j < 4; ++j) {
+                qh[j] = x.qh[j];
+            }
+            reinterpret_cast<ggml_half *>(tail + (size_t) nblocks * sizeof(uint32_t))[ib] = x.d;
+        }, stream);
+}
+
 static bool reorder_qw_q2_k_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
     return reorder_qw_planar_moe<block_q2_K>(__func__, data_device, expert_bytes, n_expert,
         offsetof(block_q2_K, qs), QK_K / 4,
@@ -5288,6 +5301,8 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
     if (src0->ne[2] > 1) {
         GGML_ASSERT((size_t) size == (size_t) src0->ne[2] * src0->nb[2]);
         switch (src0->type) {
+            case GGML_TYPE_Q5_0:
+                return reorder_qw_q5_0_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_Q8_0:
                 return reorder_qw_q8_0_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_Q2_K:
@@ -5391,14 +5406,15 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (!g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder) {
         return;
     }
-    if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q2_K && src0->type != GGML_TYPE_Q3_K &&
-        src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K &&
-        src0->type != GGML_TYPE_MXFP4 && src0->type != GGML_TYPE_IQ3_XXS && src0->type != GGML_TYPE_IQ3_S &&
-        src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_IQ4_XS) {
+    if (src0->type != GGML_TYPE_Q5_0 && src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q2_K &&
+        src0->type != GGML_TYPE_Q3_K && src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K &&
+        src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4 && src0->type != GGML_TYPE_IQ3_XXS &&
+        src0->type != GGML_TYPE_IQ3_S && src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_IQ4_XS) {
         return;
     }
-    // MXFP4, IQ4_NL, and IQ4_XS reorder kernels use 8/16-byte vector loads, so every expert slice must stay aligned.
-    if ((src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_IQ4_XS) &&
+    // Q5_0, MXFP4, IQ4_NL, and IQ4_XS reorder kernels use 8/16-byte vector loads, so every expert slice must stay aligned.
+    if ((src0->type == GGML_TYPE_Q5_0 || src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_IQ4_NL ||
+         src0->type == GGML_TYPE_IQ4_XS) &&
         (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
         return;
     }
@@ -5510,6 +5526,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
 
     // check data types and tensor shapes for custom matrix multiplication kernels:
     bool use_dequantize_mul_mat_vec = can_use_dequantize_mul_mat_vec(src0, src1, dst);
+    if (src0->type == GGML_TYPE_Q5_0 && src0->extra &&
+        static_cast<const ggml_tensor_extra_gpu *>(src0->extra)->optimized_feature.reorder) {
+        use_dequantize_mul_mat_vec = false;
+    }
     if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
         use_dequantize_mul_mat_vec = false;
     }
