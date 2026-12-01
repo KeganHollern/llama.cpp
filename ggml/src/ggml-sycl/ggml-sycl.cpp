@@ -5177,6 +5177,106 @@ static bool reorder_qw_iq4(uint8_t * data_device, size_t size, dpct::queue_ptr s
         }, stream);
 }
 
+template <typename block_t, typename WriteTail>
+static bool reorder_qw_planar_moe(const char * name, uint8_t * data_device, size_t expert_bytes, int64_t n_expert,
+                                  size_t head_offset, size_t head_bytes, WriteTail write_tail, dpct::queue_ptr stream) {
+    GGML_ASSERT(expert_bytes % sizeof(block_t) == 0);
+    GGML_ASSERT(head_offset + head_bytes <= sizeof(block_t));
+    const int64_t blocks_per_expert = (int64_t) (expert_bytes / sizeof(block_t));
+    const size_t  max_chunk_bytes   = 32u << 20;
+    const int64_t chunk_experts     = std::max<int64_t>(1, std::min<int64_t>(n_expert, (int64_t) (max_chunk_bytes / expert_bytes)));
+
+    sycl_reorder_temp_buffer tmp(stream, (size_t) chunk_experts * expert_bytes);
+    if (!tmp) {
+        GGML_LOG_WARN("%s: failed to allocate %zu bytes for reorder temp buffer, skipping reorder\n", name,
+                      (size_t) chunk_experts * expert_bytes);
+        return false;
+    }
+    uint8_t * tmp_buf = static_cast<uint8_t *>(tmp.ptr);
+
+    for (int64_t e0 = 0; e0 < n_expert; e0 += chunk_experts) {
+        const int64_t n_chunk = std::min(chunk_experts, n_expert - e0);
+        uint8_t *     chunk   = data_device + (size_t) e0 * expert_bytes;
+
+        sycl::event copy_event;
+        SYCL_CHECK(CHECK_TRY_ERROR(copy_event = stream->memcpy(tmp_buf, chunk, (size_t) n_chunk * expert_bytes)));
+        if (!g_ggml_sycl_use_async_mem_op) {
+            copy_event.wait();
+        }
+
+        const int64_t total_blocks = blocks_per_expert * n_chunk;
+        auto reorder_event = stream->parallel_for((size_t) total_blocks, [=](auto gb_) {
+            const int64_t   gb   = (int64_t) gb_;
+            const int64_t   e    = gb / blocks_per_expert;
+            const int64_t   ib   = gb % blocks_per_expert;
+            const block_t * x    = (const block_t *) (tmp_buf + (size_t) e * expert_bytes);
+            uint8_t *       base = chunk + (size_t) e * expert_bytes;
+            const uint8_t * src  = (const uint8_t *) (x + ib) + head_offset;
+            for (size_t j = 0; j < head_bytes; ++j) {
+                base[(size_t) ib * head_bytes + j] = src[j];
+            }
+            write_tail(x[ib], ib, base + (size_t) blocks_per_expert * head_bytes, blocks_per_expert);
+        });
+        if (!g_ggml_sycl_use_async_mem_op) {
+            reorder_event.wait_and_throw();
+        }
+    }
+    return true;
+}
+
+static bool reorder_qw_q2_k_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
+    return reorder_qw_planar_moe<block_q2_K>(__func__, data_device, expert_bytes, n_expert,
+        offsetof(block_q2_K, qs), QK_K / 4,
+        [](const block_q2_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+            uint8_t * scales = tail;
+            for (int j = 0; j < QK_K / 16; ++j) {
+                scales[ib * (QK_K / 16) + j] = x.scales[j];
+            }
+            ((sycl::half2 *) (scales + (QK_K / 16) * nblocks))[ib] = x.dm;
+        }, stream);
+}
+
+static bool reorder_qw_iq3_xxs_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
+    return reorder_qw_planar_moe<block_iq3_xxs>(__func__, data_device, expert_bytes, n_expert,
+        offsetof(block_iq3_xxs, qs), 3 * QK_K / 8,
+        [](const block_iq3_xxs & x, int64_t ib, uint8_t * tail, int64_t) {
+            reinterpret_cast<ggml_half *>(tail)[ib] = x.d;
+        }, stream);
+}
+
+static bool reorder_qw_iq3_s_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
+    return reorder_qw_planar_moe<block_iq3_s>(__func__, data_device, expert_bytes, n_expert,
+        offsetof(block_iq3_s, qs), QK_K / 4,
+        [](const block_iq3_s & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+            uint8_t * qh       = tail;
+            uint8_t * signs    = qh + (QK_K / 32) * nblocks;
+            uint8_t * metadata = signs + (QK_K / 8) * nblocks + ib * (sizeof(ggml_half) + IQ3S_N_SCALE);
+            for (int j = 0; j < QK_K / 32; ++j) {
+                qh[ib * (QK_K / 32) + j] = x.qh[j];
+            }
+            for (int j = 0; j < QK_K / 8; ++j) {
+                signs[ib * (QK_K / 8) + j] = x.signs[j];
+            }
+            *reinterpret_cast<ggml_half *>(metadata) = x.d;
+            for (int j = 0; j < IQ3S_N_SCALE; ++j) {
+                metadata[sizeof(ggml_half) + j] = x.scales[j];
+            }
+        }, stream);
+}
+
+template <typename block_t>
+static bool reorder_qw_iq4_moe(uint8_t * data_device, size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
+    constexpr size_t record_size = offsetof(block_t, qs);
+    return reorder_qw_planar_moe<block_t>(__func__, data_device, expert_bytes, n_expert,
+        record_size, sizeof(block_t) - record_size,
+        [](const block_t & x, int64_t ib, uint8_t * tail, int64_t) {
+            const uint8_t * record = reinterpret_cast<const uint8_t *>(&x);
+            for (size_t j = 0; j < record_size; ++j) {
+                tail[ib * record_size + j] = record[j];
+            }
+        }, stream);
+}
+
 static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
     uint8_t * data_device = (uint8_t *) src0->data;
     size_t ncols = src0->ne[0];
@@ -5190,6 +5290,8 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
         switch (src0->type) {
             case GGML_TYPE_Q8_0:
                 return reorder_qw_q8_0_moe(data_device, src0->nb[2], src0->ne[2], stream);
+            case GGML_TYPE_Q2_K:
+                return reorder_qw_q2_k_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_Q3_K:
                 return reorder_qw_q3_k_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_Q4_K:
@@ -5200,6 +5302,14 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
                 return reorder_qw_q6_k_moe(data_device, src0->nb[2], src0->ne[2], stream);
             case GGML_TYPE_MXFP4:
                 return reorder_qw_mxfp4_moe(data_device, src0->nb[2], src0->ne[2], stream);
+            case GGML_TYPE_IQ3_XXS:
+                return reorder_qw_iq3_xxs_moe(data_device, src0->nb[2], src0->ne[2], stream);
+            case GGML_TYPE_IQ3_S:
+                return reorder_qw_iq3_s_moe(data_device, src0->nb[2], src0->ne[2], stream);
+            case GGML_TYPE_IQ4_NL:
+                return reorder_qw_iq4_moe<block_iq4_nl>(data_device, src0->nb[2], src0->ne[2], stream);
+            case GGML_TYPE_IQ4_XS:
+                return reorder_qw_iq4_moe<block_iq4_xs>(data_device, src0->nb[2], src0->ne[2], stream);
             default:
                 return false;
         }
@@ -5281,12 +5391,24 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
     if (!g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder) {
         return;
     }
-    if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q3_K && src0->type != GGML_TYPE_Q4_K &&
-        src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_MXFP4) {
+    if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q2_K && src0->type != GGML_TYPE_Q3_K &&
+        src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q5_K && src0->type != GGML_TYPE_Q6_K &&
+        src0->type != GGML_TYPE_MXFP4 && src0->type != GGML_TYPE_IQ3_XXS && src0->type != GGML_TYPE_IQ3_S &&
+        src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_IQ4_XS) {
         return;
     }
-    // The MXFP4 reorder kernels use 8-byte vector loads, so every expert slice must stay aligned.
-    if (src0->type == GGML_TYPE_MXFP4 && (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
+    // MXFP4, IQ4_NL, and IQ4_XS reorder kernels use 8/16-byte vector loads, so every expert slice must stay aligned.
+    if ((src0->type == GGML_TYPE_MXFP4 || src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_IQ4_XS) &&
+        (src0->nb[2] % 16 != 0 || (uintptr_t) src0->data % 16 != 0)) {
+        return;
+    }
+    if (src0->type == GGML_TYPE_Q2_K && (src0->nb[2] % 4 != 0 || (uintptr_t) src0->data % 4 != 0)) {
+        return;
+    }
+    if (src0->type == GGML_TYPE_IQ3_XXS && (src0->nb[2] % 8 != 0 || (uintptr_t) src0->data % 8 != 0)) {
+        return;
+    }
+    if (src0->type == GGML_TYPE_IQ3_S && (src0->nb[2] % 2 != 0 || (uintptr_t) src0->data % 2 != 0)) {
         return;
     }
     // The grouped GEMM loads reordered Q3_K qs and hmask as 16-byte vectors.

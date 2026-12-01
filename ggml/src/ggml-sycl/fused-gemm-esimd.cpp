@@ -390,15 +390,15 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq4_xs, MR> {
         grouped_gemm_esimd::simd<uint32_t, MR> sl;  // scales_l, 4 bytes
     };
 
-    static constexpr grouped_gemm_esimd::field      QS = { 0, QK_K / 2, 8 }, D = { QK_K / 2, 2, 0 },
-                                                    SH = { QK_K / 2 + 2, 2, 2 }, SL = { QK_K / 2 + 4, 4, 4 };
+    // Reordered layout is [qs (128B/blk)][{d, scales_h, scales_l} (8B/blk)], matching AoS offset 0..7.
+    static constexpr grouped_gemm_esimd::field      QS = { 0, QK_K / 2, 8 }, META = { QK_K / 2, 8, 0 };
     static bool ok(const int K, const bool) { return K % qk == 0; }
     template <typename Sl> static ESIMD_INLINE void load_sb(sb_t & sb, const Sl & s, const int ib) {
         using namespace grouped_gemm_esimd;
-        simd<uint16_t, MR> dh = s.u16(D, ib, 0);
+        simd<uint16_t, MR> dh = s.u16(META, ib, 0);
         sb.d  = simd<sycl::half, MR>(dh.template bit_cast_view<sycl::half>());
-        sb.sh = s.u16(SH, ib, 0);
-        sb.sl = s.u32(SL, ib, 0);
+        sb.sh = s.u16(META, ib, 2);
+        sb.sl = s.u32(META, ib, 4);
     }
     template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t & sb, const Sl & s, const int kb, const int j) {
         using namespace grouped_gemm_esimd;
