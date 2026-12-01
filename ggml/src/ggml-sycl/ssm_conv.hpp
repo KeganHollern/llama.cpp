@@ -25,6 +25,7 @@ struct ggml_sycl_conv_window_match {
     const ggml_tensor * set_rows   = nullptr;
     bool                apply_silu = false;
     bool                residual_x = false;
+    bool                in_place   = false;
     float               out_scale  = 1.0f;
 };
 

@@ -145,4 +145,17 @@ void ggml_sycl_op_situ_fused(ggml_backend_sycl_context & ctx, const ggml_tensor 
 void ggml_sycl_op_scale_tanh_scale_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * src,
                                          ggml_tensor * dst, float s0, float s1);
 
+// Fused UNARY(tanh|sigmoid|silu) + MUL + ADD/SUB:
+//   sub_mode == 0: dst = acc + op(x) * scale
+//   sub_mode == 1: dst = acc - op(x) * scale
+//   sub_mode == 2: dst = op(x) * scale - acc
+void ggml_sycl_op_unary_mul_bin_fused(ggml_backend_sycl_context & ctx, ggml_unary_op op, int sub_mode,
+                                      const ggml_tensor * x, const ggml_tensor * scale, const ggml_tensor * acc,
+                                      ggml_tensor * dst);
+
+// Fused MoE weighted expert reduction: dst[tok, c] = sum_{e=0}^{k-1} experts[tok, e, c] * weights[tok, e]
+// weights may be nullptr for unweighted K-way expert sum.
+void ggml_sycl_op_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * experts,
+                                         const ggml_tensor * weights, ggml_tensor * dst);
+
 #endif // GGML_SYCL_ELEMENTWISE_HPP
