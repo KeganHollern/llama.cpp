@@ -132,7 +132,8 @@ bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, bool reordered, const v
 bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
                                    int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,
                                    ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
-                                   dpct::queue_ptr stream);
+                                   dpct::queue_ptr stream,
+                                   ggml_sycl_grouped_gemm_rows zero_dst = {}, int64_t zero_cols = 0);
 
 bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool reordered, int32_t src1_prec,
                                                       int64_t n_as, int64_t n_ids, int64_t n_tokens,
@@ -144,6 +145,6 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
                                            int32_t src1_prec, const ggml_sycl_grouped_gemm_rows & dst,
                                            const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as,
                                            int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, ggml_sycl_pool & pool,
-                                           dpct::queue_ptr stream);
+                                           dpct::queue_ptr stream, ggml_sycl_scale_args scale = {});
 
 #endif // GGML_SYCL_FUSED_GEMM_HPP
