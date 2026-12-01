@@ -464,9 +464,9 @@ static void launch_gated_delta_net(const float *   q_d,
                              });
     };
     // gdn_cols_wide columns per warp cut the q/k loads but launch fewer warps, so with few heads 1 column is faster.
-    // The 1024-warp switch point is measured on Arc Pro B70.
+    // 768 warps covers H=24 (Qwen3.8-27B TP=2) as well as H>=32 on Arc Pro B70.
     auto launch_sv = [&](auto sv_c) {
-        if (H * n_seqs * S_v / gdn_cols_wide >= 1024) {
+        if (H * n_seqs * S_v / gdn_cols_wide >= 768) {
             launch(sv_c, std::integral_constant<int, gdn_cols_wide>{});
         } else {
             launch(sv_c, std::integral_constant<int, 1>{});
@@ -597,7 +597,10 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     }
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
-    if (src_pk == nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
+    // ESIMD uses 1 thread per state column (128 threads/head) with no cross-column q/k sharing,
+    // so it beats the C=4 warp kernel only at small head counts (H * n_seqs <= 16 on Arc Pro B70).
+    if (src_pk == nullptr && !kda && S_v == 128 && H * n_seqs <= 16 &&
+        g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
         launch_gated_delta_net_esimd(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3,
                                      sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
         return;
