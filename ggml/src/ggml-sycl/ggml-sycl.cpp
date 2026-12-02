@@ -1061,6 +1061,91 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// Copy n_copies rows in one call. -sm tensor downloads split KV/state tensors this way; the generic fallback does one synchronous get_tensor per row.
+static void ggml_backend_sycl_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
+                                                   void * data, size_t offset, size_t size,
+                                                   size_t n_copies, size_t stride_tensor,
+                                                   size_t stride_data) try {
+    if (n_copies == 0 || size == 0) {
+        return;
+    }
+    ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
+    char * dst = (char *) data;
+    ggml_sycl_set_device(ctx->device);
+
+    constexpr size_t chunk = 1*1024*1024;
+    constexpr size_t n_max = 4;
+    sycl::queue & q = *ctx->stream;
+
+    if (stride_tensor != size || size > chunk) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_sycl_buffer_get_tensor(buffer, tensor, dst + i * stride_data, offset + i * stride_tensor, size);
+        }
+        return;
+    }
+
+    if (ctx->download_staging == nullptr) {
+        ctx->download_staging = (char *) sycl::malloc_host(n_max * chunk, q);
+    }
+    if (ctx->download_staging == nullptr) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_sycl_buffer_get_tensor(buffer, tensor, dst + i * stride_data, offset + i * stride_tensor, size);
+        }
+        return;
+    }
+
+    // src rows are contiguous on device: double-buffer pinned downloads and scatter rows on CPU
+    const char * src           = (const char *) tensor->data + offset;
+    const size_t rows_per_slot = chunk / size;
+    size_t       cur_i0        = 0;
+    size_t       cur_n         = std::min(rows_per_slot, n_copies);
+    int          cur_s         = 0;
+    sycl::event  cur_ev        = q.memcpy(ctx->download_staging + cur_s * chunk, src + cur_i0 * size, cur_n * size);
+
+    while (cur_i0 < n_copies) {
+        const size_t next_i0  = cur_i0 + cur_n;
+        const bool   has_next = next_i0 < n_copies;
+        const size_t next_n   = has_next ? std::min(rows_per_slot, n_copies - next_i0) : 0;
+        const int    next_s   = cur_s ^ 1;
+        sycl::event  next_ev;
+        if (has_next) {
+            next_ev = q.memcpy(ctx->download_staging + next_s * chunk, src + next_i0 * size, next_n * size);
+        }
+        // Pre-fault destination pages inside our own row slice [0..size) while DMA is in flight
+        if (cur_n * size >= 64 * 1024) {
+            constexpr size_t page = 4096;
+            if (stride_data == size) {
+                for (size_t off = 0; off < cur_n * size; off += page) {
+                    ((volatile char *) dst)[cur_i0 * stride_data + off] = 0;
+                }
+            } else {
+                const size_t step = std::max<size_t>(1, page / stride_data);
+                for (size_t i = 0; i < cur_n; i += step) {
+                    ((volatile char *) dst)[(cur_i0 + i) * stride_data] = 0;
+                }
+            }
+        }
+        cur_ev.wait_and_throw();
+        const char * stage = ctx->download_staging + cur_s * chunk;
+        if (stride_data == size) {
+            memcpy(dst + cur_i0 * stride_data, stage, cur_n * size);
+        } else {
+            for (size_t i = 0; i < cur_n; ++i) {
+                memcpy(dst + (cur_i0 + i) * stride_data, stage + i * size, size);
+            }
+        }
+        cur_i0 = next_i0;
+        cur_n  = next_n;
+        cur_s  = next_s;
+        cur_ev = next_ev;
+    }
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
+
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
 static bool ggml_sycl_is_l0_discrete_gpu(int device) {
     return ggml_sycl_info().devices[device].l0_discrete_gpu;
@@ -1258,7 +1343,7 @@ static const ggml_backend_buffer_i ggml_backend_sycl_buffer_interface = {
     /* .set_tensor      = */ ggml_backend_sycl_buffer_set_tensor,
     /* .get_tensor      = */ ggml_backend_sycl_buffer_get_tensor,
     /* .set_tensor_2d   = */ ggml_backend_sycl_buffer_set_tensor_2d,
-    /* .get_tensor_2d   = */ NULL,
+    /* .get_tensor_2d   = */ ggml_backend_sycl_buffer_get_tensor_2d,
     /* .cpy_tensor      = */ ggml_backend_sycl_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_sycl_buffer_clear,
     /* .reset           = */ ggml_backend_sycl_buffer_reset,
