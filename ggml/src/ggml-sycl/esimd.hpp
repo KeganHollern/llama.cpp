@@ -1160,6 +1160,65 @@ template <bool SR> struct xmx_traits_iq4_nl : xmx_traits_base<SR, 16, xmx_scale_
     }
 };
 
+// Q4_0 reorder layout: [qs: nrows*bpr*128 bytes] [d: 8 halfs per 256 weights]
+// Each 16-byte block holds 32 nibbles (u4 - 8 -> s8): low nibbles = weights 0..15, high nibbles = weights 16..31.
+template <bool SR> struct xmx_traits_q4_0 : xmx_traits_base<SR, 16, xmx_scale_kind::plain> {
+    struct ctx : xmx_ctx_base {
+        const uint8_t *    qs;
+        const sycl::half * dh;
+        unsigned           pq;
+    };
+
+    static ESIMD_INLINE ctx make(const void * vx, int nrows, int bpr, int row0) {
+        const size_t nb = (size_t) nrows * bpr;
+        ctx          c;
+        xmx_ctx_init(c, nrows, bpr, row0);
+        c.qs = (const uint8_t *) vx;
+        c.dh = (const sycl::half *) (c.qs + nb * (QK_K / 2));
+        c.pq = xmx_pitch(bpr, QK_K / 2);
+        return c;
+    }
+
+    struct scales_t {
+        xmx_row_scales<8> d;
+    };
+
+    static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
+        using namespace sycl::ext::intel::esimd;
+        scales_t           s;
+        simd<uint32_t, 16> blk = (rows * c.bpr + sb) * (QK_K / QK4_0);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            s.d.v[j] = convert<float>(gather<sycl::half, 16>(c.dh, (blk + j) * (uint32_t) sizeof(sycl::half)));
+        }
+        return s;
+    }
+
+    using part_t = typename xmx_traits_iq4_xs<SR>::part_t;
+
+    static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
+        part_t p;
+        p.a = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
+        p.b = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
+        return p;
+    }
+
+    static ESIMD_INLINE simd<uint32_t, 128> unpack(const part_t & p, int g, int /*part*/) {
+        using namespace sycl::ext::intel::esimd;
+        simd<uint32_t, 128> src = (g < 2) ? p.a : p.b;
+        simd<uint32_t, 64>  q   = src.template select<64, 1>((g & 1) * 64);
+        simd<uint8_t, 256>  qb  = q.template bit_cast_view<uint8_t>();
+        simd<uint8_t, 256>  lob = qb & (uint8_t) 0x0Fu;
+        simd<uint8_t, 256>  hib = qb >> (uint8_t) 4u;
+        simd<int8_t, 256>   lo  = lob.template bit_cast_view<int8_t>() - (int8_t) 8;
+        simd<int8_t, 256>   hi  = hib.template bit_cast_view<int8_t>() - (int8_t) 8;
+        simd<uint32_t, 128> out;
+        out.template select<64, 1>(0)  = lo.template bit_cast_view<uint32_t>();
+        out.template select<64, 1>(64) = hi.template bit_cast_view<uint32_t>();
+        return out;
+    }
+};
+
 template <bool SR> using xmx_traits_q4_k = xmx_traits_q45_k<false, SR>;
 template <bool SR> using xmx_traits_q5_k = xmx_traits_q45_k<true, SR>;
 
