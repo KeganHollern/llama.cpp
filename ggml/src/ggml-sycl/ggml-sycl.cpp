@@ -5604,6 +5604,8 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
         // KQ + KQV multi-batch
         ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
+    } else if (!split && ggml_sycl_mul_mat_f32_small_k(ctx, src0, src1, dst)) {
+        return;
     } else if (!split && can_use_mul_mat_batched_f32(src0, src1, dst)) {
         ggml_sycl_mul_mat_batched_f32(ctx, src0, src1, dst);
     } else if (use_dequantize_mul_mat_vec) {
@@ -7648,26 +7650,47 @@ static int ggml_sycl_try_fuse_situ(ggml_backend_sycl_context & ctx, const ggml_c
     return 8 + off;
 }
 
-// Fused depth-attention mix(): {MUL_MAT(states, queries), SOFT_MAX, TRANSPOSE(states), CONT, MUL_MAT(scores, states_cont)}.
+// Fused depth-attention mix():
+//   5-op (T == 1): {MUL_MAT(states, queries), SOFT_MAX, TRANSPOSE(states), CONT, MUL_MAT(scores, states_cont)}
+//   6-op (T >  1): {REPEAT(query), MUL_MAT(states, queries), SOFT_MAX, TRANSPOSE(states), CONT, MUL_MAT(scores, states_cont)}
 static int ggml_sycl_try_fuse_depth_mix(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const int fuse_depth_mix = ggml_sycl_get_env("GGML_SYCL_FUSE_DEPTH_MIX", 1);
-    if (!g_ggml_sycl_enable_fusion || !fuse_depth_mix || i + 4 >= cgraph->n_nodes) {
+    if (!g_ggml_sycl_enable_fusion || !fuse_depth_mix) {
         return 0;
     }
-    // Include the read-only TRANSPOSE view (i + 2) in outputs so ggml_can_fuse_subgraph
-    // does not reject it for having an external view_src (states); verify cont is its sole consumer below.
-    if (!ggml_can_fuse_subgraph(cgraph, i,
-            { GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT }, { i + 2, i + 4 })) {
+    const bool has_repeat = (cgraph->nodes[i]->op == GGML_OP_REPEAT);
+    const int  off        = has_repeat ? 1 : 0;
+    if (i + 4 + off >= cgraph->n_nodes) {
         return 0;
     }
-    const ggml_tensor * mm0   = cgraph->nodes[i + 0];
-    const ggml_tensor * sm    = cgraph->nodes[i + 1];
-    const ggml_tensor * tr    = cgraph->nodes[i + 2];
-    const ggml_tensor * cont  = cgraph->nodes[i + 3];
-    ggml_tensor *       mm1   = cgraph->nodes[i + 4];
+    if (has_repeat) {
+        if (!ggml_can_fuse_subgraph(cgraph, i,
+                { GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT },
+                { i + 3, i + 5 })) {
+            return 0;
+        }
+    } else {
+        // Include the read-only TRANSPOSE view (i + 2) in outputs so ggml_can_fuse_subgraph
+        // does not reject it for having an external view_src (states); verify cont is its sole consumer below.
+        if (!ggml_can_fuse_subgraph(cgraph, i,
+                { GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT },
+                { i + 2, i + 4 })) {
+            return 0;
+        }
+    }
+    const ggml_tensor * rep   = has_repeat ? cgraph->nodes[i] : nullptr;
+    const ggml_tensor * mm0   = cgraph->nodes[i + off + 0];
+    const ggml_tensor * sm    = cgraph->nodes[i + off + 1];
+    const ggml_tensor * tr    = cgraph->nodes[i + off + 2];
+    const ggml_tensor * cont  = cgraph->nodes[i + off + 3];
+    ggml_tensor *       mm1   = cgraph->nodes[i + off + 4];
 
-    const ggml_tensor * states  = mm0->src[0];
-    const ggml_tensor * queries = mm0->src[1];
+    const ggml_tensor * states = mm0->src[0];
+    const ggml_tensor * q_in   = mm0->src[1];
+    if (has_repeat && q_in != rep) {
+        return 0;
+    }
+    const ggml_tensor * queries = has_repeat ? rep->src[0] : q_in;
     if (!states || !queries || sm->src[0] != mm0 || sm->src[1] != nullptr || sm->src[2] != nullptr ||
         tr->src[0] != states || cont->src[0] != tr || mm1->src[0] != sm || mm1->src[1] != cont) {
         return 0;
@@ -7690,6 +7713,9 @@ static int ggml_sycl_try_fuse_depth_mix(ggml_backend_sycl_context & ctx, const g
     const int64_t T  = states->ne[2];
     const int64_t Q  = queries->ne[1];
     const int64_t Tq = queries->ne[2];
+    if (has_repeat && (rep->ne[0] != D || rep->ne[1] != Q || rep->ne[2] != T || rep->ne[3] != 1 || Tq != 1)) {
+        return 0;
+    }
     if (states->ne[3] != 1 || queries->ne[3] != 1 || mm1->ne[3] != 1 ||
         queries->ne[0] != D || (Tq != T && Tq != 1) ||
         mm1->ne[0] != Q || mm1->ne[1] != D || mm1->ne[2] != T ||
@@ -7700,12 +7726,105 @@ static int ggml_sycl_try_fuse_depth_mix(ggml_backend_sycl_context & ctx, const g
         ((uintptr_t) mm1->data % 16) != 0) {
         return 0;
     }
-    if (ggml_sycl_ranges_overlap(mm1->data, ggml_nbytes(mm1), states->data, ggml_nbytes(states)) ||
-        ggml_sycl_ranges_overlap(mm1->data, ggml_nbytes(mm1), queries->data, ggml_nbytes(queries))) {
+    const bool overlap =
+        ggml_sycl_ranges_overlap(mm1->data, ggml_nbytes(mm1), states->data, ggml_nbytes(states)) ||
+        ggml_sycl_ranges_overlap(mm1->data, ggml_nbytes(mm1), queries->data, ggml_nbytes(queries));
+    if (overlap) {
+        ggml_sycl_pool_alloc<float> tmp_out(ctx.pool(), (size_t) (Q * D * T));
+        ggml_tensor mm1_tmp = *mm1;
+        mm1_tmp.data = tmp_out.get();
+        ggml_sycl_op_depth_mix_fused(ctx, states, queries, &mm1_tmp, scale);
+        ctx.stream()->memcpy(mm1->data, tmp_out.get(), ggml_nbytes(mm1));
+    } else {
+        ggml_sycl_op_depth_mix_fused(ctx, states, queries, mm1, scale);
+    }
+    return 4 + off;
+}
+
+// Fused 8-op Inkling loop controller:
+//   {MUL_MAT(w_f, gate), UNARY(TANH), MUL(f, cur), SUB(cur, f*cur), MUL_MAT(w_g, gate), UNARY(TANH), MUL(g, msg), ADD}
+static int ggml_sycl_try_fuse_loop_ctrl(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_loop_ctrl = ggml_sycl_get_env("GGML_SYCL_FUSE_LOOP_CTRL", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_loop_ctrl || i + 7 >= cgraph->n_nodes) {
         return 0;
     }
-    ggml_sycl_op_depth_mix_fused(ctx, states, queries, mm1, scale);
-    return 4;
+    if (!ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB,
+              GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 7 })) {
+        return 0;
+    }
+    const ggml_tensor * mm_f  = cgraph->nodes[i + 0];
+    const ggml_tensor * th_f  = cgraph->nodes[i + 1];
+    const ggml_tensor * mul_f = cgraph->nodes[i + 2];
+    const ggml_tensor * sub_f = cgraph->nodes[i + 3];
+    const ggml_tensor * mm_g  = cgraph->nodes[i + 4];
+    const ggml_tensor * th_g  = cgraph->nodes[i + 5];
+    const ggml_tensor * mul_g = cgraph->nodes[i + 6];
+    ggml_tensor *       add_o = cgraph->nodes[i + 7];
+
+    if (ggml_get_unary_op(th_f) != GGML_UNARY_OP_TANH || ggml_get_unary_op(th_g) != GGML_UNARY_OP_TANH) {
+        return 0;
+    }
+    if (th_f->src[0] != mm_f || th_g->src[0] != mm_g) {
+        return 0;
+    }
+    const ggml_tensor * w_f  = mm_f->src[0];
+    const ggml_tensor * gate = mm_f->src[1];
+    const ggml_tensor * w_g  = mm_g->src[0];
+    if (!w_f || !w_g || !gate || mm_g->src[1] != gate) {
+        return 0;
+    }
+    if (ggml_get_src_scale(mm_f, 0) != nullptr || ggml_get_src_scale(mm_g, 0) != nullptr) {
+        return 0;
+    }
+    const ggml_tensor * cur = (mul_f->src[0] == th_f) ? mul_f->src[1] :
+                              (mul_f->src[1] == th_f) ? mul_f->src[0] : nullptr;
+    if (!cur || sub_f->src[0] != cur || sub_f->src[1] != mul_f) {
+        return 0;
+    }
+    const ggml_tensor * msg = (mul_g->src[0] == th_g) ? mul_g->src[1] :
+                              (mul_g->src[1] == th_g) ? mul_g->src[0] : nullptr;
+    if (!msg) {
+        return 0;
+    }
+    if (!((add_o->src[0] == sub_f && add_o->src[1] == mul_g) ||
+          (add_o->src[0] == mul_g && add_o->src[1] == sub_f))) {
+        return 0;
+    }
+    if (w_f->type != GGML_TYPE_BF16 || w_g->type != GGML_TYPE_BF16 ||
+        gate->type != GGML_TYPE_F32 || cur->type != GGML_TYPE_F32 ||
+        msg->type != GGML_TYPE_F32 || add_o->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    if (ggml_backend_buffer_is_sycl_split(w_f->buffer) || ggml_backend_buffer_is_sycl_split(w_g->buffer) ||
+        !ggml_is_contiguous(w_f) || !ggml_is_contiguous(w_g) || !ggml_is_contiguous(gate) ||
+        !ggml_is_contiguous(cur) || !ggml_is_contiguous(msg) || !ggml_is_contiguous(add_o)) {
+        return 0;
+    }
+    const int64_t R = gate->ne[0];
+    const int64_t T = gate->ne[1];
+    const int64_t D = w_f->ne[1];
+    if (R < 4 || R > 256 || (R % 4) != 0 || D < 1 || T < 1 || T > 16 ||
+        w_f->ne[0] != R || w_g->ne[0] != R || w_g->ne[1] != D ||
+        w_f->ne[2] != 1 || w_f->ne[3] != 1 || w_g->ne[2] != 1 || w_g->ne[3] != 1 ||
+        gate->ne[2] != 1 || gate->ne[3] != 1 ||
+        cur->ne[0] != D || cur->ne[1] != T || cur->ne[2] != 1 || cur->ne[3] != 1 ||
+        msg->ne[0] != D || msg->ne[1] != T || msg->ne[2] != 1 || msg->ne[3] != 1 ||
+        add_o->ne[0] != D || add_o->ne[1] != T || add_o->ne[2] != 1 || add_o->ne[3] != 1) {
+        return 0;
+    }
+    if (((uintptr_t) w_f->data % 8) != 0 || ((uintptr_t) w_g->data % 8) != 0) {
+        return 0;
+    }
+    if (ggml_sycl_ranges_overlap(add_o->data, ggml_nbytes(add_o), w_f->data, ggml_nbytes(w_f)) ||
+        ggml_sycl_ranges_overlap(add_o->data, ggml_nbytes(add_o), w_g->data, ggml_nbytes(w_g)) ||
+        ggml_sycl_ranges_overlap(add_o->data, ggml_nbytes(add_o), gate->data, ggml_nbytes(gate)) ||
+        (add_o->data != cur->data && ggml_sycl_ranges_overlap(add_o->data, ggml_nbytes(add_o), cur->data, ggml_nbytes(cur))) ||
+        (add_o->data != msg->data && ggml_sycl_ranges_overlap(add_o->data, ggml_nbytes(add_o), msg->data, ggml_nbytes(msg)))) {
+        return 0;
+    }
+    ggml_sycl_op_loop_ctrl_fused(ctx, w_f, w_g, gate, cur, msg, add_o);
+    return 7;
 }
 
 static int ggml_sycl_try_fuse_scale_tanh_scale(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
@@ -7896,10 +8015,23 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
 
+        if (node->op == GGML_OP_REPEAT) {
+            const int depth_mix_skip = ggml_sycl_try_fuse_depth_mix(*sycl_ctx, cgraph, i);
+            if (depth_mix_skip > 0) {
+                i += depth_mix_skip;
+                continue;
+            }
+        }
+
         if (node->op == GGML_OP_MUL_MAT) {
             const int depth_mix_skip = ggml_sycl_try_fuse_depth_mix(*sycl_ctx, cgraph, i);
             if (depth_mix_skip > 0) {
                 i += depth_mix_skip;
+                continue;
+            }
+            const int loop_ctrl_skip = ggml_sycl_try_fuse_loop_ctrl(*sycl_ctx, cgraph, i);
+            if (loop_ctrl_skip > 0) {
+                i += loop_ctrl_skip;
                 continue;
             }
             if (ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
@@ -7936,8 +8068,16 @@ static int64_t ggml_sycl_graph_batch_tokens(ggml_cgraph * cgraph) {
             continue;
         }
         if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
-            // For MUL_MAT, ne[1] is n_tokens; for MUL_MAT_ID, src[2] (ids) ne[1] is n_tokens.
-            const int64_t nt = (node->op == GGML_OP_MUL_MAT_ID && node->src[2]) ? node->src[2]->ne[1] : node->ne[1];
+            // For 2D MUL_MAT, ne[1] is n_tokens; for 3D batched MUL_MAT (e.g. attn_rel_bias [bins, n_head, T]),
+            // ne[2] is n_tokens; for MUL_MAT_ID, src[2] (ids) ne[1] is n_tokens.
+            int64_t nt = 0;
+            if (node->op == GGML_OP_MUL_MAT_ID && node->src[2]) {
+                nt = node->src[2]->ne[1];
+            } else if (node->ne[2] == 1 && node->ne[3] == 1) {
+                nt = node->ne[1];
+            } else {
+                nt = node->ne[2] * node->ne[3];
+            }
             if (nt > max_tok) {
                 max_tok = nt;
             }
@@ -8035,11 +8175,11 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
     // row_diff == src0->ne[1] and src1_ncols == src1->ne[1] there
 #if defined(GGML_SYCL_HAS_BF16)
     if (src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0)) {
-        // Direct Xe2 ESIMD XMX kernel handles small-batch BF16 without oneDNN.
+        // Direct Xe2 ESIMD XMX kernel handles small-batch BF16 (any nrows >= 1, ncols % 16 == 0) without oneDNN.
         if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
             src1->ne[1] <= 16 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
-            (src0->ne[0] % 32) == 0 && (src0->ne[1] % 32) == 0 &&
-            ((uintptr_t) src0->data % 64) == 0 && ggml_sycl_xmx_enabled(device)) {
+            src0->ne[0] >= 16 && (src0->ne[0] % 16) == 0 && src0->ne[1] >= 1 &&
+            ggml_sycl_xmx_enabled(device)) {
             return false;
         }
         return true;
@@ -8051,6 +8191,13 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
         return true;
     }
 #endif
+    // Direct small-K F32 MUL_MAT uses ggml_sycl_mul_mat_f32_small_k() without oneDNN/oneMKL.
+    if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src0->ne[0] >= 4 && src0->ne[0] <= 32 &&
+        (src0->ne[0] % 4) == 0 && src1->ne[1] * src1->ne[2] * src1->ne[3] <= 4096) {
+        return false;
+    }
     // Small-batch F32 MUL_MAT uses ggml_sycl_mul_mat_f32_small() without oneDNN/oneMKL.
     if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         src1->ne[1] <= 16 && (src0->ne[0] % 4) == 0 &&
