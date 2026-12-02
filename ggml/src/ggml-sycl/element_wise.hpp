@@ -164,4 +164,17 @@ void ggml_sycl_op_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, const 
 void ggml_sycl_op_depth_mix_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * states,
                                   const ggml_tensor * queries, ggml_tensor * dst, float scale);
 
+// Fused Inkling loop controller:
+//   out = (cur - tanh(w_forget * gate) * cur) + tanh(w_gain * gate) * msg
+//   w_forget, w_gain: contiguous BF16 [R, D]; gate: contiguous F32 [R, T]; cur, msg, dst: contiguous F32 [D, T].
+void ggml_sycl_op_loop_ctrl_fused(ggml_backend_sycl_context & ctx,
+                                  const ggml_tensor * w_forget, const ggml_tensor * w_gain,
+                                  const ggml_tensor * gate, const ggml_tensor * cur,
+                                  const ggml_tensor * msg, ggml_tensor * dst);
+
+// Direct SLM-tiled float4 F32 MUL_MAT for small K (K <= 32, K % 4 == 0, contiguous broadcast src0).
+// Bypasses oneMKL launch overhead on small-K projections such as attn_rel_bias [16, 1025] x [16, 24, T].
+bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
+                                   const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
 #endif // GGML_SYCL_ELEMENTWISE_HPP
