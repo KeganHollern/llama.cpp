@@ -1732,3 +1732,129 @@ void ggml_sycl_op_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, const 
         });
     }
 }
+
+
+// Fused depth-attention mix kernel for Inkling-2-Mini mix():
+// Eliminates MUL_MAT(states, queries), SOFT_MAX, CONT(TRANSPOSE(states)), and MUL_MAT(scores, states_cont).
+// One work-group of 256 threads (16 sub-groups of 16) processes one (t, q) output slice.
+void ggml_sycl_op_depth_mix_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * states,
+                                  const ggml_tensor * queries, ggml_tensor * dst, float scale) {
+    constexpr int WG    = 256;
+    constexpr int NSG   = 16;
+    constexpr int MAX_B = 64;
+
+    const int D  = (int) states->ne[0];
+    const int B  = (int) states->ne[1];
+    const int T  = (int) states->ne[2];
+    const int Q  = (int) queries->ne[1];
+    const int Tq = (int) queries->ne[2];
+    GGML_ASSERT(B > 0 && B <= MAX_B && D > 0 && (D % 4) == 0 && D <= 4096);
+
+    const float * states_p  = (const float *) states->data;
+    const float * queries_p = (const float *) queries->data;
+    float *       dst_p     = (float *) dst->data;
+
+    const int D4 = D / 4;
+    dpct::queue_ptr stream = ctx.stream();
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> sdot(sycl::range<1>(MAX_B * NSG), cgh);
+        sycl::local_accessor<float, 1> sprob(sycl::range<1>(MAX_B), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) T * Q * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int wg   = (int) it.get_group(0);
+                const int q    = wg % Q;
+                const int t    = wg / Q;
+                const int tq   = (Tq == 1) ? 0 : t;
+                const int tid  = (int) it.get_local_id(0);
+                auto      sg   = it.get_sub_group();
+                const int sgid = tid / 16;
+                const int lane = tid % 16;
+
+                const sycl::float4 * st4 = reinterpret_cast<const sycl::float4 *>(states_p + (size_t) t * B * D);
+                const sycl::float4 * qr4 = reinterpret_cast<const sycl::float4 *>(queries_p + ((size_t) tq * Q + q) * D);
+
+                // Cache this thread's slice of queries[:, q, tq] in registers (max 4 float4s for D <= 4096).
+                sycl::float4 qv[4];
+                int n_iter = 0;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int v = tid + k * WG;
+                    if (v < D4) {
+                        qv[k] = qr4[v];
+                        n_iter = k + 1;
+                    } else {
+                        qv[k] = sycl::float4(0.0f);
+                    }
+                }
+
+                // Pass 1: dot products dot(states[:, b, t], queries[:, q, tq]) for all b in [0, B)
+                for (int b = 0; b < B; ++b) {
+                    const sycl::float4 * sb = st4 + (size_t) b * D4;
+                    sycl::float4 acc(0.0f);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int v = tid + k * WG;
+                        if (v < D4) {
+                            acc += sb[v] * qv[k];
+                        }
+                    }
+                    const float sum = sycl::reduce_over_group(sg, acc.x() + acc.y() + acc.z() + acc.w(), sycl::plus<float>());
+                    if (lane == 0) {
+                        sdot[b * NSG + sgid] = sum;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+
+                // Reduce 16 subgroup partials per b and compute softmax across b in [0, B)
+                if (tid < B) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int g = 0; g < NSG; ++g) {
+                        s += sdot[tid * NSG + g];
+                    }
+                    sprob[tid] = s * scale;
+                }
+                sycl::group_barrier(it.get_group());
+
+                if (sgid == 0) {
+                    float m = -INFINITY;
+                    for (int b = lane; b < B; b += 16) {
+                        m = sycl::fmax(m, sprob[b]);
+                    }
+                    m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+                    float l = 0.0f;
+                    for (int b = lane; b < B; b += 16) {
+                        const float e = sycl::exp(sprob[b] - m);
+                        sprob[b] = e;
+                        l += e;
+                    }
+                    l = sycl::reduce_over_group(sg, l, sycl::plus<float>());
+                    const float inv_l = 1.0f / l;
+                    for (int b = lane; b < B; b += 16) {
+                        sprob[b] *= inv_l;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+
+                // Pass 2: weighted sum out[q, d, t] = sum_b sprob[b] * states[d, b, t]
+                float * out_t = dst_p + (size_t) t * Q * D;
+                for (int k = 0; k < n_iter; ++k) {
+                    const int v = tid + k * WG;
+                    sycl::float4 out4(0.0f);
+                    for (int b = 0; b < B; ++b) {
+                        out4 += st4[(size_t) b * D4 + v] * sprob[b];
+                    }
+                    if (Q == 1) {
+                        reinterpret_cast<sycl::float4 *>(out_t)[v] = out4;
+                    } else {
+                        const int d0 = v * 4;
+                        out_t[(size_t) (d0 + 0) * Q + q] = out4.x();
+                        out_t[(size_t) (d0 + 1) * Q + q] = out4.y();
+                        out_t[(size_t) (d0 + 2) * Q + q] = out4.z();
+                        out_t[(size_t) (d0 + 3) * Q + q] = out4.w();
+                    }
+                }
+            });
+    });
+}
