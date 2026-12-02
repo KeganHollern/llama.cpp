@@ -5704,13 +5704,6 @@ static bool ggml_sycl_mul_mat_glu_xmx(ggml_backend_sycl_context & ctx,
 static bool ggml_sycl_mul_mat_glu_dmmv_esimd(ggml_backend_sycl_context & ctx, ggml_tensor * glu,
                                              ggml_tensor * gate, ggml_tensor * up, const ggml_tensor * wu,
                                              const ggml_tensor * wg, const ggml_tensor * act) {
-    // the kernel reads the activation while writing the output; glu may reuse the dead activation's memory
-    const char * act_begin = (const char *) act->data;
-    const char * glu_begin = (const char *) glu->data;
-    if (act_begin < glu_begin + ggml_nbytes(glu) && glu_begin < act_begin + ggml_nbytes(act)) {
-        return false;
-    }
-
     // install the reorder (SoA) layout the kernel needs, as the unfused DMMV path would
     opt_for_reorder(&ctx, wu, act, up, mul_mat_algo::DMMV);
     opt_for_reorder(&ctx, wg, act, gate, mul_mat_algo::DMMV);
@@ -5721,11 +5714,24 @@ static bool ggml_sycl_mul_mat_glu_dmmv_esimd(ggml_backend_sycl_context & ctx, gg
         return false;
     }
 
+    // the kernel reads the activation while writing the output; if ggml-alloc reused act's memory for glu,
+    // stage the small activation vector into a temporary pool buffer before launching the fused kernel.
+    const char * act_begin = (const char *) act->data;
+    const char * glu_begin = (const char *) glu->data;
+    const bool overlaps = act_begin < glu_begin + ggml_nbytes(glu) && glu_begin < act_begin + ggml_nbytes(act);
+    ggml_sycl_pool_alloc<float> act_tmp(ctx.pool());
+    const float * act_ptr = (const float *) act->data;
+    if (overlaps) {
+        act_tmp.alloc(ggml_nelements(act));
+        ctx.stream()->memcpy(act_tmp.get(), act->data, ggml_nbytes(act));
+        act_ptr = act_tmp.get();
+    }
+
     // log the up mat-mul: glu's own srcs are the two intermediates the fusion never materialises
     scope_op_debug_print scope_dbg_print(__func__, up, /*num_src=*/2, " : fused with gate + GLU (ESIMD)");
 
     return ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(wu->type, ggml_get_glu_op(glu), wu->data, wg->data,
-                                                              (const float *) act->data, (float *) glu->data,
+                                                              act_ptr, (float *) glu->data,
                                                               (int) wu->ne[0], (int) wu->ne[1], ctx.stream());
 }
 #endif
@@ -5800,19 +5806,31 @@ static bool ggml_sycl_mul_mat_id_split_glu_fused(ggml_backend_sycl_context & ctx
     if (!ggml_sycl_mul_mat_id_mmvq_eligible(src0, src1, ids, gate_up)) {
         return false;
     }
-    if (ggml_sycl_ranges_overlap(glu->data, ggml_nbytes(glu), src1->data, ggml_nbytes(src1)) ||
-        ggml_sycl_ranges_overlap(glu->data, ggml_nbytes(glu), ids->data,  ggml_nbytes(ids))) {
-        return false;
-    }
+    const bool ov_src1 = ggml_sycl_ranges_overlap(glu->data, ggml_nbytes(glu), src1->data, ggml_nbytes(src1));
+    const bool ov_ids  = ggml_sycl_ranges_overlap(glu->data, ggml_nbytes(glu), ids->data,  ggml_nbytes(ids));
 
     opt_for_reorder_id(&ctx, src0);
     const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
     if (!extra || !extra->optimized_feature.reorder) {
         return false;
     }
+    ggml_sycl_pool_alloc<uint8_t> src1_tmp(ctx.pool());
+    ggml_sycl_pool_alloc<uint8_t> ids_tmp(ctx.pool());
+    const float *   src1_ptr = (const float *) src1->data;
+    const int32_t * ids_ptr  = (const int32_t *) ids->data;
+    if (ov_src1) {
+        src1_tmp.alloc(ggml_nbytes(src1));
+        ctx.stream()->memcpy(src1_tmp.get(), src1->data, ggml_nbytes(src1));
+        src1_ptr = (const float *) src1_tmp.get();
+    }
+    if (ov_ids) {
+        ids_tmp.alloc(ggml_nbytes(ids));
+        ctx.stream()->memcpy(ids_tmp.get(), ids->data, ggml_nbytes(ids));
+        ids_ptr = (const int32_t *) ids_tmp.get();
+    }
     const size_t src1_f32_stride = (src1->ne[1] == 1) ? 0 : src1->nb[1];
     return ggml_sycl_dequantize_mul_mat_vec_q8_0_id_glu_reorder_esimd(
-        glu_op, src0->data, src0->data, (const float *) src1->data, (const int32_t *) ids->data,
+        glu_op, src0->data, src0->data, src1_ptr, ids_ptr,
         (float *) glu->data, (int) src1->ne[0], (int) src0->ne[1], (int) n_ff,
         /*split_gate_up=*/ true, swapped, (int) ids->ne[0], (int) n_tokens,
         src0->nb[2], ids->nb[1], glu->nb[1], glu->nb[2], src1_f32_stride, src1->nb[2], ctx.stream());
@@ -7651,6 +7669,7 @@ static int ggml_sycl_try_fuse_scale_tanh_scale(ggml_backend_sycl_context & ctx, 
     ggml_sycl_op_scale_tanh_scale_fused(ctx, s0->src[0], out, k0, k1);
     return 2;
 }
+
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_conv_window_match conv_window;
