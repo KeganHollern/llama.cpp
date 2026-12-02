@@ -7648,6 +7648,66 @@ static int ggml_sycl_try_fuse_situ(ggml_backend_sycl_context & ctx, const ggml_c
     return 8 + off;
 }
 
+// Fused depth-attention mix(): {MUL_MAT(states, queries), SOFT_MAX, TRANSPOSE(states), CONT, MUL_MAT(scores, states_cont)}.
+static int ggml_sycl_try_fuse_depth_mix(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_depth_mix = ggml_sycl_get_env("GGML_SYCL_FUSE_DEPTH_MIX", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_depth_mix || i + 4 >= cgraph->n_nodes) {
+        return 0;
+    }
+    // Include the read-only TRANSPOSE view (i + 2) in outputs so ggml_can_fuse_subgraph
+    // does not reject it for having an external view_src (states); verify cont is its sole consumer below.
+    if (!ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT }, { i + 2, i + 4 })) {
+        return 0;
+    }
+    const ggml_tensor * mm0   = cgraph->nodes[i + 0];
+    const ggml_tensor * sm    = cgraph->nodes[i + 1];
+    const ggml_tensor * tr    = cgraph->nodes[i + 2];
+    const ggml_tensor * cont  = cgraph->nodes[i + 3];
+    ggml_tensor *       mm1   = cgraph->nodes[i + 4];
+
+    const ggml_tensor * states  = mm0->src[0];
+    const ggml_tensor * queries = mm0->src[1];
+    if (!states || !queries || sm->src[0] != mm0 || sm->src[1] != nullptr || sm->src[2] != nullptr ||
+        tr->src[0] != states || cont->src[0] != tr || mm1->src[0] != sm || mm1->src[1] != cont) {
+        return 0;
+    }
+    if (ggml_get_src_scale(mm0, 0) != nullptr || ggml_get_src_scale(mm1, 0) != nullptr) {
+        return 0;
+    }
+    float scale = 1.0f, max_bias = 0.0f;
+    memcpy(&scale,    (const float *) sm->op_params + 0, sizeof(float));
+    memcpy(&max_bias, (const float *) sm->op_params + 1, sizeof(float));
+    if (max_bias != 0.0f) {
+        return 0;
+    }
+    if (states->type != GGML_TYPE_F32 || queries->type != GGML_TYPE_F32 || mm1->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(states) || !ggml_is_contiguous(queries) || !ggml_is_contiguous(mm1)) {
+        return 0;
+    }
+    const int64_t D  = states->ne[0];
+    const int64_t B  = states->ne[1];
+    const int64_t T  = states->ne[2];
+    const int64_t Q  = queries->ne[1];
+    const int64_t Tq = queries->ne[2];
+    if (states->ne[3] != 1 || queries->ne[3] != 1 || mm1->ne[3] != 1 ||
+        queries->ne[0] != D || (Tq != T && Tq != 1) ||
+        mm1->ne[0] != Q || mm1->ne[1] != D || mm1->ne[2] != T ||
+        B < 1 || B > 64 || D < 4 || (D % 4) != 0 || D > 4096 || Q < 1) {
+        return 0;
+    }
+    if (((uintptr_t) states->data % 16) != 0 || ((uintptr_t) queries->data % 16) != 0 ||
+        ((uintptr_t) mm1->data % 16) != 0) {
+        return 0;
+    }
+    if (ggml_sycl_ranges_overlap(mm1->data, ggml_nbytes(mm1), states->data, ggml_nbytes(states)) ||
+        ggml_sycl_ranges_overlap(mm1->data, ggml_nbytes(mm1), queries->data, ggml_nbytes(queries))) {
+        return 0;
+    }
+    ggml_sycl_op_depth_mix_fused(ctx, states, queries, mm1, scale);
+    return 4;
+}
+
 static int ggml_sycl_try_fuse_scale_tanh_scale(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     if (!g_ggml_sycl_enable_fusion || i + 2 >= cgraph->n_nodes) {
         return 0;
@@ -7836,9 +7896,16 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
 
-        if (node->op == GGML_OP_MUL_MAT && ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
-            i += 2;
-            continue;
+        if (node->op == GGML_OP_MUL_MAT) {
+            const int depth_mix_skip = ggml_sycl_try_fuse_depth_mix(*sycl_ctx, cgraph, i);
+            if (depth_mix_skip > 0) {
+                i += depth_mix_skip;
+                continue;
+            }
+            if (ggml_sycl_mul_mat_glu_fused(*sycl_ctx, cgraph, i)) {
+                i += 2;
+                continue;
+            }
         }
 
         if (node->op == GGML_OP_MUL_MAT_ID) {

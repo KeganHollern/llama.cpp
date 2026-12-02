@@ -158,4 +158,10 @@ void ggml_sycl_op_unary_mul_bin_fused(ggml_backend_sycl_context & ctx, ggml_unar
 void ggml_sycl_op_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * experts,
                                          const ggml_tensor * weights, ggml_tensor * dst);
 
+// Fused depth-attention mix:
+//   scores = softmax(scale * (states^T * queries)), out = scores^T * states^T
+//   states: [D, B, T], queries: [D, Q, Tq] (Tq == T or 1), dst: [Q, D, T], all contiguous F32.
+void ggml_sycl_op_depth_mix_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * states,
+                                  const ggml_tensor * queries, ggml_tensor * dst, float scale);
+
 #endif // GGML_SYCL_ELEMENTWISE_HPP
