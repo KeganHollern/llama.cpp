@@ -268,6 +268,11 @@ uint32_t llama_hparams::n_embd_s() const {
         return n_embd_head_la * n_embd_head_la * n_head();  // 128 * 128 * 64 = 1048576
     }
 
+    if (n_sconv_channels != 0) {
+        // for Inkling2 models: mirrored post-attention and post-FFN shortconv histories
+        return 2 * n_embd * (n_shortconv_l_cache - 1);
+    }
+
     // corresponds to Mamba's ssm_states size
     return ssm_d_state * ssm_d_inner;
 }

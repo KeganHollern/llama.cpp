@@ -1451,8 +1451,16 @@ bool llama_context::supports_embd_row() const {
         return false;
     }
 
-    // one of our backends must be able to read the buffer, e.g. not a draft on another GPU than the target output
+    // the device running the draft encoder/layers must be able to read the buffer directly;
+    // otherwise (e.g. a single-GPU draft sharing a Meta TP target output head), reading layer_inp_dev
+    // forces the scheduler to copy the entire target batch buffer through host staging every step
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
+    if (model.hparams.n_layer() > 0) {
+        ggml_backend_dev_t dev_enc = model.dev_layer(0);
+        if (dev_enc != nullptr && !ggml_backend_dev_supports_buft(dev_enc, buft)) {
+            return false;
+        }
+    }
     for (const auto & backend : backends) {
         if (ggml_backend_supports_buft(backend.get(), buft)) {
             return true;
