@@ -261,6 +261,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
     constexpr int SW    = RW + 1;                           // odd SLM row stride: no bank conflicts for lane = key
     static_assert(D % QK4_0 == 0 && D % DPS == 0 && NPV <= FA_DPAS_NSG && QK4_0 % DPS == 0, "unsupported head size");
     static_assert(ST != 1 || RW % 4 == 0, "16-byte staging needs rows of 16-byte multiples");
+    static_assert(ST != 3 || RW % 2 == 0, "8-byte staging needs rows of 8-byte multiples");
 
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<fa_dpas_short8, 1> sQ8(sycl::range<1>(RTMAX * NB * 16), cgh); // Q s8 [tile][block][lane]
@@ -356,6 +357,34 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             const int q   = e - key * RW;
                             const int j   = t0 + key < k_end ? t0 + key : k_begin;
                             sKV[key * SW + q] = ((const uint32_t *) (base + (int64_t) j * nb))[q];
+                        }
+                        return;
+                    }
+                    if constexpr (ST == 3) {
+                        constexpr int RV  = ST == 3 ? RW / 2 : 1;
+                        constexpr int NV  = TK * RV;
+                        constexpr int PER = (NV + FA_DPAS_WG - 1) / FA_DPAS_WG;
+                        sycl::uint2 v[PER];
+#pragma unroll
+                        for (int i = 0; i < PER; ++i) {
+                            const int e = tid + i * FA_DPAS_WG;
+                            if (e < NV) {
+                                const int key = e / RV;
+                                const int q   = e - key * RV;
+                                const int j   = t0 + key < k_end ? t0 + key : k_begin;
+                                v[i] = ((const sycl::uint2 *) (base + (int64_t) j * nb))[q];
+                            }
+                        }
+#pragma unroll
+                        for (int i = 0; i < PER; ++i) {
+                            const int e = tid + i * FA_DPAS_WG;
+                            if (e < NV) {
+                                const int key = e / RV;
+                                const int q   = e - key * RV;
+                                const int o   = key * SW + 2 * q;
+                                sKV[o + 0] = v[i][0];
+                                sKV[o + 1] = v[i][1];
+                            }
                         }
                         return;
                     }
@@ -646,15 +675,26 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.nb31 = mask ? mask->nb[1] : 0;
     p.nb33 = mask ? mask->nb[3] : 0;
 
-    // split the keys so that all work-groups run in one wave
-    // SLM fits about 4 work-groups per Xe2 core with 16 rows, 2 with 32. Xe2 core = 8 EUs, nsm = EUs / 16.
+    // split the keys so that all work-groups run in one wave, bounded by actual SLM occupancy per Xe2 core
+    constexpr int RMAX       = 16 * NR16;
+    constexpr int NB         = D / QK4_0;
+    constexpr int BB         = Q8 ? sizeof(block_q8_0) : sizeof(block_q4_0);
+    constexpr int RW         = (NB * BB + 3) / 4;
+    constexpr int SW         = RW + 1;
+    constexpr int PS         = TK + 16;
+    constexpr int slm_bytes  = RMAX * D + RMAX * NB * 4 + RMAX * TK * 4 + RMAX * PS * 2 + (ST ? TK * SW * 4 : 4) + RMAX * 12;
+    constexpr int max_wg_slm = (128 * 1024) / slm_bytes;
+    constexpr int base_wg    = NR16 == 1 ? 4 : 2;
+    constexpr int wg_per_xe  = max_wg_slm < 1 ? 1 : (max_wg_slm < base_wg ? max_wg_slm : base_wg);
+
     const int xe_cores = std::max(1, ggml_sycl_info().devices[ctx.device].nsm * 2);
-    const int wave     = xe_cores * (NR16 == 1 ? 4 : 2);
+    const int wave     = xe_cores * wg_per_xe;
     const int ntiles   = (ne11 + TK - 1) / TK;
-    int nsplit = std::max(1, std::min(wave / (nkvh * ne03 * p.nqc), ntiles));
-    p.chunk    = ((ntiles + nsplit - 1) / nsplit) * TK;
-    nsplit     = (ne11 + p.chunk - 1) / p.chunk;
-    p.nsplit   = nsplit;
+    const int base     = std::max(1, nkvh * ne03 * p.nqc);
+    int nsplit         = ntiles <= 2 ? 1 : std::max(1, std::min({ wave / base, ntiles, 256 }));
+    p.chunk            = ((ntiles + nsplit - 1) / nsplit) * TK;
+    nsplit             = (ne11 + p.chunk - 1) / p.chunk;
+    p.nsplit           = nsplit;
 
     ggml_sycl_pool_alloc<float>        parts(ctx.pool());
     ggml_sycl_pool_alloc<sycl::float2> meta(ctx.pool());
@@ -704,25 +744,42 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
                     (uintptr_t) t->data % 16 == 0;
     }
 
-    // single token decode: staged K/V tiles are faster at long context
-    if (D == 256 && ne01 == 1 && G <= 16 && aligned16) {
-        fattn_dpas_case<256, 1, 8, 1, 1, Q8>(ctx, dst);
+    const int  nrows  = ne01 * G;
+    const bool rows16 = nrows <= 16;
+
+    // Single query-chunk launches (nrows <= 32) at D=256 stream K/V once from DRAM:
+    // 16-byte coalesced SLM staging (ST=1) keeps all 16 sub-groups busy (KG=8 for NR16=1, KG=4 TC=1 for NR16=2).
+    if (D == 256 && aligned16 && nrows <= 32) {
+        if (rows16) {
+            fattn_dpas_case<256, 1, 8, 1, 1, Q8>(ctx, dst);
+        } else {
+            fattn_dpas_case<256, 2, 4, 1, 1, Q8>(ctx, dst);
+        }
         return;
     }
-    const bool rows16 = ne01 * G <= 16;
     // 256-key tiles for one row tile; 128 at head size 512 so S and the Q copy stay in SLM for the planned waves
 #define FATTN_DPAS_D(D_, KG16_)                                                                        \
     case D_:                                                                                           \
         if (rows16) {                                                                                  \
-            fattn_dpas_case<D_, 1, KG16_, 1, 0, Q8>(ctx, dst);                                     \
+            fattn_dpas_case<D_, 1, KG16_, 1, 0, Q8>(ctx, dst);                                         \
         } else {                                                                                       \
-            fattn_dpas_case<D_, 2, 8, 2, 0, Q8>(ctx, dst);                                         \
+            fattn_dpas_case<D_, 2, 8, 2, 0, Q8>(ctx, dst);                                             \
         }                                                                                              \
         break;
-    // q8_0 at head size 128: its 136-byte rows gather poorly per lane, stage them in SLM by coalesced dword loads
+    // q8_0 at head size 128: its 136-byte rows gather poorly per lane, stage them in SLM by coalesced loads
+    bool aligned8 = true;
     bool aligned4 = true;
     for (const ggml_tensor * t : { K, V }) {
+        aligned8 = aligned8 && t->nb[1] % 8 == 0 && t->nb[2] % 8 == 0 && t->nb[3] % 8 == 0 && (uintptr_t) t->data % 8 == 0;
         aligned4 = aligned4 && t->nb[1] % 4 == 0 && t->nb[2] % 4 == 0 && t->nb[3] % 4 == 0 && (uintptr_t) t->data % 4 == 0;
+    }
+    if (Q8 && D == 128 && aligned8) {
+        if (rows16) {
+            fattn_dpas_case<128, 1, 8, 1, 3, Q8>(ctx, dst);
+        } else {
+            fattn_dpas_case<128, 2, 4, 1, 3, Q8>(ctx, dst);
+        }
+        return;
     }
     if (Q8 && D == 128 && aligned4) {
         if (rows16) {
