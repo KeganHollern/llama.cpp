@@ -2214,6 +2214,8 @@ static bool ggml_sycl_mul_mat_vec_q_xmx_type(ggml_type       type,
                                                                  ncols_dst, stride_y_bytes, ldd, glu_op, stream); \
         return true
     switch (type) {
+        case GGML_TYPE_Q4_0:
+            XMX_RUN(xmx_traits_q4_0);
         case GGML_TYPE_Q2_K:
             XMX_RUN(xmx_traits_q2_k);
         case GGML_TYPE_Q3_K:
