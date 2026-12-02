@@ -86,7 +86,9 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     if (!fattn_dpas_head_ok(K->ne[0]) || V->ne[0] != K->ne[0] || Q->ne[0] != K->ne[0]) {
         return false;
     }
-    if (Q->ne[1] < 1 || Q->ne[1] > FA_DPAS_MAX_Q || K->ne[1] < 1) {
+    static const int fa_dpas_f16_bias_pp = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_F16_BIAS_PP", 1);
+    const bool allow_large_q = is_f16_kv && bias_indexed && fa_dpas_f16_bias_pp != 0;
+    if (Q->ne[1] < 1 || (!allow_large_q && Q->ne[1] > FA_DPAS_MAX_Q) || K->ne[1] < 1) {
         return false;
     }
     if (K->ne[2] < 1 || V->ne[2] != K->ne[2] || Q->ne[2] % K->ne[2] != 0 || Q->ne[2] / K->ne[2] > FA_DPAS_MAX_G) {
@@ -883,6 +885,24 @@ static void fattn_dpas_f16_kernel(const fa_dpas_params p, const int nkvh, const 
                 };
 
                 for (int t0 = k_begin; t0 < k_end; t0 += TK) {
+                    // Exact mask-driven tile skip for prompt prefill (causal upper-triangle and SWA out-of-window tiles).
+                    if (mrow && p.ne01 >= 16) {
+                        const int c_end = sycl::min(c0 + p.nq, p.ne01);
+                        const int nc    = c_end - c0;
+                        const int nk    = sycl::min(t0 + TK, k_end) - t0;
+                        bool active = false;
+                        for (int e = tid; e < nc * nk; e += FA_DPAS_WG) {
+                            const int c = c0 + e / nk;
+                            const int j = t0 + e % nk;
+                            if (sycl::isfinite(static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]))) {
+                                active = true;
+                                break;
+                            }
+                        }
+                        if (!sycl::any_of_group(it.get_group(), active)) {
+                            continue;
+                        }
+                    }
                     if constexpr (ST) {
                         stage(Kh, p.nb11, t0);
                         it.barrier(sycl::access::fence_space::local_space);
@@ -934,7 +954,7 @@ static void fattn_dpas_f16_kernel(const fa_dpas_params p, const int nkvh, const 
                                         const bool ok = jv && c < p.ne01;
                                         float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
                                         if constexpr (BIAS) {
-                                            if (ok) {
+                                            if (ok && sycl::isfinite(mv)) {
                                                 const int h   = kvh * G + r % G;
                                                 const int bin = p.bias.bias_idxs[(int64_t) c * p.bias.n_keys + j];
                                                 if (bin >= 0 && bin < p.bias.n_bins) {
@@ -1144,7 +1164,7 @@ static void fattn_dpas_f16_case(ggml_backend_sycl_context & ctx, ggml_tensor * d
 
     dpct::queue_ptr stream = ctx.stream();
     if constexpr (NR16 == 2) {
-        if (ne11 >= 4096) {
+        if (ne11 >= 4096 || ne01 >= 32) {
             fattn_dpas_f16_kernel<D, NR16, KG, TC, ST, true, BIAS>(p, nkvh, ne03, stream);
         } else {
             fattn_dpas_f16_kernel<D, NR16, KG, TC, ST, false, BIAS>(p, nkvh, ne03, stream);
