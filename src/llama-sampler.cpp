@@ -798,6 +798,54 @@ static void llama_sampler_chain_backend_apply(
 
     GGML_ASSERT(chain->is_init && "llama_sampler_chain_backend_init() not called");
 
+    // Fast path: if the entire chain runs on the backend, ends in greedy, and every preceding
+    // sampler is empty or a rank-preserving filter (top_k>=1, top_p/min_p with min_keep>=1, temp<=0),
+    // the result is identical to running greedy (ARGMAX) directly without top_k/argsort/softmax.
+    if (!chain->samplers.empty()) {
+        bool all_backend = true;
+        for (const auto & item : chain->samplers) {
+            if (!item.is_backend) {
+                all_backend = false;
+                break;
+            }
+        }
+        const auto & last = chain->samplers.back();
+        const char * last_nm = last.ptr->iface->name(last.ptr);
+        if (last_nm && last_nm[0] == '+') {
+            last_nm++;
+        }
+        if (all_backend && last_nm && strcmp(last_nm, "greedy") == 0) {
+            bool pure_greedy = true;
+            for (size_t i = 0; i + 1 < chain->samplers.size(); ++i) {
+                const auto * sp = chain->samplers[i].ptr;
+                const char * nm = sp->iface->name(sp);
+                if (!nm) {
+                    pure_greedy = false;
+                    break;
+                }
+                if (nm[0] == '?') {
+                    continue;
+                }
+                if (nm[0] == '+') {
+                    nm++;
+                }
+                if (strcmp(nm, "top-k") == 0 ||
+                    strcmp(nm, "top-p") == 0 ||
+                    strcmp(nm, "min-p") == 0 ||
+                    strcmp(nm, "temp") == 0 ||
+                    strcmp(nm, "temp-ext") == 0) {
+                    continue;
+                }
+                pure_greedy = false;
+                break;
+            }
+            if (pure_greedy) {
+                last.ptr->iface->backend_apply(last.ptr, ctx, gf, data);
+                return;
+            }
+        }
+    }
+
     for (auto & smpl : chain->samplers) {
         if (!smpl.is_backend) {
             break;
@@ -1089,8 +1137,17 @@ static void llama_sampler_greedy_backend_apply(
 
     if (data->candidates != nullptr) {
         struct ggml_tensor * candidates = ggml_reshape_2d(ctx, data->candidates, 1, ggml_nelements(data->candidates));
+        struct ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, logits->ne[0]);
+        data->logits = ggml_get_rows(ctx, logits_rows, curl);
+        ggml_set_name(data->logits, "greedy_logit");
         curl = ggml_get_rows(ctx, candidates, curl);
         ggml_set_name(curl, "greedy_sampled_token");
+        data->candidates = curl;
+    } else {
+        struct ggml_tensor * logits_rows = ggml_reshape_2d(ctx, logits, 1, logits->ne[0]);
+        data->candidates = curl;
+        data->logits = ggml_get_rows(ctx, logits_rows, curl);
+        ggml_set_name(data->logits, "greedy_logit");
     }
 
     data->sampled = curl;
