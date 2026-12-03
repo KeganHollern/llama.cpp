@@ -1735,24 +1735,32 @@ void ggml_sycl_op_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, const 
 
 
 // Fused depth-attention mix kernel for Inkling-2-Mini mix():
-// Eliminates MUL_MAT(states, queries), SOFT_MAX, CONT(TRANSPOSE(states)), and MUL_MAT(scores, states_cont).
-// One work-group of 256 threads (16 sub-groups of 16) processes one (t, q) output slice.
-void ggml_sycl_op_depth_mix_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * states,
-                                  const ggml_tensor * queries, ggml_tensor * dst, float scale) {
+// Optionally absorbs RMS_NORM(cur) and CONCAT(blocks, last) on input and PERMUTE(0,2,1,3)+CONT on output.
+// One work-group of 256 threads (16 sub-groups of 16) processes one (t, q) output slice with coalesced float4 stores.
+void ggml_sycl_op_depth_mix_fused(ggml_backend_sycl_context & ctx,
+                                  const ggml_tensor * states_a, const ggml_tensor * states_b,
+                                  bool norm_b, float norm_eps,
+                                  const ggml_tensor * queries, ggml_tensor * dst, float scale, bool out_dtq) {
     constexpr int WG    = 256;
     constexpr int NSG   = 16;
     constexpr int MAX_B = 64;
 
-    const int D  = (int) states->ne[0];
-    const int B  = (int) states->ne[1];
-    const int T  = (int) states->ne[2];
-    const int Q  = (int) queries->ne[1];
-    const int Tq = (int) queries->ne[2];
+    const ggml_tensor * ref = states_a ? states_a : states_b;
+    GGML_ASSERT(ref != nullptr);
+    const int D   = (int) ref->ne[0];
+    const int B_a = states_a ? (int) states_a->ne[1] : 0;
+    const int B_b = states_b ? (int) states_b->ne[1] : 0;
+    const int B   = B_a + B_b;
+    const int T   = (int) ref->ne[2];
+    const int Q   = (int) queries->ne[1];
+    const int Tq  = (int) queries->ne[2];
     GGML_ASSERT(B > 0 && B <= MAX_B && D > 0 && (D % 4) == 0 && D <= 4096);
+    GGML_ASSERT(!norm_b || (states_b != nullptr && B_b == 1));
 
-    const float * states_p  = (const float *) states->data;
-    const float * queries_p = (const float *) queries->data;
-    float *       dst_p     = (float *) dst->data;
+    const float * states_a_p = states_a ? (const float *) states_a->data : nullptr;
+    const float * states_b_p = states_b ? (const float *) states_b->data : nullptr;
+    const float * queries_p  = (const float *) queries->data;
+    float *       dst_p      = (float *) dst->data;
 
     const int D4 = D / 4;
     dpct::queue_ptr stream = ctx.stream();
@@ -1771,32 +1779,78 @@ void ggml_sycl_op_depth_mix_fused(ggml_backend_sycl_context & ctx, const ggml_te
                 const int sgid = tid / 16;
                 const int lane = tid % 16;
 
-                const sycl::float4 * st4 = reinterpret_cast<const sycl::float4 *>(states_p + (size_t) t * B * D);
-                const sycl::float4 * qr4 = reinterpret_cast<const sycl::float4 *>(queries_p + ((size_t) tq * Q + q) * D);
+                const sycl::float4 * st_a4 = states_a_p ? reinterpret_cast<const sycl::float4 *>(states_a_p + (size_t) t * B_a * D) : nullptr;
+                const sycl::float4 * st_b4 = states_b_p ? reinterpret_cast<const sycl::float4 *>(states_b_p + (size_t) t * B_b * D) : nullptr;
+                const sycl::float4 * qr4   = reinterpret_cast<const sycl::float4 *>(queries_p + ((size_t) tq * Q + q) * D);
 
-                // Cache this thread's slice of queries[:, q, tq] in registers (max 4 float4s for D <= 4096).
+                // Cache this thread's slice of queries[:, q, tq] (and optionally normalized cur) in registers.
                 sycl::float4 qv[4];
+                sycl::float4 cv[4];
                 int n_iter = 0;
+                float cur_sq = 0.0f;
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     const int v = tid + k * WG;
                     if (v < D4) {
                         qv[k] = qr4[v];
+                        if (norm_b) {
+                            const sycl::float4 c = st_b4[v];
+                            cv[k] = c;
+                            cur_sq += c.x() * c.x() + c.y() * c.y() + c.z() * c.z() + c.w() * c.w();
+                        }
                         n_iter = k + 1;
                     } else {
                         qv[k] = sycl::float4(0.0f);
+                        cv[k] = sycl::float4(0.0f);
+                    }
+                }
+
+                if (norm_b) {
+                    const float sg_sq = sycl::reduce_over_group(sg, cur_sq, sycl::plus<float>());
+                    if (lane == 0) {
+                        sdot[sgid] = sg_sq;
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (sgid == 0) {
+                        const float v = sdot[lane];
+                        const float tot = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                        if (lane == 0) {
+                            sprob[0] = sycl::rsqrt(tot / (float) D + norm_eps);
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                    const float inv_rms = sprob[0];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        cv[k] *= inv_rms;
                     }
                 }
 
                 // Pass 1: dot products dot(states[:, b, t], queries[:, q, tq]) for all b in [0, B)
                 for (int b = 0; b < B; ++b) {
-                    const sycl::float4 * sb = st4 + (size_t) b * D4;
                     sycl::float4 acc(0.0f);
+                    if (b < B_a) {
+                        const sycl::float4 * sb = st_a4 + (size_t) b * D4;
 #pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        const int v = tid + k * WG;
-                        if (v < D4) {
-                            acc += sb[v] * qv[k];
+                        for (int k = 0; k < 4; ++k) {
+                            const int v = tid + k * WG;
+                            if (v < D4) {
+                                acc += sb[v] * qv[k];
+                            }
+                        }
+                    } else if (norm_b) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            acc += cv[k] * qv[k];
+                        }
+                    } else {
+                        const sycl::float4 * sb = st_b4 + (size_t) (b - B_a) * D4;
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const int v = tid + k * WG;
+                            if (v < D4) {
+                                acc += sb[v] * qv[k];
+                            }
                         }
                     }
                     const float sum = sycl::reduce_over_group(sg, acc.x() + acc.y() + acc.z() + acc.w(), sycl::plus<float>());
@@ -1837,23 +1891,24 @@ void ggml_sycl_op_depth_mix_fused(ggml_backend_sycl_context & ctx, const ggml_te
                 }
                 sycl::group_barrier(it.get_group());
 
-                // Pass 2: weighted sum out[q, d, t] = sum_b sprob[b] * states[d, b, t]
-                float * out_t = dst_p + (size_t) t * Q * D;
+                // Pass 2: weighted sum out = sum_b sprob[b] * states[:, b, t] with coalesced float4 store
+                sycl::float4 * out4_p = out_dtq
+                    ? reinterpret_cast<sycl::float4 *>(dst_p + ((size_t) q * T + t) * D)
+                    : reinterpret_cast<sycl::float4 *>(dst_p + ((size_t) t * Q + q) * D);
                 for (int k = 0; k < n_iter; ++k) {
                     const int v = tid + k * WG;
                     sycl::float4 out4(0.0f);
-                    for (int b = 0; b < B; ++b) {
-                        out4 += st4[(size_t) b * D4 + v] * sprob[b];
+                    for (int b = 0; b < B_a; ++b) {
+                        out4 += st_a4[(size_t) b * D4 + v] * sprob[b];
                     }
-                    if (Q == 1) {
-                        reinterpret_cast<sycl::float4 *>(out_t)[v] = out4;
+                    if (norm_b) {
+                        out4 += cv[k] * sprob[B_a];
                     } else {
-                        const int d0 = v * 4;
-                        out_t[(size_t) (d0 + 0) * Q + q] = out4.x();
-                        out_t[(size_t) (d0 + 1) * Q + q] = out4.y();
-                        out_t[(size_t) (d0 + 2) * Q + q] = out4.z();
-                        out_t[(size_t) (d0 + 3) * Q + q] = out4.w();
+                        for (int b = 0; b < B_b; ++b) {
+                            out4 += st_b4[(size_t) b * D4 + v] * sprob[B_a + b];
+                        }
                     }
+                    out4_p[v] = out4;
                 }
             });
     });
