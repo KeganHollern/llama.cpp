@@ -103,6 +103,8 @@ int g_ggml_sycl_dev_debug = 0;
 int g_ggml_sycl_fa_tile_debug = 0;
 int g_ggml_sycl_enable_optimize = 1;
 int g_ggml_sycl_enable_graph = 0;
+static thread_local bool g_ggml_sycl_recording_graph = false;
+static std::atomic<int>  g_ggml_sycl_active_comm_count{0};
 int g_ggml_sycl_enable_dnn = 1;
 int g_ggml_sycl_fa_onednn = 1;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
@@ -5595,7 +5597,7 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
         extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
         // Drain one-time reorder BCS memcpy + async_free before any cross-device P2P barrier.
         // Safe only outside active SYCL command_graph recording.
-        if (ggml_sycl_info().active_device_count > 1 && !g_ggml_sycl_enable_graph) {
+        if (ggml_sycl_info().active_device_count > 1 && !g_ggml_sycl_recording_graph) {
             ctx->stream()->wait();
         }
     }
@@ -5640,7 +5642,7 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
         extra->optimized_feature.reorder = true;
         // Drain one-time reorder BCS memcpy + async_free before any cross-device P2P barrier.
         // Safe only outside active SYCL command_graph recording.
-        if (ggml_sycl_info().active_device_count > 1 && !g_ggml_sycl_enable_graph) {
+        if (ggml_sycl_info().active_device_count > 1 && !g_ggml_sycl_recording_graph) {
             ctx->stream()->wait();
         }
     }
@@ -8943,9 +8945,9 @@ static bool graph_node_is_in_local_device(ggml_backend_buffer_type_t device_buft
 
 static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgraph * cgraph) {
     static const int allow_multi_dev_graph = ggml_sycl_get_env("GGML_SYCL_GRAPH_MULTI_DEV", 0);
-    if (ggml_sycl_info().active_device_count > 1 && !allow_multi_dev_graph) {
-        // A sycl_ex::command_graph object can only be created for a single device
-        GGML_LOG_DEBUG("%s: disabling SYCL graphs due to multiple devices\n", __func__);
+    if (g_ggml_sycl_active_comm_count.load(std::memory_order_relaxed) > 0 && !allow_multi_dev_graph) {
+        // Avoid cross-queue Level Zero barrier interaction on TP meta graphs unless explicitly enabled
+        GGML_LOG_DEBUG("%s: disabling SYCL graphs due to active TP comm context\n", __func__);
         return false;
     }
     // Only capture SYCL graphs for decode / small speculative verify batches (<= 16 tokens).
@@ -9103,9 +9105,17 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
 
                 sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()), {sycl_ex::property::graph::assume_buffer_outlives_graph{}});
 
-                model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
-                ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
-                model_sycl_graph.end_recording();
+                struct recording_guard {
+                    bool prev;
+                    recording_guard() : prev(g_ggml_sycl_recording_graph) { g_ggml_sycl_recording_graph = true; }
+                    ~recording_guard() { g_ggml_sycl_recording_graph = prev; }
+                };
+                {
+                    recording_guard rg;
+                    model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
+                    ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
+                    model_sycl_graph.end_recording();
+                }
 
                 if (!graph->exec_graph || !graph_update_support) {
                     auto exec_graph = graph_update_support ? model_sycl_graph.finalize(sycl_ex::property::graph::updatable{}) :
@@ -10106,6 +10116,7 @@ void * ggml_backend_sycl_comm_init(ggml_backend_t * backends, size_t n_backends)
     }
 
     auto * ctx = new ggml_backend_sycl_comm_context;
+    g_ggml_sycl_active_comm_count.fetch_add(1, std::memory_order_relaxed);
     ctx->backends.assign(backends, backends + n_backends);
     auto * sctx0 = (ggml_backend_sycl_context *) backends[0]->context;
     auto * sctx1 = (ggml_backend_sycl_context *) backends[1]->context;
@@ -10168,6 +10179,7 @@ void ggml_backend_sycl_comm_free(void * comm_ctx_v) {
         } catch (...) { /* best effort during shutdown */ }
     }
 
+    g_ggml_sycl_active_comm_count.fetch_sub(1, std::memory_order_relaxed);
     delete comm_ctx;
 }
 
@@ -10232,13 +10244,18 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
                                   (((uintptr_t) out1 & 15) == 0);
             if (aligned4) {
                 const size_t nvec = (size_t) (nelem / 4);
-                e_done = q0->parallel_for(sycl::range<1>(nvec), [=](sycl::id<1> idx) {
-                    const size_t i = idx[0];
+                constexpr size_t WG = 256;
+                const size_t nwg = std::min<size_t>((nvec + WG - 1) / WG, 32);
+                e_done = q0->parallel_for(sycl::nd_range<1>(nwg * WG, WG), [=](sycl::nd_item<1> item) {
+                    const size_t gid    = item.get_global_id(0);
+                    const size_t stride = nwg * WG;
                     auto * v0 = reinterpret_cast<sycl::float4 *>(out0);
                     auto * v1 = reinterpret_cast<sycl::float4 *>(out1);
-                    const sycl::float4 s = v0[i] + v1[i];
-                    v0[i] = s;
-                    v1[i] = s;
+                    for (size_t i = gid; i < nvec; i += stride) {
+                        const sycl::float4 s = v0[i] + v1[i];
+                        v0[i] = s;
+                        v1[i] = s;
+                    }
                 });
             } else {
                 e_done = q0->parallel_for(sycl::range<1>((size_t) nelem), [=](sycl::id<1> idx) {
@@ -10256,15 +10273,20 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
                                   (((uintptr_t) out1 & 7) == 0);
             if (aligned4) {
                 const size_t nvec = (size_t) (nelem / 4);
-                e_done = q0->parallel_for(sycl::range<1>(nvec), [=](sycl::id<1> idx) {
-                    const size_t i = idx[0];
+                constexpr size_t WG = 256;
+                const size_t nwg = std::min<size_t>((nvec + WG - 1) / WG, 32);
+                e_done = q0->parallel_for(sycl::nd_range<1>(nwg * WG, WG), [=](sycl::nd_item<1> item) {
+                    const size_t gid    = item.get_global_id(0);
+                    const size_t stride = nwg * WG;
                     auto * v0 = reinterpret_cast<sycl::half4 *>(out0);
                     auto * v1 = reinterpret_cast<sycl::half4 *>(out1);
-                    const sycl::float4 a = v0[i].convert<float>();
-                    const sycl::float4 b = v1[i].convert<float>();
-                    const sycl::half4 s = (a + b).convert<sycl::half>();
-                    v0[i] = s;
-                    v1[i] = s;
+                    for (size_t i = gid; i < nvec; i += stride) {
+                        const sycl::float4 a = v0[i].convert<float>();
+                        const sycl::float4 b = v1[i].convert<float>();
+                        const sycl::half4 s = (a + b).convert<sycl::half>();
+                        v0[i] = s;
+                        v1[i] = s;
+                    }
                 });
             } else {
                 e_done = q0->parallel_for(sycl::range<1>((size_t) nelem), [=](sycl::id<1> idx) {
