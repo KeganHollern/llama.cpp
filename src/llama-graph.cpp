@@ -4793,6 +4793,15 @@ void llm_graph_context::build_sampling() const {
 
     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
     // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
+    struct pending_row {
+        bool               active;
+        uint32_t           row;
+        int                i_out;
+        llama_sampler_data data;
+    };
+    std::vector<pending_row> pending;
+    pending.reserve(samplers.size() * cparams.n_outputs_max_per_seq);
+
     for (const auto & [seq_id, sampler] : samplers) {
         const auto it = sampling_rows.find(seq_id);
         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
@@ -4820,37 +4829,51 @@ void llm_graph_context::build_sampling() const {
             if (data.logits      != nullptr) { res->t_sampling_all.push_back(data.logits);      }
             if (data.candidates  != nullptr) { res->t_sampling_all.push_back(data.candidates);  }
 
-            if (data.sampled != nullptr) {
-                if (active) {
-                    res->t_sampled[row] = data.sampled;
-                }
-                outs[1] = data.sampled;
-                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
-            }
+            pending.push_back({ active, row, i_out, data });
+        }
+    }
 
-            if (data.probs != nullptr) {
-                if (active) {
-                    res->t_sampled_probs[row] = data.probs;
-                }
-                outs[1] = data.probs;
-                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
-            }
+    // Expand initial ARGMAX/TOP_K candidate selectors across all rows first so distributed TP
+    // meta backends can batch all rows into a single parallel GPU pass and single sync.
+    for (const auto & pr : pending) {
+        ggml_tensor * sel = pr.data.candidates != nullptr ? pr.data.candidates : pr.data.sampled;
+        if (sel != nullptr && (sel->op == GGML_OP_ARGMAX || sel->op == GGML_OP_TOP_K)) {
+            outs[1] = sel;
+            ggml_build_forward_select(gf, outs.data(), outs.size(), pr.i_out);
+        }
+    }
 
-            if (data.logits != nullptr) {
-                if (active) {
-                    res->t_sampled_logits[row] = data.logits;
-                }
-                outs[1] = data.logits;
-                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+    for (const auto & pr : pending) {
+        if (pr.data.sampled != nullptr) {
+            if (pr.active) {
+                res->t_sampled[pr.row] = pr.data.sampled;
             }
+            outs[1] = pr.data.sampled;
+            ggml_build_forward_select(gf, outs.data(), outs.size(), pr.i_out);
+        }
 
-            if (data.candidates != nullptr) {
-                if (active) {
-                    res->t_candidates[row] = data.candidates;
-                }
-                outs[1] = data.candidates;
-                ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+        if (pr.data.probs != nullptr) {
+            if (pr.active) {
+                res->t_sampled_probs[pr.row] = pr.data.probs;
             }
+            outs[1] = pr.data.probs;
+            ggml_build_forward_select(gf, outs.data(), outs.size(), pr.i_out);
+        }
+
+        if (pr.data.logits != nullptr) {
+            if (pr.active) {
+                res->t_sampled_logits[pr.row] = pr.data.logits;
+            }
+            outs[1] = pr.data.logits;
+            ggml_build_forward_select(gf, outs.data(), outs.size(), pr.i_out);
+        }
+
+        if (pr.data.candidates != nullptr) {
+            if (pr.active) {
+                res->t_candidates[pr.row] = pr.data.candidates;
+            }
+            outs[1] = pr.data.candidates;
+            ggml_build_forward_select(gf, outs.data(), outs.size(), pr.i_out);
         }
     }
 
