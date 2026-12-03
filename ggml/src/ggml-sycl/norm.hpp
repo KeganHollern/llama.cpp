@@ -55,7 +55,8 @@ void ggml_sycl_op_rms_norm_set_rows_fused(ggml_backend_sycl_context & ctx, ggml_
                                           ggml_tensor * set_rows);
 
 void ggml_sycl_op_mul_l2_norm_scale_fused(ggml_backend_sycl_context & ctx, ggml_tensor * mul_node,
-                                          ggml_tensor * l2_node, ggml_tensor * scale_node);
+                                          ggml_tensor * l2_node, ggml_tensor * scale_node,
+                                          ggml_tensor * post_mul_node = nullptr);
 
 #define GGML_SYCL_L2_BATCH_MAX 8
 void ggml_sycl_l2_norm_batch(ggml_backend_sycl_context & ctx, ggml_tensor ** nodes, int count);

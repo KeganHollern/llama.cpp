@@ -270,13 +270,18 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
     const size_t base_stride = (size_t) block_drafts * base->nb[1];
 
-    ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
-    prev = ggml_cont_1d(ctx0, prev, n_blocks);
+    ggml_tensor * prev = n_blocks == 1
+        ? ggml_view_1d(ctx0, tokens, 1, 0)
+        : ggml_cont_1d(ctx0, ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0), n_blocks);
 
     const int64_t n_embd = g.hparams.n_embd;
 
     // n_rows values from offset off of the state at block position i, [n_rows, n_blocks]
     const auto state_rows = [&](int64_t n_rows, int64_t off, int64_t i) {
+        if (n_blocks == 1) {
+            return ggml_view_2d(ctx0, rnn_state, n_rows, 1, (size_t) n_rows * ggml_element_size(rnn_state),
+                    i*rnn_state->nb[1] + off*ggml_element_size(rnn_state));
+        }
         return ggml_cont(ctx0, ggml_view_2d(ctx0, rnn_state, n_rows, n_blocks, (size_t) block_drafts * rnn_state->nb[1],
                 i*rnn_state->nb[1] + off*ggml_element_size(rnn_state)));
     };
@@ -295,6 +300,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         // the anchor row holds f_rnn, so it cannot be a draft row
         GGML_ASSERT(!has_conf && !sample_from_anchor && rnn_state->ne[0] == n_embd);
         f_rnn = state_rows(n_embd, 0, 0);
+        ggml_build_forward_expand(g.gf, f_rnn);
         if (!greedy_only && block_drafts > i_draft_beg) {
             inv_temp  = state_rows(1, 1, i_draft_beg);
             is_greedy = ggml_scale_bias(ctx0, ggml_step(ctx0, inv_temp), -1.0f, 1.0f);
@@ -375,22 +381,34 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
             }
 
             ggml_tensor * hidden_i = ggml_view_2d(ctx0, hidden, hidden->ne[0], n_blocks,
-                                                  (size_t) block_drafts * hidden->nb[1], i*hidden->nb[1]);
-            ggml_tensor * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, w1_prev, 0), ggml_cont(ctx0, hidden_i), 0);
+                                                  n_blocks == 1 ? hidden->nb[1] : (size_t) block_drafts * hidden->nb[1],
+                                                  i*hidden->nb[1]);
+            if (n_blocks > 1) {
+                hidden_i = ggml_cont(ctx0, hidden_i);
+            }
+            ggml_build_forward_expand(g.gf, hidden_i);
+            ggml_tensor * joint = ggml_concat(ctx0, ggml_concat(ctx0, state, w1_prev, 0), hidden_i, 0);
             if (f_rnn) {
                 joint = ggml_concat(ctx0, joint, f_rnn, 0);
             }
             joint = ggml_add(ctx0, g.build_lora_mm(model.dspark_joint_proj, joint), model.dspark_joint_proj_b); // [3R, n_blocks]
 
             const auto chunk = [&](int64_t k) {
-                return ggml_cont(ctx0, ggml_view_2d(ctx0, joint, rank, n_blocks, joint->nb[1], k*rank*ggml_element_size(joint)));
+                ggml_tensor * v = ggml_view_2d(ctx0, joint, rank, n_blocks,
+                                               n_blocks == 1 ? (size_t) rank * ggml_element_size(joint) : joint->nb[1],
+                                               k*rank*ggml_element_size(joint));
+                return n_blocks == 1 ? v : ggml_cont(ctx0, v);
             };
-            ggml_tensor * gate = ggml_sigmoid(ctx0, chunk(0));
-            ggml_tensor * cand = ggml_tanh(ctx0, chunk(1));
+            if (i + 1 < block_drafts) {
+                ggml_tensor * gate = ggml_sigmoid(ctx0, chunk(0));
+                ggml_tensor * cand = ggml_tanh(ctx0, chunk(1));
 
-            // state = gate * state + (1 - gate) * cand
-            state  = ggml_add(ctx0, cand, ggml_mul(ctx0, gate, ggml_sub(ctx0, state, cand)));
+                // state = gate * state + (1 - gate) * cand
+                state  = ggml_add(ctx0, cand, ggml_mul(ctx0, gate, ggml_sub(ctx0, state, cand)));
+                ggml_build_forward_expand(g.gf, state);
+            }
             markov = ggml_tanh(ctx0, chunk(2));
+            ggml_build_forward_expand(g.gf, markov);
         }
 
         ggml_tensor * bias = g.build_lora_mm(w2, markov); // [n_vocab_draft, n_blocks]

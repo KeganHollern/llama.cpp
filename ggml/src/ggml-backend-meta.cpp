@@ -3419,7 +3419,7 @@ static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, ggml_cgraph
     } mctx { params };
     ggml_backend_graph_optimize_params wrapped = {
         /* .add_alloc_dep = */ [](void * ud, ggml_tensor * tensor, ggml_tensor * until) {
-            if (tensor == nullptr || tensor->buffer != nullptr || tensor->op == GGML_OP_NONE) {
+            if (tensor == nullptr || tensor->buffer != nullptr) {
                 return;
             }
             auto * orig = ((meta_opt_ctx *) ud)->orig;

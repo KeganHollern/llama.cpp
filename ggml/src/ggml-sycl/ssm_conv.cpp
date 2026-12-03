@@ -806,6 +806,39 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
         }
     }
 
+    // Optionally absorb build_rs() GET_ROWS(cache, rs_s_copy) when n_seqs == 1 && n_t <= 32
+    // so one work-item per channel loads sp[0..2] directly from cache[rs_s_copy[0]] before writing slots.
+    static const int fuse_conv_get_rows = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_GET_ROWS", 1);
+    if (fuse_conv_get_rows && !r.in_place && n_seqs == 1 && n_t <= 32 &&
+        state_base->op == GGML_OP_GET_ROWS && !(state_base->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+        state_base->type == GGML_TYPE_F32 && state_base->ne[1] == 1 && state_base->ne[2] == 1 && state_base->ne[3] == 1 &&
+        state->nb[0] == fs && state->nb[1] == (size_t) state_cols * fs && state->view_offs % fs == 0) {
+        const ggml_tensor * gr_src = state_base->src[0];
+        const ggml_tensor * gr_idx = state_base->src[1];
+        if (gr_src && gr_idx && gr_src->type == GGML_TYPE_F32 && gr_src->ne[2] == 1 && gr_src->ne[3] == 1 &&
+            gr_src->nb[0] == fs && gr_src->nb[1] % fs == 0 && gr_src->view_offs == 0 &&
+            conv_window_base(gr_src) == cache &&
+            gr_idx->type == GGML_TYPE_I32 && gr_idx->ne[0] == 1 && gr_idx->ne[1] == 1 && gr_idx->ne[2] == 1 && gr_idx->ne[3] == 1 &&
+            ggml_is_contiguous(gr_idx) &&
+            state->view_offs + (size_t) channels * (size_t) state_cols * fs <= (size_t) gr_src->ne[0] * fs) {
+            bool dst_range_matches = false;
+            if (r.set_rows != nullptr) {
+                const ggml_tensor * slots_t = r.set_rows->src[2];
+                dst_range_matches = (slots_t->nb[3] == gr_src->nb[1]) &&
+                                    ((slots_t->view_offs % gr_src->nb[1]) == state->view_offs);
+            } else if (r.n_slots == 1) {
+                const ggml_tensor * cell = r.cpy[0]->src[1];
+                dst_range_matches = (cell->nb[1] == gr_src->nb[1]) &&
+                                    ((cell->view_offs % gr_src->nb[1]) == state->view_offs);
+            }
+            if (dst_range_matches) {
+                r.state_get_rows = state_base;
+                r.state_chan_off = (int64_t) (state->view_offs / fs);
+                r.in_place       = true;
+            }
+        }
+    }
+
     m = r;
     return true;
 }
@@ -818,7 +851,8 @@ struct conv_window_slots {
 
 // Each work-item slides a four-value window over up to eight tokens.
 // Token max(0, w - 3) writes cache column w, so each cache value has one writer.
-static void kernel_ssm_conv_window(queue & q, const float * state, const float * x, const float * weights,
+static void kernel_ssm_conv_window(queue & q, const float * state, const int32_t * state_rs_idx, int64_t state_chan_off,
+                                   const float * x, const float * weights,
                                    const float * bias, const float * dyn_taps, const float * post_add,
                                    float * dst, conv_window_slots slots, int d_inner, int n_t,
                                    int n_s, int dyn_n_heads, int64_t st_col, int64_t st_ch, int64_t st_seq,
@@ -842,7 +876,8 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
         }
         const int t1 = sycl::min(t0 + tt_step, n_t);
 
-        const float * sp = state + s * st_seq + c * st_ch;
+        const int64_t st_row = state_rs_idx != nullptr ? (int64_t) state_rs_idx[s] : (int64_t) s;
+        const float * sp = state + st_row * st_seq + state_chan_off + c * st_ch;
         const float * xp = x + s * x_seq + c * x_ch;
 
         float win[DC];
@@ -912,7 +947,8 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
     });
 }
 
-void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_window_match & m) {
+void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_window_match & m,
+                               bool use_direct_cache_state) {
     const ggml_tensor * state = m.concat->src[0];
     const ggml_tensor * xt    = m.concat->src[1];
 
@@ -954,12 +990,22 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
         bias = static_cast<const float *>(bias_t->data);
     }
 
+    const float *   state_p  = static_cast<const float *>(state->data);
+    const int32_t * rs_idx_p = nullptr;
+    int64_t         chan_off = 0;
+    int64_t         st_seq   = state->nb[2] / fs;
+    if (use_direct_cache_state && m.state_get_rows != nullptr) {
+        state_p  = static_cast<const float *>(m.state_get_rows->src[0]->data);
+        rs_idx_p = static_cast<const int32_t *>(m.state_get_rows->src[1]->data);
+        chan_off = m.state_chan_off;
+        st_seq   = m.state_get_rows->src[0]->nb[1] / fs;
+    }
     const float * dyn_p  = m.dyn_taps ? static_cast<const float *>(m.dyn_taps->data) : nullptr;
     const float * padd_p = m.post_add ? static_cast<const float *>(m.post_add->data) : nullptr;
-    kernel_ssm_conv_window(*ctx.stream(), static_cast<const float *>(state->data),
+    kernel_ssm_conv_window(*ctx.stream(), state_p, rs_idx_p, chan_off,
                            static_cast<const float *>(xt->data), static_cast<const float *>(m.conv->src[1]->data),
                            bias, dyn_p, padd_p, static_cast<float *>(m.out->data), slots, d_inner, n_t, n_s,
-                           m.dyn_n_heads, state->nb[0] / fs, state->nb[1] / fs, state->nb[2] / fs,
+                           m.dyn_n_heads, state->nb[0] / fs, state->nb[1] / fs, st_seq,
                            xt->nb[0] / fs, xt->nb[1] / fs, xt->nb[2] / fs,
                            cache_seq, m.apply_silu, m.residual_x, m.in_place, m.out_scale);
 }
