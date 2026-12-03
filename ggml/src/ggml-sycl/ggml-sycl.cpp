@@ -7862,6 +7862,213 @@ static int ggml_sycl_try_fuse_situ(ggml_backend_sycl_context & ctx, const ggml_c
     return 8 + off;
 }
 
+static bool ggml_sycl_should_fuse_rope_set_rows(const ggml_tensor * rope, const ggml_tensor * view,
+                                                const ggml_tensor * set_rows) {
+    if (rope->op != GGML_OP_ROPE || view->op != GGML_OP_VIEW || set_rows->op != GGML_OP_SET_ROWS) {
+        return false;
+    }
+    if (rope->src[0]->ne[3] != 1 || set_rows->ne[3] != 1) {
+        return false;
+    }
+    if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16) {
+        return false;
+    }
+    if (rope->src[0]->type != GGML_TYPE_F32 && !(rope->src[0]->type == GGML_TYPE_F16 && set_rows->type == GGML_TYPE_F16)) {
+        return false;
+    }
+    if (set_rows->src[1]->type != GGML_TYPE_I64 || set_rows->src[0] != view || view->view_src != rope) {
+        return false;
+    }
+    if (!ggml_is_contiguous(view) || view->view_offs != 0 || view->ne[0] != rope->ne[0] * rope->ne[1] ||
+        view->ne[1] != rope->ne[2] || view->ne[2] != 1 || view->ne[3] != 1 ||
+        rope->nb[1] != ggml_row_size(rope->type, rope->ne[0])) {
+        return false;
+    }
+    const int mode = ((const int32_t *) rope->op_params)[2];
+    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
+        mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
+        return false;
+    }
+    const void * dst_p = set_rows->data;
+    const size_t dst_b = ggml_nbytes(set_rows);
+    if (ggml_sycl_ranges_overlap(dst_p, dst_b, rope->src[0]->data, ggml_nbytes(rope->src[0])) ||
+        ggml_sycl_ranges_overlap(dst_p, dst_b, rope->src[1]->data, ggml_nbytes(rope->src[1])) ||
+        ggml_sycl_ranges_overlap(dst_p, dst_b, set_rows->src[1]->data, ggml_nbytes(set_rows->src[1])) ||
+        (rope->src[2] && ggml_sycl_ranges_overlap(dst_p, dst_b, rope->src[2]->data, ggml_nbytes(rope->src[2])))) {
+        return false;
+    }
+    return true;
+}
+
+static bool ggml_sycl_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm, const ggml_tensor * mul,
+                                                    const ggml_tensor * rope, const ggml_tensor * set_rows) {
+    if (rms_norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rope->op != GGML_OP_ROPE) {
+        return false;
+    }
+    const ggml_tensor * x = rms_norm->src[0];
+    if (x->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 ||
+        mul->src[0]->type != GGML_TYPE_F32 || mul->src[1]->type != GGML_TYPE_F32 ||
+        mul->type != GGML_TYPE_F32 || rope->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (rope->src[0] != mul || (mul->src[0] != rms_norm && mul->src[1] != rms_norm)) {
+        return false;
+    }
+    const ggml_tensor * mul_w = (mul->src[0] == rms_norm) ? mul->src[1] : mul->src[0];
+    if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
+        return false;
+    }
+    if (!ggml_are_same_shape(rms_norm, mul) || !ggml_are_same_shape(mul, rope)) {
+        return false;
+    }
+    if (!ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(mul_w) || !ggml_is_contiguous_rows(rope)) {
+        return false;
+    }
+    const int mode   = ((const int32_t *) rope->op_params)[2];
+    const int n_dims = ((const int32_t *) rope->op_params)[1];
+    const int n_offs = ((const int32_t *) rope->op_params)[15];
+    if (mode != GGML_ROPE_TYPE_NORMAL && mode != GGML_ROPE_TYPE_NEOX &&
+        mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
+        return false;
+    }
+    if (n_offs != 0 || n_dims % 2 != 0 || x->ne[0] % 2 != 0) {
+        return false;
+    }
+    if (mode & GGML_ROPE_TYPE_MROPE) {
+        int sections[4];
+        memcpy(sections, (const int32_t *) rope->op_params + 11, sizeof(int) * 4);
+        const int sect_dims = sections[0] + sections[1] + sections[2] + sections[3];
+        if ((sections[0] <= 0 && sections[1] <= 0 && sections[2] <= 0) || sect_dims <= 0) {
+            return false;
+        }
+    }
+    const ggml_tensor * out   = set_rows ? set_rows : rope;
+    const void *        dst_p = out->data;
+    const size_t        dst_b = ggml_nbytes(out);
+    if (ggml_sycl_ranges_overlap(dst_p, dst_b, mul_w->data, ggml_nbytes(mul_w)) ||
+        ggml_sycl_ranges_overlap(dst_p, dst_b, rope->src[1]->data, ggml_nbytes(rope->src[1])) ||
+        (rope->src[2] && ggml_sycl_ranges_overlap(dst_p, dst_b, rope->src[2]->data, ggml_nbytes(rope->src[2])))) {
+        return false;
+    }
+    if (set_rows != nullptr) {
+        if (ggml_sycl_ranges_overlap(dst_p, dst_b, x->data, ggml_nbytes(x)) ||
+            ggml_sycl_ranges_overlap(dst_p, dst_b, set_rows->src[1]->data, ggml_nbytes(set_rows->src[1]))) {
+            return false;
+        }
+    } else if (ggml_sycl_ranges_overlap(dst_p, dst_b, x->data, ggml_nbytes(x))) {
+        if (dst_p != x->data || x->nb[1] != rope->nb[1] || x->nb[2] != rope->nb[2] || x->nb[3] != rope->nb[3]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int ggml_sycl_try_fuse_rms_norm_mul_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_qknorm_rope = ggml_sycl_get_env("GGML_SYCL_FUSE_QKNORM_ROPE", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_qknorm_rope) {
+        return 0;
+    }
+    if (ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { i + 4 })) {
+        ggml_tensor * rms      = cgraph->nodes[i + 0];
+        ggml_tensor * mul      = cgraph->nodes[i + 1];
+        ggml_tensor * rope     = cgraph->nodes[i + 2];
+        ggml_tensor * view     = cgraph->nodes[i + 3];
+        ggml_tensor * set_rows = cgraph->nodes[i + 4];
+        if (ggml_sycl_should_fuse_rope_set_rows(rope, view, set_rows) &&
+            ggml_sycl_should_fuse_rms_norm_mul_rope(rms, mul, rope, set_rows)) {
+            ggml_sycl_op_rms_norm_mul_rope_fused(ctx, rms, mul, rope, set_rows);
+            return 4;
+        }
+    }
+    if (ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }, { i + 2 })) {
+        ggml_tensor * rms  = cgraph->nodes[i + 0];
+        ggml_tensor * mul  = cgraph->nodes[i + 1];
+        ggml_tensor * rope = cgraph->nodes[i + 2];
+        if (ggml_sycl_should_fuse_rms_norm_mul_rope(rms, mul, rope, nullptr)) {
+            ggml_sycl_op_rms_norm_mul_rope_fused(ctx, rms, mul, rope, nullptr);
+            return 2;
+        }
+    }
+    return 0;
+}
+
+static bool ggml_sycl_try_fuse_rms_norm_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_rms_sr = ggml_sycl_get_env("GGML_SYCL_FUSE_RMS_SET_ROWS", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_rms_sr) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { i + 2 })) {
+        return false;
+    }
+    ggml_tensor * rms      = cgraph->nodes[i + 0];
+    ggml_tensor * view     = cgraph->nodes[i + 1];
+    ggml_tensor * set_rows = cgraph->nodes[i + 2];
+    if (view->view_src != rms || set_rows->src[0] != view) {
+        return false;
+    }
+    const ggml_tensor * src0 = rms->src[0];
+    if (src0->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 ||
+        src0->ne[3] != 1 || src0->ne[0] >= 1024 || set_rows->ne[3] != 1 ||
+        set_rows->src[1]->type != GGML_TYPE_I64 ||
+        (set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_F32)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(view) || view->view_offs != 0 ||
+        view->ne[0] != rms->ne[0] * rms->ne[1] || view->ne[1] != rms->ne[2] ||
+        view->ne[2] != 1 || view->ne[3] != 1 ||
+        rms->nb[1] != ggml_row_size(rms->type, rms->ne[0])) {
+        return false;
+    }
+    if (ggml_sycl_ranges_overlap(set_rows->data, ggml_nbytes(set_rows), src0->data, ggml_nbytes(src0)) ||
+        ggml_sycl_ranges_overlap(set_rows->data, ggml_nbytes(set_rows), set_rows->src[1]->data, ggml_nbytes(set_rows->src[1]))) {
+        return false;
+    }
+    ggml_sycl_op_rms_norm_set_rows_fused(ctx, rms, set_rows);
+    return true;
+}
+
+static bool ggml_sycl_try_fuse_l2_norm_scale_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_l2_sr = ggml_sycl_get_env("GGML_SYCL_FUSE_L2_SET_ROWS", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_l2_sr) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_L2_NORM, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { i + 3 })) {
+        return false;
+    }
+    ggml_tensor * l2       = cgraph->nodes[i + 0];
+    ggml_tensor * scale    = cgraph->nodes[i + 1];
+    ggml_tensor * view     = cgraph->nodes[i + 2];
+    ggml_tensor * set_rows = cgraph->nodes[i + 3];
+    float k = 0.0f;
+    if (!ggml_sycl_get_pure_scale(scale, k) || scale->src[0] != l2 ||
+        view->view_src != scale || set_rows->src[0] != view) {
+        return false;
+    }
+    const ggml_tensor * src0 = l2->src[0];
+    if (src0->type != GGML_TYPE_F32 || l2->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+        src0->ne[3] != 1 || src0->ne[0] >= 1024 || set_rows->ne[3] != 1 ||
+        set_rows->src[1]->type != GGML_TYPE_I64 ||
+        (set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_F32)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(view) || view->view_offs != 0 ||
+        view->ne[0] != scale->ne[0] * scale->ne[1] || view->ne[1] != scale->ne[2] ||
+        view->ne[2] != 1 || view->ne[3] != 1 ||
+        scale->nb[1] != ggml_row_size(scale->type, scale->ne[0])) {
+        return false;
+    }
+    if (ggml_sycl_ranges_overlap(set_rows->data, ggml_nbytes(set_rows), src0->data, ggml_nbytes(src0)) ||
+        ggml_sycl_ranges_overlap(set_rows->data, ggml_nbytes(set_rows), set_rows->src[1]->data, ggml_nbytes(set_rows->src[1]))) {
+        return false;
+    }
+    ggml_sycl_op_l2_norm_scale_set_rows_fused(ctx, l2, scale, set_rows);
+    return true;
+}
+
 // Fused MoE {MUL_MAT_ID(gate), MUL_MAT_ID(up), GLU} via dual-A ESIMD grouped GEMM.
 // Used when n_tokens exceeds the MMVQ threshold (e.g. prefill on separate-weight MoE models),
 // sharing one device schedule, one pack_b pass, and one B-tile load across gate and up.
@@ -8563,6 +8770,24 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             i += 2;
             continue;
         }
+        if (node->op == GGML_OP_RMS_NORM) {
+            const int qkr_skip = ggml_sycl_try_fuse_rms_norm_mul_rope(*sycl_ctx, cgraph, i);
+            if (qkr_skip > 0) {
+                i += qkr_skip;
+                continue;
+            }
+            if (ggml_sycl_try_fuse_rms_norm_set_rows(*sycl_ctx, cgraph, i)) {
+                i += 2;
+                continue;
+            }
+        }
+        if (node->op == GGML_OP_ROPE && g_ggml_sycl_enable_fusion &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, { i + 2 }) &&
+            ggml_sycl_should_fuse_rope_set_rows(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+            ggml_sycl_rope_fused(*sycl_ctx, node, cgraph->nodes[i + 2]);
+            i += 2;
+            continue;
+        }
         if (node->op == GGML_OP_RMS_NORM &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
             ggml_sycl_op_rms_norm_fused_add(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
@@ -8632,6 +8857,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             const int l2_batch_skip = ggml_sycl_l2_norm_batch_fused(*sycl_ctx, cgraph, i);
             if (l2_batch_skip > 0) {
                 i += l2_batch_skip;
+                continue;
+            }
+            if (ggml_sycl_try_fuse_l2_norm_scale_set_rows(*sycl_ctx, cgraph, i)) {
+                i += 3;
                 continue;
             }
             if (ggml_sycl_can_fuse(cgraph, i, { GGML_OP_L2_NORM, GGML_OP_SCALE }, {})) {
