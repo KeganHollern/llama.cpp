@@ -1695,16 +1695,69 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-        static bool warned = false;
-        if (!warned) {
-            LLAMA_LOG_WARN("%s: backend sampling not supported with SPLIT_MODE_TENSOR; using CPU\n", __func__);
-            warned = true;
+        auto strip_plus = [](const char * nm) -> const char * {
+            return (nm && nm[0] == '+') ? nm + 1 : nm;
+        };
+        bool tp_ok = false;
+        const char * root_nm = strip_plus(llama_sampler_name(sampler));
+        if (root_nm && (strcmp(root_nm, "greedy") == 0 || strcmp(root_nm, "top-k") == 0)) {
+            tp_ok = true;
+        } else if (root_nm && strcmp(root_nm, "chain") == 0) {
+            const int n_smpl = llama_sampler_chain_n(sampler);
+            for (int i = 0; i < n_smpl; ++i) {
+                const llama_sampler * sub = llama_sampler_chain_get(sampler, i);
+                const char * nm = sub ? llama_sampler_name(sub) : nullptr;
+                if (nm && nm[0] == '?') {
+                    continue;
+                }
+                const char * bnm = strip_plus(nm);
+                if (bnm && (strcmp(bnm, "greedy") == 0 || strcmp(bnm, "top-k") == 0)) {
+                    tp_ok = true;
+                }
+                break;
+            }
+            if (!tp_ok && n_smpl > 0) {
+                const llama_sampler * last = llama_sampler_chain_get(sampler, n_smpl - 1);
+                const char * last_nm = last ? strip_plus(llama_sampler_name(last)) : nullptr;
+                if (last_nm && strcmp(last_nm, "greedy") == 0) {
+                    bool pure_greedy = true;
+                    for (int i = 0; i + 1 < n_smpl; ++i) {
+                        const llama_sampler * sub = llama_sampler_chain_get(sampler, i);
+                        const char * nm = sub ? llama_sampler_name(sub) : nullptr;
+                        if (!nm) {
+                            pure_greedy = false;
+                            break;
+                        }
+                        if (nm[0] == '?') {
+                            continue;
+                        }
+                        const char * bnm = strip_plus(nm);
+                        if (strcmp(bnm, "top-k") == 0 ||
+                            strcmp(bnm, "top-p") == 0 ||
+                            strcmp(bnm, "min-p") == 0 ||
+                            strcmp(bnm, "temp") == 0 ||
+                            strcmp(bnm, "temp-ext") == 0) {
+                            continue;
+                        }
+                        pure_greedy = false;
+                        break;
+                    }
+                    tp_ok = pure_greedy;
+                }
+            }
         }
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
+        if (!tp_ok) {
+            static bool warned = false;
+            if (!warned) {
+                LLAMA_LOG_WARN("%s: backend sampling with SPLIT_MODE_TENSOR requires greedy or top-k first; using CPU\n", __func__);
+                warned = true;
+            }
+            if (sampling.samplers.count(seq_id) > 0) {
+                sched_need_reserve = true;
+            }
+            sampling.samplers.erase(seq_id);
+            return false;
         }
-        sampling.samplers.erase(seq_id);
-        return false;
     }
 
     const bool can_offload =

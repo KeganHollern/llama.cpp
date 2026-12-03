@@ -2056,6 +2056,8 @@ private:
 
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
+            use_backend_sampling &= task.params.sampling.grammar.empty();
+            use_backend_sampling &= !task.params.sampling.reasoning_control;
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
