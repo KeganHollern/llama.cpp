@@ -23,10 +23,13 @@ struct ggml_sycl_conv_window_match {
     const ggml_tensor * scale_rev  = nullptr;
     const ggml_tensor * cast_rev   = nullptr;
     const ggml_tensor * set_rows   = nullptr;
-    bool                apply_silu = false;
-    bool                residual_x = false;
-    bool                in_place   = false;
-    float               out_scale  = 1.0f;
+    const ggml_tensor * dyn_taps    = nullptr; // Inkling dynamic 4-lag taps [4*n_heads, n_tokens]
+    int                 dyn_n_heads = 0;
+    const ggml_tensor * post_add    = nullptr; // optional trailing residual ADD(post_add, out)
+    bool                apply_silu  = false;
+    bool                residual_x  = false;
+    bool                in_place    = false;
+    float               out_scale   = 1.0f;
 };
 
 // Purely structural, so graph_optimize and the compute loop see the same answer.

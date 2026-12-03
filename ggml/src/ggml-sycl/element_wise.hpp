@@ -167,6 +167,13 @@ void ggml_sycl_op_depth_mix_fused(ggml_backend_sycl_context & ctx, const ggml_te
 // Fused Inkling loop controller:
 //   out = (cur - tanh(w_forget * gate) * cur) + tanh(w_gain * gate) * msg
 //   w_forget, w_gain: contiguous BF16 [R, D]; gate: contiguous F32 [R, T]; cur, msg, dst: contiguous F32 [D, T].
+// Fused Inkling loop controller pre-projection:
+//   gate = w_down * [rms_norm(cur); rms_norm(msg)]
+//   w_down: contiguous BF16 [2*D, R]; cur, msg: contiguous F32 [D, T]; dst: contiguous F32 [R, T].
+void ggml_sycl_op_loop_ctrl_pre_fused(ggml_backend_sycl_context & ctx,
+                                      const ggml_tensor * w_down, const ggml_tensor * cur,
+                                      const ggml_tensor * msg, ggml_tensor * dst, float eps);
+
 void ggml_sycl_op_loop_ctrl_fused(ggml_backend_sycl_context & ctx,
                                   const ggml_tensor * w_forget, const ggml_tensor * w_gain,
                                   const ggml_tensor * gate, const ggml_tensor * cur,
