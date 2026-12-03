@@ -35,6 +35,14 @@ bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, co
                                   const ggml_sycl_grouped_gemm_rows & dst_rows, bool reordered, int64_t n_tiles,
                                   dpct::queue_ptr stream, ggml_sycl_scale_args scale = {}, int bn = GGML_SYCL_FG_BN);
 
+template <typename block_q_t, typename T, int NW>
+bool ggml_sycl_grouped_gemm_esimd_glu(const char * src0_gate_dd, const char * src0_up_dd, size_t expert_stride,
+                                      const ggml_sycl_grouped_gemm_tile * tiles, const T * packed, float * dst,
+                                      int M, int Npad, int K, const ggml_sycl_grouped_gemm_rows & dst_rows,
+                                      bool reordered, int64_t n_tiles, dpct::queue_ptr stream,
+                                      ggml_sycl_scale_args scale_gate, ggml_sycl_scale_args scale_up,
+                                      int act_kind, int bn = GGML_SYCL_FG_BN);
+
 template <typename block_q_t, int NW>
 bool ggml_sycl_grouped_gemm_esimd_can_run(const char * src0_dd, size_t expert_stride, int M, int K, bool reordered);
 
