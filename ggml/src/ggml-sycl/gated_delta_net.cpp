@@ -74,6 +74,106 @@ static void launch_gated_delta_net_esimd(const float *   q,
             }
         });
 }
+
+// Zero-barrier C=4 multi-column ESIMD GDN (32 ESIMD threads/head, 4 cols/thread, ~48 GRFs).
+// Eliminates workgroup barriers and warp shuffles while cutting q/k loads 4x vs C=1 ESIMD.
+// Beats the C=4 scalar warp kernel by up to 1.28x on H > 16 (H=24, 32, 48) across Arc Pro B70.
+static void launch_gated_delta_net_esimd_c4(const float *   q,
+                                            const float *   k,
+                                            const float *   v,
+                                            const float *   g,
+                                            const float *   beta,
+                                            const float *   curr_state,
+                                            float *         dst,
+                                            float *         state,
+                                            int64_t         H,
+                                            int64_t         n_tokens,
+                                            int64_t         n_seqs,
+                                            int64_t         sq1,
+                                            int64_t         sq2,
+                                            int64_t         sq3,
+                                            int64_t         sk1,
+                                            int64_t         sk2,
+                                            int64_t         sk3,
+                                            int64_t         sv1,
+                                            int64_t         sv2,
+                                            int64_t         sv3,
+                                            int64_t         sb1,
+                                            int64_t         sb2,
+                                            int64_t         sb3,
+                                            int64_t         neqk1,
+                                            int64_t         rq3,
+                                            float           scale,
+                                            int64_t         state_slot_stride,
+                                            int             K,
+                                            dpct::queue_ptr stream) {
+    constexpr int S_v = 128;
+    constexpr int C   = 4;
+    constexpr int NT  = S_v / C; // 32 threads/head
+    constexpr int WG  = 16;
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, (size_t) NT),
+                          sycl::range<3>(1, 1, WG)),
+        [=](sycl::nd_item<3> it) [[intel::sycl_explicit_simd]] {
+            using namespace sycl::ext::intel::esimd;
+            const int col0     = (int) it.get_global_id(2) * C;
+            const int h_idx    = (int) it.get_group(1);
+            const int sequence = (int) it.get_group(0);
+            const int iq1      = h_idx % (int) neqk1;
+            const int iq3      = sequence / (int) rq3;
+
+            const int64_t head  = (int64_t) sequence * H + h_idx;
+            const float * s_in0 = curr_state + head * S_v * S_v + (int64_t) col0 * S_v;
+            simd<float, S_v> s0 = block_load<float, S_v>(s_in0);
+            simd<float, S_v> s1 = block_load<float, S_v>(s_in0 + S_v);
+            simd<float, S_v> s2 = block_load<float, S_v>(s_in0 + 2 * S_v);
+            simd<float, S_v> s3 = block_load<float, S_v>(s_in0 + 3 * S_v);
+
+            float * state_col0 = state + head * S_v * S_v + (int64_t) col0 * S_v;
+            float * attn_base  = dst + ((int64_t) sequence * n_tokens * H + h_idx) * S_v + col0;
+
+            const float * q_base = q + (int64_t) iq3 * sq3 + (int64_t) iq1 * sq1;
+            const float * k_base = k + (int64_t) iq3 * sk3 + (int64_t) iq1 * sk1;
+            const float * v_base = v + (int64_t) sequence * sv3 + (int64_t) h_idx * sv1 + col0;
+            const float * g_base = g + (int64_t) sequence * sb3 + (int64_t) h_idx * sb1;
+            const float * b_base = beta + (int64_t) sequence * sb3 + (int64_t) h_idx * sb1;
+
+            for (int t = 0; t < (int) n_tokens; ++t) {
+                const simd<float, S_v> q_t = block_load<float, S_v>(q_base + (int64_t) t * sq2);
+                const simd<float, S_v> k_t = block_load<float, S_v>(k_base + (int64_t) t * sk2);
+                const simd<float, 4>   vv  = block_load<float, 4>(v_base + (int64_t) t * sv2);
+                const float g_val          = sycl::ext::intel::esimd::exp(g_base[(int64_t) t * sb2]);
+                const float beta_val       = b_base[(int64_t) t * sb2];
+
+                const float d0 = ((float) vv[0] - g_val * reduce<float>(s0 * k_t, std::plus<>())) * beta_val;
+                const float d1 = ((float) vv[1] - g_val * reduce<float>(s1 * k_t, std::plus<>())) * beta_val;
+                const float d2 = ((float) vv[2] - g_val * reduce<float>(s2 * k_t, std::plus<>())) * beta_val;
+                const float d3 = ((float) vv[3] - g_val * reduce<float>(s3 * k_t, std::plus<>())) * beta_val;
+
+                s0 = g_val * s0 + k_t * d0;
+                s1 = g_val * s1 + k_t * d1;
+                s2 = g_val * s2 + k_t * d2;
+                s3 = g_val * s3 + k_t * d3;
+
+                simd<float, 4> out4;
+                out4[0] = reduce<float>(s0 * q_t, std::plus<>()) * scale;
+                out4[1] = reduce<float>(s1 * q_t, std::plus<>()) * scale;
+                out4[2] = reduce<float>(s2 * q_t, std::plus<>()) * scale;
+                out4[3] = reduce<float>(s3 * q_t, std::plus<>()) * scale;
+                block_store<float, 4>(attn_base + (int64_t) t * S_v * H, out4);
+
+                const int slot = (int) n_tokens - 1 - t;
+                if (slot < K) {
+                    float * dst_s = state_col0 + (int64_t) slot * state_slot_stride;
+                    block_store<float, S_v>(dst_s,           s0);
+                    block_store<float, S_v>(dst_s + S_v,     s1);
+                    block_store<float, S_v>(dst_s + 2 * S_v, s2);
+                    block_store<float, S_v>(dst_s + 3 * S_v, s3);
+                }
+            }
+        });
+}
+
 #endif
 
 // Warps per work-group. 2 is 13% faster than 4 at 4 columns per warp on Arc Pro B70.
@@ -597,13 +697,19 @@ static void ggml_sycl_op_gated_delta_net_impl(ggml_backend_sycl_context & ctx, g
     }
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
-    // ESIMD uses 1 thread per state column (128 threads/head) with no cross-column q/k sharing,
-    // so it beats the C=4 warp kernel only at small head counts (H * n_seqs <= 16 on Arc Pro B70).
-    if (src_pk == nullptr && !kda && S_v == 128 && H * n_seqs <= 16 &&
-        g_ggml_sycl_enable_esimd && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
-        launch_gated_delta_net_esimd(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3,
-                                     sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
-        return;
+    if (src_pk == nullptr && !kda && S_v == 128 && g_ggml_sycl_enable_esimd) {
+        static const int gdn_esimd_c4 = ggml_sycl_get_env("GGML_SYCL_GDN_ESIMD_C4", 1);
+        if (gdn_esimd_c4 && H * n_seqs > 16) {
+            launch_gated_delta_net_esimd_c4(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs,
+                                            sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3,
+                                            neqk1, rq3, scale, state_slot_stride, K, stream);
+            return;
+        }
+        if (H * n_seqs <= 16 && state_slot_stride % 4 == 0 && (uintptr_t) state_d % 16 == 0) {
+            launch_gated_delta_net_esimd(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3,
+                                         sk1, sk2, sk3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream);
+            return;
+        }
     }
 #endif
 

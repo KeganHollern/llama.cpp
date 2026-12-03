@@ -1536,6 +1536,7 @@ void ggml_sycl_l2_norm_batch(ggml_backend_sycl_context & ctx, ggml_tensor ** nod
 
 // Fused GDN post-norm: dst = rms_norm(x, eps) * w * silu(z).
 // Fast path: 16-lane sub-group per row with float4 loads/stores (zero SLM barrier) for ncols <= 512 && ncols % 4 == 0.
+template <bool USE_SIGMOID>
 static void rms_norm_mul_silu_f32_sycl(
         const float * x, const float * w, const float * z, float * dst,
         int ncols, int nrows, int nchannels, int nsamples,
@@ -1605,11 +1606,17 @@ static void rms_norm_mul_silu_f32_sycl(
                 for (int i = lane; i < ncols4; i += SG, ++k) {
                     const sycl::float4 wv = w4[i];
                     const sycl::float4 zv = z4[i];
-                    const sycl::float4 sv(
-                        zv.x() / (1.0f + sycl::exp(-zv.x())),
-                        zv.y() / (1.0f + sycl::exp(-zv.y())),
-                        zv.z() / (1.0f + sycl::exp(-zv.z())),
-                        zv.w() / (1.0f + sycl::exp(-zv.w())));
+                    const sycl::float4 sv = USE_SIGMOID
+                        ? sycl::float4(
+                            1.0f / (1.0f + sycl::exp(-zv.x())),
+                            1.0f / (1.0f + sycl::exp(-zv.y())),
+                            1.0f / (1.0f + sycl::exp(-zv.z())),
+                            1.0f / (1.0f + sycl::exp(-zv.w())))
+                        : sycl::float4(
+                            zv.x() / (1.0f + sycl::exp(-zv.x())),
+                            zv.y() / (1.0f + sycl::exp(-zv.y())),
+                            zv.z() / (1.0f + sycl::exp(-zv.z())),
+                            zv.w() / (1.0f + sycl::exp(-zv.w())));
                     d4[i] = xv[k] * scale * wv * sv;
                 }
             });
@@ -1662,7 +1669,7 @@ static void rms_norm_mul_silu_f32_sycl(
                 const float scale = s_sum[0];
                 for (int i = tid; i < ncols; i += WG) {
                     const float zi = zr[i];
-                    const float si = zi / (1.0f + sycl::exp(-zi));
+                    const float si = USE_SIGMOID ? (1.0f / (1.0f + sycl::exp(-zi))) : (zi / (1.0f + sycl::exp(-zi)));
                     dr[i] = xr[i] * scale * wr[i] * si;
                 }
             });
@@ -1684,13 +1691,25 @@ void ggml_sycl_op_rms_norm_mul_silu_fused(ggml_backend_sycl_context & ctx, ggml_
 
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
     constexpr size_t fs = sizeof(float);
-    rms_norm_mul_silu_f32_sycl(
-        static_cast<const float *>(x->data), static_cast<const float *>(w->data),
-        static_cast<const float *>(z->data), static_cast<float *>(mul_out->data),
-        (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3],
-        x->nb[1] / fs, x->nb[2] / fs, x->nb[3] / fs,
-        w->nb[1] / fs, w->nb[2] / fs, w->nb[3] / fs, (int) w->ne[1], (int) w->ne[2], (int) w->ne[3],
-        z->nb[1] / fs, z->nb[2] / fs, z->nb[3] / fs,
-        mul_out->nb[1] / fs, mul_out->nb[2] / fs, mul_out->nb[3] / fs,
-        eps, ctx.stream());
+    if (ggml_get_unary_op(silu_node) == GGML_UNARY_OP_SIGMOID) {
+        rms_norm_mul_silu_f32_sycl<true>(
+            static_cast<const float *>(x->data), static_cast<const float *>(w->data),
+            static_cast<const float *>(z->data), static_cast<float *>(mul_out->data),
+            (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3],
+            x->nb[1] / fs, x->nb[2] / fs, x->nb[3] / fs,
+            w->nb[1] / fs, w->nb[2] / fs, w->nb[3] / fs, (int) w->ne[1], (int) w->ne[2], (int) w->ne[3],
+            z->nb[1] / fs, z->nb[2] / fs, z->nb[3] / fs,
+            mul_out->nb[1] / fs, mul_out->nb[2] / fs, mul_out->nb[3] / fs,
+            eps, ctx.stream());
+    } else {
+        rms_norm_mul_silu_f32_sycl<false>(
+            static_cast<const float *>(x->data), static_cast<const float *>(w->data),
+            static_cast<const float *>(z->data), static_cast<float *>(mul_out->data),
+            (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3],
+            x->nb[1] / fs, x->nb[2] / fs, x->nb[3] / fs,
+            w->nb[1] / fs, w->nb[2] / fs, w->nb[3] / fs, (int) w->ne[1], (int) w->ne[2], (int) w->ne[3],
+            z->nb[1] / fs, z->nb[2] / fs, z->nb[3] / fs,
+            mul_out->nb[1] / fs, mul_out->nb[2] / fs, mul_out->nb[3] / fs,
+            eps, ctx.stream());
+    }
 }
