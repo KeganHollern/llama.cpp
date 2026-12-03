@@ -151,14 +151,19 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         return false;
     }
 
-    if ((ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
-        if (ops.size() == 3 && ops.begin()[2] != GGML_OP_ADD) {
+    if ((ops.size() == 2 || ops.size() == 3 || ops.size() == 4) &&
+        ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
+        if (ops.size() >= 3 && ops.begin()[2] != GGML_OP_ADD) {
+            return false;
+        }
+        if (ops.size() == 4 && ops.begin()[3] != GGML_OP_MUL) {
             return false;
         }
 
         const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
         const ggml_tensor * mul      = cgraph->nodes[node_idx + 1];
-        const ggml_tensor * add      = ops.size() == 3 ? cgraph->nodes[node_idx + 2] : nullptr;
+        const ggml_tensor * add      = ops.size() >= 3 ? cgraph->nodes[node_idx + 2] : nullptr;
+        const ggml_tensor * mul2     = ops.size() == 4 ? cgraph->nodes[node_idx + 3] : nullptr;
 
         GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
         GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
@@ -202,6 +207,46 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
             }
         }
 
+        if (mul2 != nullptr) {
+            if (mul2->src[0]->type != GGML_TYPE_F32 || mul2->src[1]->type != GGML_TYPE_F32 ||
+                mul2->type != GGML_TYPE_F32) {
+                return false;
+            }
+            const ggml_tensor * os = (mul2->src[0] == add) ? mul2->src[1] : mul2->src[0];
+            if (os == add || ggml_nelements(os) != 1 || !ggml_are_same_shape(add, mul2) || !ggml_is_contiguous(mul2)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_SCALE &&
+        ops.begin()[2] == GGML_OP_MUL) {
+        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor * scale    = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * mul      = cgraph->nodes[node_idx + 2];
+        if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 ||
+            scale->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            mul->src[0]->type != GGML_TYPE_F32 || mul->src[1]->type != GGML_TYPE_F32) {
+            return false;
+        }
+        float bias = 0.0f;
+        memcpy(&bias, (const float *) scale->op_params + 1, sizeof(float));
+        if (bias != 0.0f) {
+            return false;
+        }
+        if (scale == mul->src[1] && !ggml_are_same_shape(mul->src[0], scale)) {
+            return false;
+        }
+        const ggml_tensor * mul_w = (mul->src[0] == scale) ? mul->src[1] : mul->src[0];
+        if (mul_w->ne[0] != rms_norm->ne[0] || mul_w->nb[0] != ggml_type_size(mul_w->type)) {
+            return false;
+        }
+        if (!ggml_is_contiguous_rows(rms_norm->src[0]) || !ggml_is_contiguous_rows(mul->src[0]) ||
+            !ggml_is_contiguous_rows(mul->src[1]) || !ggml_is_contiguous_rows(mul)) {
+            return false;
+        }
         return true;
     }
 
