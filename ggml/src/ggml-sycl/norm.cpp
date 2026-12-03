@@ -1353,6 +1353,123 @@ static void l2_norm_scale_f32_sycl(const float * x, const float * w, float * dst
     }
 }
 
+template <int warp_size, typename D>
+static void l2_norm_scale_set_rows_f32_sycl(
+        const float * x, D * dst, const int64_t * row_indices, const int64_t set_rows_stride,
+        const int ncols, const int nrows, const int nchannels,
+        const int64_t ss0, const int64_t ss1, const int64_t ss2,
+        const float eps, const float out_scale, queue_ptr stream) {
+    const dpct::dim3 blocks_num(nrows, nchannels, 1);
+    const dpct::dim3 block_dims(warp_size, 1, 1);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<3>(blocks_num * block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(warp_size)]] {
+                const int row     = item_ct1.get_group(2);
+                const int channel = item_ct1.get_group(1);
+                const int tid     = item_ct1.get_local_id(2);
+                const float * xp  = x + (int64_t) channel * ss2 + (int64_t) row * ss1;
+                float tmp = 0.0f;
+                for (int col = tid; col < ncols; col += warp_size) {
+                    const float xi = xp[col * ss0];
+                    tmp += xi * xi;
+                }
+                tmp = sycl::reduce_over_group(item_ct1.get_sub_group(), tmp, sycl::plus<float>());
+                const float scale = sycl::rsqrt(sycl::fmax(tmp, eps * eps)) * out_scale;
+                D * dstc = dst + row_indices[channel] * set_rows_stride + (int64_t) row * ncols;
+                for (int col = tid; col < ncols; col += warp_size) {
+                    dstc[col] = static_cast<D>(scale * xp[col * ss0]);
+                }
+            });
+    });
+}
+
+void ggml_sycl_op_l2_norm_scale_set_rows_fused(ggml_backend_sycl_context & ctx, ggml_tensor * l2_node,
+                                               ggml_tensor * scale_node, ggml_tensor * set_rows) {
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const ggml_tensor * src0 = l2_node->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && l2_node->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->ne[3] == 1 && src0->ne[0] < 1024);
+    float eps = 0.0f, out_scale = 1.0f;
+    memcpy(&eps, l2_node->op_params, sizeof(float));
+    memcpy(&out_scale, scale_node->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+    constexpr size_t fs = sizeof(float);
+    const int64_t * row_indices     = static_cast<const int64_t *>(set_rows->src[1]->data);
+    const int64_t   set_rows_stride = set_rows->nb[1] / ggml_type_size(set_rows->type);
+    if (set_rows->type == GGML_TYPE_F16) {
+        l2_norm_scale_set_rows_f32_sycl<WARP_SIZE, sycl::half>(
+            static_cast<const float *>(src0->data), static_cast<sycl::half *>(set_rows->data),
+            row_indices, set_rows_stride, (int) src0->ne[0], (int) src0->ne[1], (int) src0->ne[2],
+            src0->nb[0] / fs, src0->nb[1] / fs, src0->nb[2] / fs, eps, out_scale, ctx.stream());
+    } else if (set_rows->type == GGML_TYPE_F32) {
+        l2_norm_scale_set_rows_f32_sycl<WARP_SIZE, float>(
+            static_cast<const float *>(src0->data), static_cast<float *>(set_rows->data),
+            row_indices, set_rows_stride, (int) src0->ne[0], (int) src0->ne[1], (int) src0->ne[2],
+            src0->nb[0] / fs, src0->nb[1] / fs, src0->nb[2] / fs, eps, out_scale, ctx.stream());
+    } else {
+        GGML_ABORT("l2_norm_scale_set_rows_fused: unsupported set_rows type");
+    }
+}
+
+template <int warp_size, typename D>
+static void rms_norm_set_rows_f32_sycl(
+        const float * x, D * dst, const int64_t * row_indices, const int64_t set_rows_stride,
+        const int ncols, const int nrows, const int nchannels,
+        const int64_t ss0, const int64_t ss1, const int64_t ss2,
+        const float eps, queue_ptr stream) {
+    const dpct::dim3 blocks_num(nrows, nchannels, 1);
+    const dpct::dim3 block_dims(warp_size, 1, 1);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<3>(blocks_num * block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(warp_size)]] {
+                const int row     = item_ct1.get_group(2);
+                const int channel = item_ct1.get_group(1);
+                const int tid     = item_ct1.get_local_id(2);
+                const float * xp  = x + (int64_t) channel * ss2 + (int64_t) row * ss1;
+                float tmp = 0.0f;
+                for (int col = tid; col < ncols; col += warp_size) {
+                    const float xi = xp[col * ss0];
+                    tmp += xi * xi;
+                }
+                tmp = sycl::reduce_over_group(item_ct1.get_sub_group(), tmp, sycl::plus<float>());
+                const float scale = sycl::rsqrt(tmp / (float) ncols + eps);
+                D * dstc = dst + row_indices[channel] * set_rows_stride + (int64_t) row * ncols;
+                for (int col = tid; col < ncols; col += warp_size) {
+                    dstc[col] = static_cast<D>(scale * xp[col * ss0]);
+                }
+            });
+    });
+}
+
+void ggml_sycl_op_rms_norm_set_rows_fused(ggml_backend_sycl_context & ctx, ggml_tensor * rms_node,
+                                          ggml_tensor * set_rows) {
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const ggml_tensor * src0 = rms_node->src[0];
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && rms_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(src0->ne[3] == 1 && src0->ne[0] < 1024);
+    float eps = 0.0f;
+    memcpy(&eps, rms_node->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+    constexpr size_t fs = sizeof(float);
+    const int64_t * row_indices     = static_cast<const int64_t *>(set_rows->src[1]->data);
+    const int64_t   set_rows_stride = set_rows->nb[1] / ggml_type_size(set_rows->type);
+    if (set_rows->type == GGML_TYPE_F16) {
+        rms_norm_set_rows_f32_sycl<WARP_SIZE, sycl::half>(
+            static_cast<const float *>(src0->data), static_cast<sycl::half *>(set_rows->data),
+            row_indices, set_rows_stride, (int) src0->ne[0], (int) src0->ne[1], (int) src0->ne[2],
+            src0->nb[0] / fs, src0->nb[1] / fs, src0->nb[2] / fs, eps, ctx.stream());
+    } else if (set_rows->type == GGML_TYPE_F32) {
+        rms_norm_set_rows_f32_sycl<WARP_SIZE, float>(
+            static_cast<const float *>(src0->data), static_cast<float *>(set_rows->data),
+            row_indices, set_rows_stride, (int) src0->ne[0], (int) src0->ne[1], (int) src0->ne[2],
+            src0->nb[0] / fs, src0->nb[1] / fs, src0->nb[2] / fs, eps, ctx.stream());
+    } else {
+        GGML_ABORT("rms_norm_set_rows_fused: unsupported set_rows type");
+    }
+}
+
 void ggml_sycl_op_l2_norm_scale_fused(ggml_backend_sycl_context & ctx, ggml_tensor * l2_node, ggml_tensor * scale_node) {
     const ggml_tensor * src0 = l2_node->src[0];
     GGML_ASSERT(src0->type == GGML_TYPE_F32 && l2_node->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32);
