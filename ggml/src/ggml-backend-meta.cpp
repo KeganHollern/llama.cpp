@@ -414,9 +414,44 @@ struct ggml_meta_ptr_hash {
     }
 };
 
+static std::mutex & ggml_backend_meta_live_ids_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+static std::set<uint64_t> & ggml_backend_meta_live_ids() {
+    static std::set<uint64_t> s;
+    return s;
+}
+
+static uint64_t ggml_backend_meta_register_id() {
+    static std::atomic<uint64_t> next_id { 1 };
+    const uint64_t id = next_id.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(ggml_backend_meta_live_ids_mutex());
+    ggml_backend_meta_live_ids().insert(id);
+    return id;
+}
+
+static void ggml_backend_meta_unregister_id(uint64_t id) {
+    if (id == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(ggml_backend_meta_live_ids_mutex());
+    ggml_backend_meta_live_ids().erase(id);
+}
+
+static bool ggml_backend_meta_id_is_live(uint64_t id) {
+    if (id == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(ggml_backend_meta_live_ids_mutex());
+    return ggml_backend_meta_live_ids().count(id) != 0;
+}
+
 struct ggml_backend_meta_simple_tensor_container {
     std::vector<ggml_context_ptr> ctxs;
     std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>, ggml_meta_ptr_hash> simple_tensors;
+    uint64_t owner_backend_id = 0;
 
     ggml_backend_meta_simple_tensor_container(const ggml_init_params & params, const int n_simple) {
         ctxs.reserve(n_simple);
@@ -428,17 +463,17 @@ struct ggml_backend_meta_simple_tensor_container {
 };
 
 struct ggml_backend_meta_buffer_context {
-    // FIXME
-    // Most tensors can simply be stored statically in their own buffer.
-    // Externally created views however also need a mapping to simple tensors but they use the buffer of the view source.
-    // If external views are simply using that buffer they will slowly deplete its memory.
-    // Current solution: rotating set of 2 "compute" containers to hold external views, works correctly for llama.cpp.
-    // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
-    //     currently not possible due to graph-external operations in the backend scheduler.
+    // Most tensors are stored statically in their own buffer (stc_static).
+    // Externally created views (e.g. KV cache views) share the source buffer and live in stc_compute.
+    // A shared buffer (e.g. target + draft MTP sharing KV cache) can have multiple meta backends
+    // holding reusable cached subgraphs simultaneously, so each active backend owns its own slot
+    // and rotation only reclaims unowned slots (growing stc_compute when needed).
     ggml_backend_meta_simple_tensor_container stc_static;
-    ggml_backend_meta_simple_tensor_container stc_compute[2];
+    std::vector<ggml_backend_meta_simple_tensor_container> stc_compute;
+    ggml_init_params stc_compute_params = {};
     int stc_compute_index      = 0;
     int stc_compute_index_next = 0;
+    bool stc_compute_dirty     = false;
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     // FIXME
@@ -457,8 +492,12 @@ struct ggml_backend_meta_buffer_context {
             ggml_backend_meta_simple_tensor_container & stc_static,
             ggml_backend_meta_simple_tensor_container & stc_compute_0,
             ggml_backend_meta_simple_tensor_container & stc_compute_1,
+            const ggml_init_params & stc_compute_params,
             const std::vector<ggml_backend_buffer_t> & bufs)
-            : stc_static(std::move(stc_static)), stc_compute{std::move(stc_compute_0), std::move(stc_compute_1)} {
+            : stc_static(std::move(stc_static)), stc_compute_params(stc_compute_params) {
+        this->stc_compute.reserve(2);
+        this->stc_compute.emplace_back(std::move(stc_compute_0));
+        this->stc_compute.emplace_back(std::move(stc_compute_1));
         this->bufs.reserve(bufs.size());
         for (ggml_backend_buffer_t buf : bufs) {
             this->bufs.emplace_back(buf);
@@ -470,6 +509,15 @@ struct ggml_backend_meta_buffer_context {
     ggml_backend_meta_simple_tensor_container & get_simple_tensor_container(const ggml_tensor * tensor) {
         if (stc_static.simple_tensors.find(tensor) != stc_static.simple_tensors.end()) {
             return stc_static;
+        }
+        if (stc_compute[stc_compute_index].simple_tensors.find(tensor) != stc_compute[stc_compute_index].simple_tensors.end()) {
+            return stc_compute[stc_compute_index];
+        }
+        for (size_t i = 0; i < stc_compute.size(); ++i) {
+            if ((int) i != stc_compute_index &&
+                    stc_compute[i].simple_tensors.find(tensor) != stc_compute[i].simple_tensors.end()) {
+                return stc_compute[i];
+            }
         }
         return stc_compute[stc_compute_index];
     }
@@ -1534,8 +1582,12 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
 static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
+    if (buf_ctx->stc_static.simple_tensors.find(tensor) != buf_ctx->stc_static.simple_tensors.end()) {
+        return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->stc_static, tensor);
+    }
     buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
-    return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
+    buf_ctx->stc_compute_dirty = true;
+    return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->stc_compute[buf_ctx->stc_compute_index], tensor);
 }
 
 static void ggml_backend_meta_buffer_memset_tensor(
@@ -1966,7 +2018,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
         GGML_ASSERT(bufs.back() != nullptr);
         max_size = std::max(max_size, ggml_backend_buffer_get_size(bufs.back()));
     }
-    ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
+    ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, params, bufs);
 
     return ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, buf_ctx, max_size);
 }
@@ -1991,7 +2043,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
     ggml_backend_meta_simple_tensor_container stc_compute_1(params_compute, n_simple_bufts);
 
     std::vector<ggml_backend_buffer_t> bufs(n_simple_bufts, nullptr);
-    ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
+    ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, params_compute, bufs);
 
     ggml_backend_buffer_t meta_buf = ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, meta_buf_ctx, 0);
     for (int i = 0; i < n_tensors; i++) {
@@ -2153,8 +2205,10 @@ struct ggml_backend_meta_context {
     };
     std::vector<std::unique_ptr<submit_worker>> submit_workers;
     bool parallel_submit = false;
+    uint64_t backend_id = 0;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
+        backend_id = ggml_backend_meta_register_id();
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
         n_reduce_steps = std::ceil(std::log2(n_devs));
         name = "Meta(";
@@ -2199,6 +2253,7 @@ struct ggml_backend_meta_context {
     }
 
     ~ggml_backend_meta_context() {
+        ggml_backend_meta_unregister_id(backend_id);
         for (auto & w : submit_workers) {
             w->shutdown();
         }
@@ -2383,8 +2438,35 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
         for (ggml_backend_buffer_t buf : used_buffers) {
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
-            buf_ctx->stc_compute_index_next = buf_ctx->stc_compute_index ^ 1;
-            ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[buf_ctx->stc_compute_index_next];
+            if (!buf_ctx->stc_compute_dirty) {
+                continue;
+            }
+            const size_t cur_idx = (size_t) buf_ctx->stc_compute_index;
+            for (size_t s = 0; s < buf_ctx->stc_compute.size(); ++s) {
+                if (s != cur_idx && buf_ctx->stc_compute[s].owner_backend_id == backend_ctx->backend_id) {
+                    buf_ctx->stc_compute[s].owner_backend_id = 0;
+                }
+            }
+            buf_ctx->stc_compute[cur_idx].owner_backend_id = backend_ctx->backend_id;
+            buf_ctx->stc_compute_dirty = false;
+
+            int next_idx = -1;
+            for (size_t s = 0; s < buf_ctx->stc_compute.size(); ++s) {
+                if (s == cur_idx) {
+                    continue;
+                }
+                if (!ggml_backend_meta_id_is_live(buf_ctx->stc_compute[s].owner_backend_id)) {
+                    buf_ctx->stc_compute[s].owner_backend_id = 0;
+                    next_idx = (int) s;
+                    break;
+                }
+            }
+            if (next_idx < 0) {
+                next_idx = (int) buf_ctx->stc_compute.size();
+                buf_ctx->stc_compute.emplace_back(buf_ctx->stc_compute_params, (int) buf_ctx->bufs.size());
+            }
+            buf_ctx->stc_compute_index_next = next_idx;
+            ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[next_idx];
             for (ggml_context_ptr & ctx : stc.ctxs) {
                 ggml_reset(ctx.get());
             }
