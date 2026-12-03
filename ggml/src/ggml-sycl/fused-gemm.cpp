@@ -1841,3 +1841,120 @@ bool ggml_sycl_grouped_dequant_gemm_device(ggml_type src0_type, bool reordered, 
     });
     return launched;
 }
+
+template <typename S>
+static bool fg_grouped_device_glu_run(ggml_type src0_type, bool reordered,
+                                      const void * src0_gate_base, const void * src0_up_base,
+                                      size_t expert_stride, ggml_sycl_grouped_gemm_rows src1,
+                                      ggml_sycl_grouped_gemm_rows dst, const int32_t * ids_dev,
+                                      size_t ids_token_stride, int64_t n_as, int64_t n_ids, int64_t n_tokens,
+                                      int64_t M, int64_t K, ggml_sycl_pool & pool, dpct::queue_ptr stream,
+                                      ggml_sycl_scale_args scale_gate, ggml_sycl_scale_args scale_up, int act_kind) {
+    if constexpr (!fg_esimd_combo<S>() || S::SG != 16 || S::BN != GGML_SYCL_FG_BN) {
+        return false;
+    } else {
+        bool can_run = false;
+        fg_visit_type(src0_type, reordered, [&](auto tag) {
+            using T = decltype(tag);
+            if constexpr (ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
+                can_run =
+                    ggml_sycl_grouped_gemm_esimd_can_run<typename T::type, S::SG>(
+                        (const char *) src0_gate_base, expert_stride, (int) M, (int) K, T::reordered) &&
+                    ggml_sycl_grouped_gemm_esimd_can_run<typename T::type, S::SG>(
+                        (const char *) src0_up_base, expert_stride, (int) M, (int) K, T::reordered);
+            }
+        });
+        if (!can_run || M <= 0 || (M % 32) != 0) {
+            return false;
+        }
+        static const int env_glu_bn = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD_GLU_BN", 0);
+        static const int mmid_bn16  = ggml_sycl_get_env("GGML_SYCL_MMID_BN16", 1);
+        const bool use_bn16 = (env_glu_bn == 16) || (env_glu_bn == 0 && mmid_bn16 && n_tokens <= 16);
+        const int  bn       = use_bn16 ? 16 : S::BN;
+
+        const int64_t total_rows = n_tokens * n_ids;
+        const int64_t max_tiles  = grouped_gemm_max_tiles(total_rows, n_as, bn);
+        if (max_tiles > INT32_MAX / bn) {
+            return false;
+        }
+        const int Npad = (int) (max_tiles * bn);
+        ggml_sycl_pool_alloc<mmid_row_mapping>            rows(pool, total_rows);
+        ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
+        ggml_sycl_pool_alloc<uint32_t>                    offsets(pool, n_as + 1);
+        if (!ggml_sycl_build_mmid_schedule_bn(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles, bn,
+                                              rows.get(), tiles.get(), offsets.get(), stream, dst, M)) {
+            return false;
+        }
+        src1.map = rows.get();
+        dst.map  = rows.get();
+        ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
+        if (((uintptr_t) packed_b.get() % 64) != 0) {
+            return false;
+        }
+        const ggml_sycl_grouped_gemm_tile * tile_ptr = tiles.get();
+        typename S::tsb *                   packed   = packed_b.get();
+        using E = typename S::EB;
+        constexpr int V = S::VNNI;
+        stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
+            const size_t idx = id[0];
+            const int    kq  = idx / Npad;
+            const int    n   = idx - (size_t) kq * Npad;
+            const int    bn_shift = use_bn16 ? 4 : 5;
+            const int    bn_mask  = (1 << bn_shift) - 1;
+            const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n >> bn_shift];
+            if (tile.n1 <= tile.n0) {
+                return;
+            }
+            const int row = tile.n0 + (n & bn_mask);
+            typename S::tsb vals[V] = {};
+            if (row < tile.n1) {
+                const mmid_row_mapping mapping = src1.map[row];
+                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
+#pragma unroll
+                for (int v = 0; v < V; ++v) {
+                    vals[v] = E::cvt(in[v]);
+                }
+            }
+            typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
+#pragma unroll
+            for (int v = 0; v < V; ++v) {
+                out[v] = vals[v];
+            }
+        });
+        bool launched = false;
+        fg_visit_type(src0_type, reordered, [&](auto tag) {
+            using T = decltype(tag);
+            if constexpr (ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
+                launched = ggml_sycl_grouped_gemm_esimd_glu<typename T::type, typename S::tsb, S::SG>(
+                    (const char *) src0_gate_base, (const char *) src0_up_base, expert_stride,
+                    tile_ptr, packed, (float *) dst.base, (int) M, Npad, (int) K,
+                    dst, T::reordered, max_tiles, stream, scale_gate, scale_up, act_kind, bn);
+            }
+        });
+        return launched;
+    }
+}
+
+bool ggml_sycl_grouped_dequant_gemm_device_glu(
+    ggml_type src0_type, bool reordered, const void * src0_gate_base, const void * src0_up_base,
+    size_t expert_stride, const ggml_sycl_grouped_gemm_rows & src1, int32_t src1_prec,
+    const ggml_sycl_grouped_gemm_rows & dst, const int32_t * ids_dev, size_t ids_token_stride,
+    int64_t n_as, int64_t n_ids, int64_t n_tokens, int64_t M, int64_t K, ggml_sycl_pool & pool,
+    dpct::queue_ptr stream, ggml_sycl_scale_args scale_gate, ggml_sycl_scale_args scale_up, int act_kind) {
+    static const int esimd_glu = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD_GLU", 1);
+    if (!esimd_glu || !ggml_sycl_grouped_gemm_esimd_enabled() || g_ggml_sycl_mmid_esimd != 1 ||
+        src1.ne1 <= 0 || dst.ne1 <= 0 ||
+        !ggml_sycl_grouped_dequant_gemm_device_supported(src0_type, reordered, src1_prec, n_as, n_ids,
+                                                        n_tokens, M, K, stream)) {
+        return false;
+    }
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, GGML_TYPE_F32, src1_prec), src0_type, reordered);
+    bool launched = false;
+    fg_visit_combo(combo, [&](auto s) {
+        launched = fg_grouped_device_glu_run<decltype(s)>(
+            src0_type, reordered, src0_gate_base, src0_up_base, expert_stride,
+            src1, dst, ids_dev, ids_token_stride, n_as, n_ids, n_tokens, M, K, pool, stream,
+            scale_gate, scale_up, act_kind);
+    });
+    return launched;
+}
