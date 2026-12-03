@@ -8156,6 +8156,78 @@ static int ggml_sycl_try_fuse_rms_norm_mul_silu(ggml_backend_sycl_context & ctx,
     return skip;
 }
 
+static bool ggml_sycl_try_fuse_rms_norm_triple(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_g4 = ggml_sycl_get_env("GGML_SYCL_FUSE_GEMMA4_NORMS", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_g4 || i + 6 >= cgraph->n_nodes) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_MUL },
+            { i + 1, i + 3, i + 6 })) {
+        return false;
+    }
+    ggml_tensor * rms1   = cgraph->nodes[i + 0];
+    ggml_tensor * mul1   = cgraph->nodes[i + 1];
+    ggml_tensor * rms2   = cgraph->nodes[i + 2];
+    ggml_tensor * mul2   = cgraph->nodes[i + 3];
+    ggml_tensor * rms3   = cgraph->nodes[i + 4];
+    ggml_tensor * scale3 = cgraph->nodes[i + 5];
+    ggml_tensor * mul3   = cgraph->nodes[i + 6];
+
+    const ggml_tensor * x = rms1->src[0];
+    if (!x || rms2->src[0] != x || rms3->src[0] != x) {
+        return false;
+    }
+    if (x->type != GGML_TYPE_F32 || mul1->type != GGML_TYPE_F32 || mul2->type != GGML_TYPE_F32 || mul3->type != GGML_TYPE_F32) {
+        return false;
+    }
+    float eps1 = 0.0f, eps2 = 0.0f, eps3 = 0.0f, bias3 = 0.0f;
+    memcpy(&eps1, rms1->op_params, sizeof(float));
+    memcpy(&eps2, rms2->op_params, sizeof(float));
+    memcpy(&eps3, rms3->op_params, sizeof(float));
+    memcpy(&bias3, (const float *) scale3->op_params + 1, sizeof(float));
+    if (eps1 != eps2 || eps1 != eps3 || bias3 != 0.0f) {
+        return false;
+    }
+    if (scale3->src[0] != rms3) {
+        return false;
+    }
+    const ggml_tensor * w1 = (mul1->src[0] == rms1) ? mul1->src[1] : (mul1->src[1] == rms1 ? mul1->src[0] : nullptr);
+    const ggml_tensor * w2 = (mul2->src[0] == rms2) ? mul2->src[1] : (mul2->src[1] == rms2 ? mul2->src[0] : nullptr);
+    const ggml_tensor * w3 = (mul3->src[0] == scale3) ? mul3->src[1] : (mul3->src[1] == scale3 ? mul3->src[0] : nullptr);
+    if (!w1 || !w2 || !w3) {
+        return false;
+    }
+    if (w1->type != GGML_TYPE_F32 || w2->type != GGML_TYPE_F32 || w3->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (x->ne[2] != 1 || x->ne[3] != 1 ||
+        ggml_nelements(w1) != x->ne[0] || !ggml_is_contiguous(w1) ||
+        ggml_nelements(w2) != x->ne[0] || !ggml_is_contiguous(w2) ||
+        ggml_nelements(w3) != x->ne[0] || !ggml_is_contiguous(w3) ||
+        !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(mul1) ||
+        !ggml_is_contiguous_rows(mul2) || !ggml_is_contiguous_rows(mul3) ||
+        !ggml_are_same_shape(x, mul1) || !ggml_are_same_shape(x, mul2) || !ggml_are_same_shape(x, mul3)) {
+        return false;
+    }
+    const ggml_tensor * outs[3] = { mul1, mul2, mul3 };
+    const ggml_tensor * ins[4]  = { x, w1, w2, w3 };
+    for (int a = 0; a < 3; ++a) {
+        for (int b = 0; b < 4; ++b) {
+            if (ggml_sycl_ranges_overlap(outs[a]->data, ggml_nbytes(outs[a]), ins[b]->data, ggml_nbytes(ins[b]))) {
+                return false;
+            }
+        }
+        for (int c = a + 1; c < 3; ++c) {
+            if (ggml_sycl_ranges_overlap(outs[a]->data, ggml_nbytes(outs[a]), outs[c]->data, ggml_nbytes(outs[c]))) {
+                return false;
+            }
+        }
+    }
+    ggml_sycl_op_rms_norm_triple_fused(ctx, rms1, mul1, mul2, scale3, mul3);
+    return true;
+}
+
 static bool ggml_sycl_try_fuse_rms_norm_set_rows(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const int fuse_rms_sr = ggml_sycl_get_env("GGML_SYCL_FUSE_RMS_SET_ROWS", 1);
     if (!g_ggml_sycl_enable_fusion || !fuse_rms_sr) {
@@ -9120,6 +9192,19 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             i += 2;
             continue;
         }
+        if (node->op == GGML_OP_RMS_NORM && ggml_sycl_try_fuse_rms_norm_triple(*sycl_ctx, cgraph, i)) {
+            i += 6;
+            continue;
+        }
+        {
+            static const int fuse_g4 = ggml_sycl_get_env("GGML_SYCL_FUSE_GEMMA4_NORMS", 1);
+            if (fuse_g4 && node->op == GGML_OP_RMS_NORM &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL }, {})) {
+                ggml_sycl_op_rms_norm_fused_add(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3]);
+                i += 3;
+                continue;
+            }
+        }
         if (node->op == GGML_OP_RMS_NORM &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
             ggml_sycl_op_rms_norm_fused_add(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
@@ -9138,6 +9223,15 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             ggml_sycl_op_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
             i++;
             continue;
+        }
+        {
+            static const int fuse_g4 = ggml_sycl_get_env("GGML_SYCL_FUSE_GEMMA4_NORMS", 1);
+            if (fuse_g4 && node->op == GGML_OP_RMS_NORM &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_MUL }, {})) {
+                ggml_sycl_op_rms_norm_scale_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+                i += 2;
+                continue;
+            }
         }
         // qwen35 GDN l2 norms are emitted as rms_norm + scalar scale (models.h
         // build_gdn_l2_norm), which the rms_norm+mul fusion above cannot match

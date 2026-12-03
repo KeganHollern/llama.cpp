@@ -155,7 +155,7 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
     const int64_t mul_stride_sample = 0, const int mul_nrows = 0, const int mul_nchannels = 0, const int mul_nsamples = 0,
     const float* add = nullptr, const int64_t add_stride_row = 0, const int64_t add_stride_channel = 0,
     const int64_t add_stride_sample = 0, const int add_nrows = 0, const int add_nchannels = 0, const int add_nsamples = 0,
-    const float scale_mul = 1.0f) {
+    const float scale_mul = 1.0f, const float * out_scale = nullptr) {
 
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
 
@@ -234,8 +234,9 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
         tmp = warp_reduce_sum(tmp, item_ct1);
     }
 
-    const float mean = tmp / ncols;
+    const float mean  = tmp / ncols;
     const float scale = sycl::rsqrt(mean + eps);
+    const float os    = (do_add && out_scale != nullptr) ? out_scale[0] : 1.0f;
 
     if (contig) {
         const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
@@ -247,10 +248,11 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
             if constexpr (do_multiply && do_add) {
                 const sycl::float4 m = m4[i];
                 const sycl::float4 a = a4[i];
-                d4[i]                = scale * v * m + a;
+                const sycl::float4 r = scale * v * m + a;
+                d4[i]                = (out_scale != nullptr) ? (r * os) : r;
             } else if constexpr (do_multiply) {
                 const sycl::float4 m = m4[i];
-                d4[i]                = scale * v * m;
+                d4[i]                = (scale * v * scale_mul) * m;
             } else {
                 d4[i] = scale * v * scale_mul;
             }
@@ -258,9 +260,10 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
     } else {
         for (int col = tid; col < ncols; col += block_size) {
             if constexpr (do_multiply && do_add) {
-                dst[col * dst_stride_col] = scale * x[col * src_stride_col] * mul[col] + add[col];
+                const float r = scale * x[col * src_stride_col] * mul[col] + add[col];
+                dst[col * dst_stride_col] = (out_scale != nullptr) ? (r * os) : r;
             } else if constexpr (do_multiply) {
-                dst[col * dst_stride_col] = scale * x[col * src_stride_col] * mul[col];
+                dst[col * dst_stride_col] = (scale * x[col * src_stride_col] * scale_mul) * mul[col];
             } else {
                 // folded epilogue of a fused GGML_OP_SCALE consumer (qwen35 GDN l2 norms);
                 // the explicit temporary keeps the float evaluation order identical to
@@ -492,7 +495,7 @@ static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst, 
         const int64_t dst_stride_col, const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
         const int64_t mul_stride_row, const int64_t mul_stride_channel, const int64_t mul_stride_sample,
         const int mul_nrows, const int mul_nchannels, const int mul_nsamples,
-        const float eps, queue_ptr stream, int device) {
+        const float eps, queue_ptr stream, int device, const float scale_mul = 1.0f) {
     const sycl::range<3> global_dims(nsamples, nchannels, nrows);
     if (ncols < 1024) {
         const sycl::range<3> block_dims(1, 1, WARP_SIZE);
@@ -505,7 +508,8 @@ static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst, 
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
                         eps, item_ct1, nullptr, WARP_SIZE,
-                        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples);
+                        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
+                        nullptr, 0, 0, 0, 0, 0, 0, scale_mul);
                 });
             });
     }
@@ -523,7 +527,8 @@ static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst, 
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
                         eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
-                        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples);
+                        mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
+                        nullptr, 0, 0, 0, 0, 0, 0, scale_mul);
                 });
             });
     }
@@ -537,7 +542,7 @@ static void rms_norm_mul_add_f32_sycl(const float* x, const float* mul, const fl
         const int mul_nrows, const int mul_nchannels, const int mul_nsamples,
         const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
         const int add_nrows, const int add_nchannels, const int add_nsamples,
-        const float eps, queue_ptr stream, int device) {
+        const float eps, queue_ptr stream, int device, const float * out_scale = nullptr) {
     const sycl::range<3> global_dims(nsamples, nchannels, nrows);
     if (ncols < 1024) {
         const sycl::range<3> block_dims(1, 1, WARP_SIZE);
@@ -551,7 +556,8 @@ static void rms_norm_mul_add_f32_sycl(const float* x, const float* mul, const fl
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
                         eps, item_ct1, nullptr, WARP_SIZE,
                         mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
-                        add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples);
+                        add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples,
+                        1.0f, out_scale);
                 });
             });
     }
@@ -570,7 +576,8 @@ static void rms_norm_mul_add_f32_sycl(const float* x, const float* mul, const fl
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
                         eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
                         mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
-                        add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples);
+                        add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples,
+                        1.0f, out_scale);
                 });
             });
     }
@@ -874,8 +881,39 @@ void ggml_sycl_op_rms_norm_fused(ggml_backend_sycl_context & ctx, ggml_tensor * 
         mul_s01, mul_s02, mul_s03, mul_nrows, mul_nchannels, mul_nsamples, eps, main_stream, ctx.device);
 }
 
+void ggml_sycl_op_rms_norm_scale_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
+                                           ggml_tensor * scale_tensor, ggml_tensor * mul_tensor) {
+    const ggml_tensor * rms_norm_src = dst->src[0];
+    float eps = 0.0f;
+    memcpy(&eps, dst->op_params, sizeof(float));
+    float scale_mul = 1.0f;
+    memcpy(&scale_mul, scale_tensor->op_params, sizeof(float));
+
+    const float *       src0_dd = static_cast<const float *>(rms_norm_src->data);
+    const ggml_tensor * mul_src = (mul_tensor->src[0] == scale_tensor) ? mul_tensor->src[1] : mul_tensor->src[0];
+    const float *       mul_dd  = static_cast<const float *>(mul_src->data);
+    float *             dst_dd  = static_cast<float *>(mul_tensor->data);
+
+    dpct::queue_ptr main_stream = ctx.stream();
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    GGML_ASSERT(rms_norm_src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                scale_tensor->type == GGML_TYPE_F32 && mul_tensor->type == GGML_TYPE_F32);
+    GGML_ASSERT(eps >= 0.0f);
+
+    const size_t fs = sizeof(float);
+    rms_norm_mul_f32_sycl(src0_dd, mul_dd, dst_dd,
+        (int) rms_norm_src->ne[0], (int) rms_norm_src->ne[1], (int) rms_norm_src->ne[2], (int) rms_norm_src->ne[3],
+        rms_norm_src->nb[0] / fs, rms_norm_src->nb[1] / fs, rms_norm_src->nb[2] / fs, rms_norm_src->nb[3] / fs,
+        mul_tensor->nb[0] / fs, mul_tensor->nb[1] / fs, mul_tensor->nb[2] / fs, mul_tensor->nb[3] / fs,
+        mul_src->nb[1] / fs, mul_src->nb[2] / fs, mul_src->nb[3] / fs,
+        (int) mul_src->ne[1], (int) mul_src->ne[2], (int) mul_src->ne[3],
+        eps, main_stream, ctx.device, scale_mul);
+}
+
 void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
-                                     ggml_tensor * mul_tensor, ggml_tensor * add_tensor) {
+                                     ggml_tensor * mul_tensor, ggml_tensor * add_tensor,
+                                     ggml_tensor * out_scale_mul) {
     const ggml_tensor * rms_norm_src = dst->src[0];
     float eps = 0.0f;
     memcpy(&eps, dst->op_params, sizeof(float));
@@ -905,7 +943,13 @@ void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tenso
         GGML_ASSERT(false);
     }
 
-    float * dst_dd = static_cast<float *>(add_tensor->data);
+    const ggml_tensor * out_tensor = out_scale_mul ? out_scale_mul : add_tensor;
+    const float * out_scale_dd = nullptr;
+    if (out_scale_mul != nullptr) {
+        const ggml_tensor * os_src = (out_scale_mul->src[0] == add_tensor) ? out_scale_mul->src[1] : out_scale_mul->src[0];
+        out_scale_dd = static_cast<const float *>(os_src->data);
+    }
+    float * dst_dd = static_cast<float *>(out_tensor->data);
 
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
@@ -928,12 +972,12 @@ void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tenso
     const int64_t s02 = rms_norm_src->nb[2] / ts0;
     const int64_t s03 = rms_norm_src->nb[3] / ts0;
 
-    const size_t tdst = ggml_type_size(add_tensor->type);
-    GGML_ASSERT(add_tensor->nb[0] == tdst);
-    const int64_t d00 = add_tensor->nb[0] / tdst;
-    const int64_t d01 = add_tensor->nb[1] / tdst;
-    const int64_t d02 = add_tensor->nb[2] / tdst;
-    const int64_t d03 = add_tensor->nb[3] / tdst;
+    const size_t tdst = ggml_type_size(out_tensor->type);
+    GGML_ASSERT(out_tensor->nb[0] == tdst);
+    const int64_t d00 = out_tensor->nb[0] / tdst;
+    const int64_t d01 = out_tensor->nb[1] / tdst;
+    const int64_t d02 = out_tensor->nb[2] / tdst;
+    const int64_t d03 = out_tensor->nb[3] / tdst;
 
     const size_t ts_mul = ggml_type_size(mul_src->type);
     GGML_ASSERT(mul_src->nb[0] == ts_mul);
@@ -956,7 +1000,7 @@ void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tenso
     rms_norm_mul_add_f32_sycl(src0_dd, mul_dd, add_dd, dst_dd, ne00, ne01, ne02, ne03,
         s00, s01, s02, s03, d00, d01, d02, d03,
         mul_s01, mul_s02, mul_s03, mul_nrows, mul_nchannels, mul_nsamples,
-        add_s01, add_s02, add_s03, add_nrows, add_nchannels, add_nsamples, eps, main_stream, ctx.device);
+        add_s01, add_s02, add_s03, add_nrows, add_nchannels, add_nsamples, eps, main_stream, ctx.device, out_scale_dd);
 }
 
 // ADD(a, b) -> RMS_NORM -> MUL(w) in one launch. The sum (read by a later residual add) and
@@ -1712,4 +1756,128 @@ void ggml_sycl_op_rms_norm_mul_silu_fused(ggml_backend_sycl_context & ctx, ggml_
             mul_out->nb[1] / fs, mul_out->nb[2] / fs, mul_out->nb[3] / fs,
             eps, ctx.stream());
     }
+}
+
+
+// Triple-output fused RMS_NORM for Gemma-4 MoE layers:
+// Reads attn_out once, computes rsqrt(mean(x^2)+eps) once, and writes:
+//   d1 = rms(x) * w1  (ffn_norm_1)
+//   d2 = rms(x) * w2  (ffn_norm_2)
+//   d3 = rms(x) * s3 * w3  (router input)
+void ggml_sycl_op_rms_norm_triple_fused(ggml_backend_sycl_context & ctx,
+                                        ggml_tensor * rms1, ggml_tensor * mul1,
+                                        ggml_tensor * mul2,
+                                        ggml_tensor * scale3, ggml_tensor * mul3) {
+    const ggml_tensor * x  = rms1->src[0];
+    const ggml_tensor * w1 = (mul1->src[0] == rms1) ? mul1->src[1] : mul1->src[0];
+    const ggml_tensor * w2 = (mul2->src[0]->op == GGML_OP_RMS_NORM) ? mul2->src[1] : mul2->src[0];
+    const ggml_tensor * w3 = (mul3->src[0] == scale3) ? mul3->src[1] : mul3->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms1->op_params, sizeof(float));
+    float s3 = 1.0f;
+    memcpy(&s3, scale3->op_params, sizeof(float));
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const int     ncols = (int) x->ne[0];
+    const int64_t nrows = ggml_nrows(x);
+    if (nrows <= 0) {
+        return;
+    }
+
+    const float * xp  = static_cast<const float *>(x->data);
+    const float * w1p = static_cast<const float *>(w1->data);
+    const float * w2p = static_cast<const float *>(w2->data);
+    const float * w3p = static_cast<const float *>(w3->data);
+    float *       d1p = static_cast<float *>(mul1->data);
+    float *       d2p = static_cast<float *>(mul2->data);
+    float *       d3p = static_cast<float *>(mul3->data);
+
+    constexpr size_t fs = sizeof(float);
+    const int64_t xs1  = x->nb[1] / fs;
+    const int64_t d1s1 = mul1->nb[1] / fs;
+    const int64_t d2s1 = mul2->nb[1] / fs;
+    const int64_t d3s1 = mul3->nb[1] / fs;
+
+    constexpr int WG   = 256;
+    constexpr int SG   = 16;
+    constexpr int N_SG = WG / SG;
+    const bool vec4 = (ncols % 4 == 0) && (xs1 % 4 == 0) && (d1s1 % 4 == 0) && (d2s1 % 4 == 0) && (d3s1 % 4 == 0) &&
+                      (((uintptr_t) xp & 15) == 0) && (((uintptr_t) w1p & 15) == 0) &&
+                      (((uintptr_t) w2p & 15) == 0) && (((uintptr_t) w3p & 15) == 0) &&
+                      (((uintptr_t) d1p & 15) == 0) && (((uintptr_t) d2p & 15) == 0) && (((uintptr_t) d3p & 15) == 0);
+
+    ctx.stream()->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(N_SG), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) nrows * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                const int64_t row  = (int64_t) it.get_group(0);
+                const int     tid  = (int) it.get_local_id(0);
+                const int     sgid = tid / SG;
+                const int     lane = tid % SG;
+                auto          sg   = it.get_sub_group();
+
+                const float * xr  = xp + row * xs1;
+                float *       d1r = d1p + row * d1s1;
+                float *       d2r = d2p + row * d2s1;
+                float *       d3r = d3p + row * d3s1;
+
+                float tmp = 0.0f;
+                if (vec4) {
+                    const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(xr);
+                    const int n4 = ncols / 4;
+                    for (int i = tid; i < n4; i += WG) {
+                        const sycl::float4 v = x4[i];
+                        tmp += sycl::dot(v, v);
+                    }
+                } else {
+                    for (int i = tid; i < ncols; i += WG) {
+                        const float v = xr[i];
+                        tmp += v * v;
+                    }
+                }
+                const float sg_sum = sycl::reduce_over_group(sg, tmp, sycl::plus<>());
+                if (lane == 0) {
+                    s_sum[sgid] = sg_sum;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                if (sgid == 0) {
+                    const float v = (lane < N_SG) ? s_sum[lane] : 0.0f;
+                    const float total = sycl::reduce_over_group(sg, v, sycl::plus<>());
+                    if (lane == 0) {
+                        s_sum[0] = sycl::rsqrt(total / (float) ncols + eps);
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const float rms  = s_sum[0];
+                const float rms3 = rms * s3;
+
+                if (vec4) {
+                    const sycl::float4 * x4  = reinterpret_cast<const sycl::float4 *>(xr);
+                    const sycl::float4 * w14 = reinterpret_cast<const sycl::float4 *>(w1p);
+                    const sycl::float4 * w24 = reinterpret_cast<const sycl::float4 *>(w2p);
+                    const sycl::float4 * w34 = reinterpret_cast<const sycl::float4 *>(w3p);
+                    sycl::float4 *       o14 = reinterpret_cast<sycl::float4 *>(d1r);
+                    sycl::float4 *       o24 = reinterpret_cast<sycl::float4 *>(d2r);
+                    sycl::float4 *       o34 = reinterpret_cast<sycl::float4 *>(d3r);
+                    const int n4 = ncols / 4;
+                    for (int i = tid; i < n4; i += WG) {
+                        const sycl::float4 v  = x4[i];
+                        const sycl::float4 vr = v * rms;
+                        o14[i] = vr * w14[i];
+                        o24[i] = vr * w24[i];
+                        o34[i] = (v * rms3) * w34[i];
+                    }
+                } else {
+                    for (int i = tid; i < ncols; i += WG) {
+                        const float v  = xr[i];
+                        const float vr = v * rms;
+                        d1r[i] = vr * w1p[i];
+                        d2r[i] = vr * w2p[i];
+                        d3r[i] = (v * rms3) * w3p[i];
+                    }
+                }
+            });
+    });
 }
