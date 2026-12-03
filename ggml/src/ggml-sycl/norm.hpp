@@ -38,6 +38,12 @@ void ggml_sycl_op_l2_norm(ggml_backend_sycl_context& ctx, ggml_tensor* dst);
 
 void ggml_sycl_op_l2_norm_scale_fused(ggml_backend_sycl_context & ctx, ggml_tensor * l2_node, ggml_tensor * scale_node);
 
+void ggml_sycl_op_l2_norm_scale_set_rows_fused(ggml_backend_sycl_context & ctx, ggml_tensor * l2_node,
+                                               ggml_tensor * scale_node, ggml_tensor * set_rows);
+
+void ggml_sycl_op_rms_norm_set_rows_fused(ggml_backend_sycl_context & ctx, ggml_tensor * rms_node,
+                                          ggml_tensor * set_rows);
+
 void ggml_sycl_op_mul_l2_norm_scale_fused(ggml_backend_sycl_context & ctx, ggml_tensor * mul_node,
                                           ggml_tensor * l2_node, ggml_tensor * scale_node);
 
