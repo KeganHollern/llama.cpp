@@ -1951,7 +1951,8 @@ void ggml_sycl_op_loop_ctrl_fused(ggml_backend_sycl_context & ctx,
 
 // Direct SLM-tiled float4 F32 MUL_MAT for small K (K <= 32, K % 4 == 0, contiguous broadcast src0).
 bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
-                                   const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+                                   const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                   int64_t pad_rows, const ggml_tensor * sub_src) {
     static const int enable_small_k = ggml_sycl_get_env("GGML_SYCL_F32_SMALL_K", 1);
     if (!enable_small_k) {
         return false;
@@ -1962,25 +1963,35 @@ bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
         return false;
     }
-    if (src0->ne[2] != 1 || src0->ne[3] != 1) {
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || pad_rows < 0) {
         return false;
     }
-    const int64_t K = src0->ne[0];
-    const int64_t M = src0->ne[1];
-    const int64_t N = src1->ne[1] * src1->ne[2] * src1->ne[3];
-    if (K < 4 || K > 32 || (K % 4) != 0 || M < 1 || N < 1 || N > 4096) {
+    const int64_t K     = src0->ne[0];
+    const int64_t M_src = src0->ne[1];
+    const int64_t M     = M_src + pad_rows;
+    const int64_t N     = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (K < 4 || K > 32 || (K % 4) != 0 || M_src < 1 || M != dst->ne[0] || N < 1 || N > 4096) {
         return false;
+    }
+    if (sub_src != nullptr) {
+        if (sub_src->type != GGML_TYPE_F32 || !ggml_is_contiguous(sub_src) ||
+            sub_src->ne[0] != 1 || sub_src->ne[1] != dst->ne[1] ||
+            sub_src->ne[2] != dst->ne[2] || sub_src->ne[3] != dst->ne[3]) {
+            return false;
+        }
     }
     if (((uintptr_t) src0->data % 16) != 0 || ((uintptr_t) src1->data % 16) != 0) {
         return false;
     }
 
-    const int K4 = (int) (K / 4);
-    const int Mi = (int) M;
-    const int Ni = (int) N;
-    const sycl::float4 * a4 = (const sycl::float4 *) src0->data;
-    const sycl::float4 * b4 = (const sycl::float4 *) src1->data;
-    float * dst_p           = (float *) dst->data;
+    const int K4     = (int) (K / 4);
+    const int Mi_src = (int) M_src;
+    const int Mi     = (int) M;
+    const int Ni     = (int) N;
+    const sycl::float4 * a4    = (const sycl::float4 *) src0->data;
+    const sycl::float4 * b4    = (const sycl::float4 *) src1->data;
+    const float *        sub_p = sub_src ? (const float *) sub_src->data : nullptr;
+    float *              dst_p = (float *) dst->data;
 
     constexpr int TM = 16;
     constexpr int TN = 16;
@@ -2005,7 +2016,7 @@ bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
                     const int r  = tid / K4;
                     const int k4 = tid % K4;
                     const int gr = row0 + r;
-                    sA[r * 8 + k4] = (gr < Mi) ? a4[(size_t) gr * K4 + k4] : sycl::float4(0.0f);
+                    sA[r * 8 + k4] = (gr < Mi_src) ? a4[(size_t) gr * K4 + k4] : sycl::float4(0.0f);
                 }
                 if (tid < TN * K4) {
                     const int c  = tid / K4;
@@ -2026,6 +2037,9 @@ bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
                               sycl::fma(av.y(), bv.y(),
                               sycl::fma(av.z(), bv.z(),
                               sycl::fma(av.w(), bv.w(), acc))));
+                    }
+                    if (sub_p != nullptr) {
+                        acc -= sub_p[gc];
                     }
                     dst_p[(size_t) gc * Mi + gr] = acc;
                 }

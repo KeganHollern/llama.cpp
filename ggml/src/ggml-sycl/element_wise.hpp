@@ -175,6 +175,7 @@ void ggml_sycl_op_loop_ctrl_fused(ggml_backend_sycl_context & ctx,
 // Direct SLM-tiled float4 F32 MUL_MAT for small K (K <= 32, K % 4 == 0, contiguous broadcast src0).
 // Bypasses oneMKL launch overhead on small-K projections such as attn_rel_bias [16, 1025] x [16, 24, T].
 bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
-                                   const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+                                   const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                   int64_t pad_rows = 0, const ggml_tensor * sub_src = nullptr);
 
 #endif // GGML_SYCL_ELEMENTWISE_HPP
