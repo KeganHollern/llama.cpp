@@ -8307,95 +8307,233 @@ static bool ggml_sycl_mul_mat_id_esimd_glu_fused(ggml_backend_sycl_context & ctx
         ctx.pool(), ctx.stream(), sc_g, sc_u, act_kind);
 }
 
-// Fused depth-attention mix():
-//   5-op (T == 1): {MUL_MAT(states, queries), SOFT_MAX, TRANSPOSE(states), CONT, MUL_MAT(scores, states_cont)}
-//   6-op (T >  1): {REPEAT(query), MUL_MAT(states, queries), SOFT_MAX, TRANSPOSE(states), CONT, MUL_MAT(scores, states_cont)}
+// Fused depth-attention mix() (Inkling-2-Mini):
+// Matches the graph emitted by llama_model_inkling2::graph::mix():
+//   [RMS_NORM(cur)], [CONCAT(blocks, last)], TRANSPOSE(states), CONT(tr),
+//   [REPEAT(query)], MUL_MAT(states, queries), SOFT_MAX(mm0), MUL_MAT(cont, sm),
+//   [PERMUTE(mm1, 0,2,1,3), CONT(perm)]
+// Invoked at RMS_NORM, CONCAT, or CONT (when TRANSPOSE at i-1 was skipped as a noop).
 static int ggml_sycl_try_fuse_depth_mix(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const int fuse_depth_mix = ggml_sycl_get_env("GGML_SYCL_FUSE_DEPTH_MIX", 1);
     if (!g_ggml_sycl_enable_fusion || !fuse_depth_mix) {
         return 0;
     }
-    const bool has_repeat = (cgraph->nodes[i]->op == GGML_OP_REPEAT);
-    const int  off        = has_repeat ? 1 : 0;
-    if (i + 4 + off >= cgraph->n_nodes) {
+
+    int start = i;
+    int pos   = i;
+
+    const ggml_tensor * rms_node    = nullptr;
+    const ggml_tensor * concat_node = nullptr;
+
+    if (cgraph->nodes[pos]->op == GGML_OP_RMS_NORM) {
+        rms_node = cgraph->nodes[pos++];
+        if (pos < cgraph->n_nodes && cgraph->nodes[pos]->op == GGML_OP_CONCAT) {
+            concat_node = cgraph->nodes[pos++];
+        }
+    } else if (cgraph->nodes[pos]->op == GGML_OP_CONCAT) {
+        concat_node = cgraph->nodes[pos++];
+    } else if (cgraph->nodes[pos]->op == GGML_OP_CONT) {
+        if (pos == 0 || cgraph->nodes[pos - 1]->op != GGML_OP_TRANSPOSE) {
+            return 0;
+        }
+        start = pos - 1;
+        pos   = start;
+    } else {
         return 0;
     }
-    if (has_repeat) {
-        if (!ggml_can_fuse_subgraph(cgraph, i,
-                { GGML_OP_REPEAT, GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT },
-                { i + 3, i + 5 })) {
-            return 0;
-        }
-    } else {
-        // Include the read-only TRANSPOSE view (i + 2) in outputs so ggml_can_fuse_subgraph
-        // does not reject it for having an external view_src (states); verify cont is its sole consumer below.
-        if (!ggml_can_fuse_subgraph(cgraph, i,
-                { GGML_OP_MUL_MAT, GGML_OP_SOFT_MAX, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_MUL_MAT },
-                { i + 2, i + 4 })) {
-            return 0;
+
+    // Require TRANSPOSE, CONT
+    if (pos + 4 >= cgraph->n_nodes ||
+        cgraph->nodes[pos]->op != GGML_OP_TRANSPOSE ||
+        cgraph->nodes[pos + 1]->op != GGML_OP_CONT) {
+        return 0;
+    }
+    const int tr_idx   = pos;
+    const int cont_idx = pos + 1;
+    const ggml_tensor * tr   = cgraph->nodes[tr_idx];
+    const ggml_tensor * cont = cgraph->nodes[cont_idx];
+    pos += 2;
+
+    // Optional REPEAT(query) for T > 1
+    const ggml_tensor * rep = nullptr;
+    if (pos < cgraph->n_nodes && cgraph->nodes[pos]->op == GGML_OP_REPEAT) {
+        rep = cgraph->nodes[pos++];
+    }
+
+    // Require MUL_MAT(states, queries), SOFT_MAX, MUL_MAT(cont, sm)
+    if (pos + 2 >= cgraph->n_nodes ||
+        cgraph->nodes[pos]->op != GGML_OP_MUL_MAT ||
+        cgraph->nodes[pos + 1]->op != GGML_OP_SOFT_MAX ||
+        cgraph->nodes[pos + 2]->op != GGML_OP_MUL_MAT) {
+        return 0;
+    }
+    const ggml_tensor * mm0 = cgraph->nodes[pos];
+    const ggml_tensor * sm  = cgraph->nodes[pos + 1];
+    ggml_tensor *       mm1 = cgraph->nodes[pos + 2];
+    pos += 3;
+
+    // Optional trailing PERMUTE(0, 2, 1, 3), CONT for Q > 1 && T > 1
+    bool out_dtq = false;
+    ggml_tensor * out_dst = mm1;
+    int last_idx = pos - 1;
+    if (pos + 1 < cgraph->n_nodes &&
+        cgraph->nodes[pos]->op == GGML_OP_PERMUTE &&
+        cgraph->nodes[pos + 1]->op == GGML_OP_CONT) {
+        const ggml_tensor * perm = cgraph->nodes[pos];
+        ggml_tensor * pcont      = cgraph->nodes[pos + 1];
+        if (perm->src[0] == mm1 && pcont->src[0] == perm &&
+            perm->ne[0] == mm1->ne[0] && perm->ne[1] == mm1->ne[2] &&
+            perm->ne[2] == mm1->ne[1] && perm->ne[3] == 1 &&
+            perm->nb[0] == mm1->nb[0] && perm->nb[1] == mm1->nb[2] && perm->nb[2] == mm1->nb[1]) {
+            out_dtq  = true;
+            out_dst  = pcont;
+            last_idx = pos + 1;
         }
     }
-    const ggml_tensor * rep   = has_repeat ? cgraph->nodes[i] : nullptr;
-    const ggml_tensor * mm0   = cgraph->nodes[i + off + 0];
-    const ggml_tensor * sm    = cgraph->nodes[i + off + 1];
-    const ggml_tensor * tr    = cgraph->nodes[i + off + 2];
-    const ggml_tensor * cont  = cgraph->nodes[i + off + 3];
-    ggml_tensor *       mm1   = cgraph->nodes[i + off + 4];
 
+    // Build expected op sequence + outputs list for ggml_can_fuse_subgraph
+    const int n_ops = last_idx - start + 1;
+    if (n_ops > 12) {
+        return 0;
+    }
+    enum ggml_op ops[12];
+    for (int k = 0; k < n_ops; ++k) {
+        ops[k] = cgraph->nodes[start + k]->op;
+    }
+    int outputs[2];
+    int n_outputs = 0;
+    if (rms_node == nullptr && concat_node == nullptr) {
+        // tr has an external view_src (states); include it in outputs and verify single internal use below
+        outputs[n_outputs++] = tr_idx;
+    }
+    outputs[n_outputs++] = last_idx;
+    if (!ggml_can_fuse_subgraph(cgraph, start, (size_t) n_ops, ops, outputs, (size_t) n_outputs)) {
+        return 0;
+    }
+    if (rms_node == nullptr && concat_node == nullptr && ggml_node_get_use_count(cgraph, tr_idx) != 1) {
+        return 0;
+    }
+
+    // Validate tensor wiring
     const ggml_tensor * states = mm0->src[0];
     const ggml_tensor * q_in   = mm0->src[1];
-    if (has_repeat && q_in != rep) {
+    if (!states || !q_in || (rep != nullptr && q_in != rep)) {
         return 0;
     }
-    const ggml_tensor * queries = has_repeat ? rep->src[0] : q_in;
-    if (!states || !queries || sm->src[0] != mm0 || sm->src[1] != nullptr || sm->src[2] != nullptr ||
-        tr->src[0] != states || cont->src[0] != tr || mm1->src[0] != sm || mm1->src[1] != cont) {
+    const ggml_tensor * queries = rep ? rep->src[0] : q_in;
+    if (!queries || sm->src[0] != mm0 || sm->src[1] != nullptr || sm->src[2] != nullptr ||
+        tr->src[0] != states || cont->src[0] != tr || mm1->src[0] != cont || mm1->src[1] != sm) {
         return 0;
     }
     if (ggml_get_src_scale(mm0, 0) != nullptr || ggml_get_src_scale(mm1, 0) != nullptr) {
         return 0;
     }
+
+    const ggml_tensor * states_a = states;
+    const ggml_tensor * states_b = nullptr;
+    bool  norm_b   = false;
+    float norm_eps = 1e-6f;
+
+    if (concat_node != nullptr) {
+        if (states != concat_node) {
+            return 0;
+        }
+        int32_t dim = 0;
+        memcpy(&dim, concat_node->op_params, sizeof(int32_t));
+        if (dim != 1) {
+            return 0;
+        }
+        states_a = concat_node->src[0];
+        states_b = concat_node->src[1];
+        if (rms_node != nullptr) {
+            if (states_b != rms_node) {
+                return 0;
+            }
+            states_b = rms_node->src[0];
+            memcpy(&norm_eps, rms_node->op_params, sizeof(float));
+            norm_b = true;
+        }
+    } else if (rms_node != nullptr) {
+        if (states != rms_node) {
+            return 0;
+        }
+        states_a = nullptr;
+        states_b = rms_node->src[0];
+        memcpy(&norm_eps, rms_node->op_params, sizeof(float));
+        norm_b = true;
+    }
+
     float scale = 1.0f, max_bias = 0.0f;
     memcpy(&scale,    (const float *) sm->op_params + 0, sizeof(float));
     memcpy(&max_bias, (const float *) sm->op_params + 1, sizeof(float));
-    if (max_bias != 0.0f) {
+    if (max_bias != 0.0f || (norm_b && !(norm_eps >= 0.0f))) {
         return 0;
     }
-    if (states->type != GGML_TYPE_F32 || queries->type != GGML_TYPE_F32 || mm1->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(states) || !ggml_is_contiguous(queries) || !ggml_is_contiguous(mm1)) {
+
+    if (queries->type != GGML_TYPE_F32 || out_dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(queries) || !ggml_is_contiguous(out_dst)) {
         return 0;
     }
-    const int64_t D  = states->ne[0];
-    const int64_t B  = states->ne[1];
-    const int64_t T  = states->ne[2];
-    const int64_t Q  = queries->ne[1];
-    const int64_t Tq = queries->ne[2];
-    if (has_repeat && (rep->ne[0] != D || rep->ne[1] != Q || rep->ne[2] != T || rep->ne[3] != 1 || Tq != 1)) {
+    if (states_a != nullptr && (states_a->type != GGML_TYPE_F32 || !ggml_is_contiguous(states_a) || states_a->ne[3] != 1)) {
         return 0;
     }
-    if (states->ne[3] != 1 || queries->ne[3] != 1 || mm1->ne[3] != 1 ||
+    if (states_b != nullptr && (states_b->type != GGML_TYPE_F32 || !ggml_is_contiguous(states_b) || states_b->ne[3] != 1)) {
+        return 0;
+    }
+    const ggml_tensor * ref = states_a ? states_a : states_b;
+    if (!ref) {
+        return 0;
+    }
+    const int64_t D   = ref->ne[0];
+    const int64_t T   = ref->ne[2];
+    const int64_t B_a = states_a ? states_a->ne[1] : 0;
+    const int64_t B_b = states_b ? states_b->ne[1] : 0;
+    const int64_t B   = B_a + B_b;
+    const int64_t Q   = queries->ne[1];
+    const int64_t Tq  = queries->ne[2];
+    if (states_a && states_b && (states_a->ne[0] != D || states_b->ne[0] != D || states_a->ne[2] != T || states_b->ne[2] != T)) {
+        return 0;
+    }
+    if (norm_b && B_b != 1) {
+        return 0;
+    }
+    if (rep && (rep->ne[0] != D || rep->ne[1] != Q || rep->ne[2] != T || rep->ne[3] != 1 || Tq != 1)) {
+        return 0;
+    }
+    if (queries->ne[3] != 1 || out_dst->ne[3] != 1 ||
         queries->ne[0] != D || (Tq != T && Tq != 1) ||
-        mm1->ne[0] != Q || mm1->ne[1] != D || mm1->ne[2] != T ||
         B < 1 || B > 64 || D < 4 || (D % 4) != 0 || D > 4096 || Q < 1) {
         return 0;
     }
-    if (((uintptr_t) states->data % 16) != 0 || ((uintptr_t) queries->data % 16) != 0 ||
-        ((uintptr_t) mm1->data % 16) != 0) {
+    if (out_dtq) {
+        if (out_dst->ne[0] != D || out_dst->ne[1] != T || out_dst->ne[2] != Q) {
+            return 0;
+        }
+    } else {
+        if (out_dst->ne[0] != D || out_dst->ne[1] != Q || out_dst->ne[2] != T) {
+            return 0;
+        }
+    }
+    if ((states_a && ((uintptr_t) states_a->data % 16) != 0) ||
+        (states_b && ((uintptr_t) states_b->data % 16) != 0) ||
+        ((uintptr_t) queries->data % 16) != 0 || ((uintptr_t) out_dst->data % 16) != 0) {
         return 0;
     }
+
     const bool overlap =
-        ggml_sycl_ranges_overlap(mm1->data, ggml_nbytes(mm1), states->data, ggml_nbytes(states)) ||
-        ggml_sycl_ranges_overlap(mm1->data, ggml_nbytes(mm1), queries->data, ggml_nbytes(queries));
+        (states_a && ggml_sycl_ranges_overlap(out_dst->data, ggml_nbytes(out_dst), states_a->data, ggml_nbytes(states_a))) ||
+        (states_b && ggml_sycl_ranges_overlap(out_dst->data, ggml_nbytes(out_dst), states_b->data, ggml_nbytes(states_b))) ||
+        ggml_sycl_ranges_overlap(out_dst->data, ggml_nbytes(out_dst), queries->data, ggml_nbytes(queries));
     if (overlap) {
         ggml_sycl_pool_alloc<float> tmp_out(ctx.pool(), (size_t) (Q * D * T));
-        ggml_tensor mm1_tmp = *mm1;
-        mm1_tmp.data = tmp_out.get();
-        ggml_sycl_op_depth_mix_fused(ctx, states, queries, &mm1_tmp, scale);
-        ctx.stream()->memcpy(mm1->data, tmp_out.get(), ggml_nbytes(mm1));
+        ggml_tensor dst_tmp = *out_dst;
+        dst_tmp.data = tmp_out.get();
+        ggml_sycl_op_depth_mix_fused(ctx, states_a, states_b, norm_b, norm_eps, queries, &dst_tmp, scale, out_dtq);
+        ctx.stream()->memcpy(out_dst->data, tmp_out.get(), ggml_nbytes(out_dst));
     } else {
-        ggml_sycl_op_depth_mix_fused(ctx, states, queries, mm1, scale);
+        ggml_sycl_op_depth_mix_fused(ctx, states_a, states_b, norm_b, norm_eps, queries, out_dst, scale, out_dtq);
     }
-    return 4 + off;
+    return last_idx - i;
 }
 
 // Fused 8-op Inkling loop controller:
@@ -9001,6 +9139,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             i++;
             continue;
         }
+        if (node->op == GGML_OP_RMS_NORM) {
+            const int depth_mix_skip = ggml_sycl_try_fuse_depth_mix(*sycl_ctx, cgraph, i);
+            if (depth_mix_skip > 0) {
+                i += depth_mix_skip;
+                continue;
+            }
+        }
         if (node->op == GGML_OP_ADD &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_ADD }, {})) {
             ggml_sycl_op_add_add_fused(*sycl_ctx, node, cgraph->nodes[i + 1]);
@@ -9096,6 +9241,19 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 i += lcp_skip;
                 continue;
             }
+            const int depth_mix_skip = ggml_sycl_try_fuse_depth_mix(*sycl_ctx, cgraph, i);
+            if (depth_mix_skip > 0) {
+                i += depth_mix_skip;
+                continue;
+            }
+        }
+
+        if (node->op == GGML_OP_CONT) {
+            const int depth_mix_skip = ggml_sycl_try_fuse_depth_mix(*sycl_ctx, cgraph, i);
+            if (depth_mix_skip > 0) {
+                i += depth_mix_skip;
+                continue;
+            }
         }
 
         if (node->op == GGML_OP_PAD) {
@@ -9106,20 +9264,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
 
-        if (node->op == GGML_OP_REPEAT) {
-            const int depth_mix_skip = ggml_sycl_try_fuse_depth_mix(*sycl_ctx, cgraph, i);
-            if (depth_mix_skip > 0) {
-                i += depth_mix_skip;
-                continue;
-            }
-        }
-
         if (node->op == GGML_OP_MUL_MAT) {
-            const int depth_mix_skip = ggml_sycl_try_fuse_depth_mix(*sycl_ctx, cgraph, i);
-            if (depth_mix_skip > 0) {
-                i += depth_mix_skip;
-                continue;
-            }
             const int loop_ctrl_skip = ggml_sycl_try_fuse_loop_ctrl(*sycl_ctx, cgraph, i);
             if (loop_ctrl_skip > 0) {
                 i += loop_ctrl_skip;
