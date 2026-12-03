@@ -181,6 +181,14 @@ void ggml_sycl_op_loop_ctrl_fused(ggml_backend_sycl_context & ctx,
 
 // Direct SLM-tiled float4 F32 MUL_MAT for small K (K <= 32, K % 4 == 0, contiguous broadcast src0).
 // Bypasses oneMKL launch overhead on small-K projections such as attn_rel_bias [16, 1025] x [16, 24, T].
+// Fused BF16 GEMV + two biases + optional softcap (k1 * tanh(k0 * x)):
+//   dst[m, n] = softcap(dot(w[m], x[:, n]) + b1[m, n?] + b2[m, n?])
+//   w: contiguous BF16 [K, M]; x: contiguous F32 [K, N]; b1, b2: optional contiguous F32 [M, 1|N]; dst: F32 [M, N].
+void ggml_sycl_op_bf16_mv_add2_softcap(ggml_backend_sycl_context & ctx,
+                                       const ggml_tensor * w, const ggml_tensor * x,
+                                       const ggml_tensor * b1, const ggml_tensor * b2,
+                                       ggml_tensor * dst, bool has_softcap, float k0, float k1);
+
 bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
                                    const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                    int64_t pad_rows = 0, const ggml_tensor * sub_src = nullptr);
