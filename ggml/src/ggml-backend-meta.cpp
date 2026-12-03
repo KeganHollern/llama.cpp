@@ -2891,6 +2891,40 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     return GGML_STATUS_SUCCESS;
 }
 
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph,
+                                             ggml_backend_graph_optimize_params * params) {
+    auto * backend_ctx = (ggml_backend_meta_context *) backend->context;
+    if (backend_ctx->backend_configs.empty()) {
+        return;
+    }
+    ggml_backend_t b0 = backend_ctx->backend_configs[0].backend;
+    if (b0 == nullptr || b0->iface.graph_optimize == nullptr) {
+        return;
+    }
+    for (size_t j = 1; j < backend_ctx->backend_configs.size(); ++j) {
+        if (backend_ctx->backend_configs[j].backend->iface.graph_optimize != b0->iface.graph_optimize) {
+            return;
+        }
+    }
+    // Static buffers (weights, KV cache) outlive every graph and must not receive
+    // synthetic dep view nodes (which would otherwise allocate into their small stc_compute).
+    struct meta_opt_ctx {
+        ggml_backend_graph_optimize_params * orig;
+    } mctx { params };
+    ggml_backend_graph_optimize_params wrapped = {
+        /* .add_alloc_dep = */ [](void * ud, ggml_tensor * tensor, ggml_tensor * until) {
+            if (tensor == nullptr || tensor->buffer != nullptr || tensor->op == GGML_OP_NONE) {
+                return;
+            }
+            auto * orig = ((meta_opt_ctx *) ud)->orig;
+            orig->add_alloc_dep(orig->user_data, tensor, until);
+        },
+        /* .add_scratch   = */ params->add_scratch,
+        /* .user_data     = */ &mctx,
+    };
+    b0->iface.graph_optimize(b0, cgraph, &wrapped);
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -2907,7 +2941,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ nullptr,
     /* .event_wait              = */ nullptr,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

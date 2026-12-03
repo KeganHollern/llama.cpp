@@ -2041,6 +2041,84 @@ void ggml_sycl_op_loop_ctrl_fused(ggml_backend_sycl_context & ctx,
 }
 
 // Direct SLM-tiled float4 F32 MUL_MAT for small K (K <= 32, K % 4 == 0, contiguous broadcast src0).
+// Fused BF16 GEMV + two biases + optional softcap (used by DSpark Markov markov_w2 + w2_b + base_i + softcap).
+void ggml_sycl_op_bf16_mv_add2_softcap(ggml_backend_sycl_context & ctx,
+                                       const ggml_tensor * w, const ggml_tensor * x,
+                                       const ggml_tensor * b1, const ggml_tensor * b2,
+                                       ggml_tensor * dst, bool has_softcap, float k0, float k1) {
+    constexpr int NSG = 8;
+    constexpr int WG  = NSG * 16;
+
+    const int K  = (int) w->ne[0];
+    const int M  = (int) w->ne[1];
+    const int N  = (int) x->ne[1];
+    const int K4 = K / 4;
+    GGML_ASSERT(K > 0 && (K % 4) == 0 && K <= 512 && M > 0 && N > 0);
+
+    const uint16_t * w_p   = (const uint16_t *) w->data;
+    const float *    x_p   = (const float *) x->data;
+    const float *    b1_p  = b1 ? (const float *) b1->data : nullptr;
+    const float *    b2_p  = b2 ? (const float *) b2->data : nullptr;
+    const size_t     b1_st = (b1 && b1->ne[1] == N) ? (size_t) M : 0;
+    const size_t     b2_st = (b2 && b2->ne[1] == N) ? (size_t) M : 0;
+    float *          dst_p = (float *) dst->data;
+
+    const int n_row_tiles = (M + NSG - 1) / NSG;
+    dpct::queue_ptr stream = ctx.stream();
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> sx(sycl::range<1>((size_t) K), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) N, (size_t) n_row_tiles * WG),
+                              sycl::range<2>(1, WG)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int n    = (int) it.get_group(0);
+                const int rblk = (int) it.get_group(1);
+                const int tid  = (int) it.get_local_id(1);
+                const int sgid = tid / 16;
+                const int lane = tid % 16;
+                auto      sg   = it.get_sub_group();
+
+                const float * xn = x_p + (size_t) n * K;
+                for (int idx = tid; idx < K; idx += WG) {
+                    sx[idx] = xn[idx];
+                }
+                sycl::group_barrier(it.get_group());
+
+                const int m = rblk * NSG + sgid;
+                if (m >= M) {
+                    return;
+                }
+                const sycl::uint2 * w_row = reinterpret_cast<const sycl::uint2 *>(w_p + (size_t) m * K);
+                auto bf16_to_f32 = [](uint16_t h) -> float {
+                    return sycl::bit_cast<float>((uint32_t) h << 16);
+                };
+
+                float acc = 0.0f;
+                for (int k4 = lane; k4 < K4; k4 += 16) {
+                    const int         k = k4 * 4;
+                    const sycl::uint2 u = w_row[k4];
+                    acc = sycl::fma(bf16_to_f32((uint16_t) (u.x() & 0xFFFFu)), sx[k + 0], acc);
+                    acc = sycl::fma(bf16_to_f32((uint16_t) (u.x() >> 16)),      sx[k + 1], acc);
+                    acc = sycl::fma(bf16_to_f32((uint16_t) (u.y() & 0xFFFFu)), sx[k + 2], acc);
+                    acc = sycl::fma(bf16_to_f32((uint16_t) (u.y() >> 16)),      sx[k + 3], acc);
+                }
+                acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                if (lane == 0) {
+                    if (b1_p != nullptr) {
+                        acc += b1_p[(size_t) n * b1_st + m];
+                    }
+                    if (b2_p != nullptr) {
+                        acc += b2_p[(size_t) n * b2_st + m];
+                    }
+                    if (has_softcap) {
+                        acc = k1 * sycl::tanh(k0 * acc);
+                    }
+                    dst_p[(size_t) n * M + m] = acc;
+                }
+            });
+    });
+}
+
 bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
                                    const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                    int64_t pad_rows, const ggml_tensor * sub_src) {
