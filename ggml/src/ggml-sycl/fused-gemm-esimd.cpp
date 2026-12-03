@@ -1014,7 +1014,7 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq3_xxs, MR> {
 // T is the dpas operand type, sycl::half or bfloat16: the type B is packed in. A is decoded in half
 // either way and converted for bf16 (see the double rounding note at the conversion). AOS: the weight
 // is in the canonical block layout rather than the reorder (SoA) one. A: the grouped_gemm_arch built for.
-template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct grouped_gemm_esimd_kernel {
+template <typename block_q_t, int KS, typename T, bool AOS, typename A, int BN = GGML_SYCL_GROUPED_GEMM_BN> struct grouped_gemm_esimd_kernel {
     using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
 
     const char *              src0_dd;
@@ -1041,7 +1041,6 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
         constexpr int NW = A::NW;
         constexpr int RC = GROUPED_GEMM_RC;
         constexpr int RG = MR / RC; // dpas row groups of this thread
-        constexpr int BN = GGML_SYCL_GROUPED_GEMM_BN;
         constexpr int NT = BN / NW;
 
         if constexpr (F::slm_bytes > 0) {
@@ -1243,7 +1242,13 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
         }
     }
 
-    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+    auto get(syclexp::properties_tag) const {
+        if constexpr (BN == 16 && KS == 1) {
+            return syclexp::properties{ sycl::ext::intel::experimental::grf_size<128> };
+        } else {
+            return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> };
+        }
+    }
 };
 
 // the weights' surfaces: 2D block loads (SoA with L2D) want 64-byte aligned bases, the dword gathers 4
@@ -1265,7 +1270,7 @@ bool ggml_sycl_grouped_gemm_esimd_enabled() {
 #endif
 }
 
-template <typename block_q_t, typename T, bool AOS, typename A>
+template <typename block_q_t, typename T, bool AOS, typename A, int BN>
 static void grouped_gemm_esimd_launch(const char *                        src0_dd,
                                       size_t                              expert_stride,
                                       const ggml_sycl_grouped_gemm_tile * tiles,
@@ -1280,15 +1285,22 @@ static void grouped_gemm_esimd_launch(const char *                        src0_d
                                       ggml_sycl_scale_args                scale) {
     const sycl::nd_range<1> range((size_t) n_tiles * (M / A::MR), 1);
     if (ggml_sycl_grouped_gemm_esimd_mode() == 2) {
-        stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, GGML_SYCL_GROUPED_GEMM_KSPLIT, T, AOS, A>{
+        stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, GGML_SYCL_GROUPED_GEMM_KSPLIT, T, AOS, A, BN>{
                                         src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, scale });
     } else {
-        stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, 1, T, AOS, A>{
+        stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, 1, T, AOS, A, BN>{
                                         src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, scale });
     }
 }
 
-template <typename block_q_t, typename T, typename A>
+template <typename block_q_t, typename A>
+static bool grouped_gemm_esimd_shape_ok(const char * src0_dd, size_t expert_stride, int M, int K, bool reordered) {
+    using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
+    return M % A::MR == 0 && F::ok(K, !reordered) && K >= GROUPED_GEMM_QK * GGML_SYCL_GROUPED_GEMM_KSPLIT &&
+           grouped_gemm_esimd_weights_ok(src0_dd, expert_stride, reordered && A::L2D);
+}
+
+template <typename block_q_t, typename T, typename A, int BN>
 static bool grouped_gemm_esimd_run(const char *                        src0_dd,
                                    size_t                              expert_stride,
                                    const ggml_sycl_grouped_gemm_tile * tiles,
@@ -1302,23 +1314,27 @@ static bool grouped_gemm_esimd_run(const char *                        src0_dd,
                                    int64_t                             n_tiles,
                                    dpct::queue_ptr                     stream,
                                    ggml_sycl_scale_args                scale) {
-    using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
-    // whole row groups and stored blocks, every K-split range non-empty (also in mode 1, so both
-    // modes take the same shapes); B is read with 2D block loads, which want 64-byte aligned
-    // surfaces and pitches, or with 16-byte aligned block loads of whole tiles
-    if (M % A::MR != 0 || !F::ok(K, !reordered) || K < GROUPED_GEMM_QK * GGML_SYCL_GROUPED_GEMM_KSPLIT ||
-        !grouped_gemm_esimd_weights_ok(src0_dd, expert_stride, reordered && A::L2D) || ((uintptr_t) packed % 64) != 0 ||
-        Npad % 16 != 0) {
+    if (!grouped_gemm_esimd_shape_ok<block_q_t, A>(src0_dd, expert_stride, M, K, reordered) ||
+        ((uintptr_t) packed % 64) != 0 || Npad % 16 != 0) {
         return false;
     }
     if (reordered) {
-        grouped_gemm_esimd_launch<block_q_t, T, false, A>(src0_dd, expert_stride, tiles, packed, dst, M, Npad, K,
-                                                          dst_rows, n_tiles, stream, scale);
+        grouped_gemm_esimd_launch<block_q_t, T, false, A, BN>(src0_dd, expert_stride, tiles, packed, dst, M, Npad, K,
+                                                              dst_rows, n_tiles, stream, scale);
     } else {
-        grouped_gemm_esimd_launch<block_q_t, T, true, A>(src0_dd, expert_stride, tiles, packed, dst, M, Npad, K,
-                                                         dst_rows, n_tiles, stream, scale);
+        grouped_gemm_esimd_launch<block_q_t, T, true, A, BN>(src0_dd, expert_stride, tiles, packed, dst, M, Npad, K,
+                                                             dst_rows, n_tiles, stream, scale);
     }
     return true;
+}
+
+template <typename block_q_t, int NW>
+bool ggml_sycl_grouped_gemm_esimd_can_run(const char * src0_dd, size_t expert_stride, int M, int K, bool reordered) {
+    if constexpr (NW == 16) {
+        return grouped_gemm_esimd_shape_ok<block_q_t, grouped_gemm_xe2>(src0_dd, expert_stride, M, K, reordered);
+    } else {
+        return grouped_gemm_esimd_shape_ok<block_q_t, grouped_gemm_xehpg>(src0_dd, expert_stride, M, K, reordered);
+    }
 }
 
 template <typename block_q_t, typename T, int NW>
@@ -1334,24 +1350,34 @@ bool ggml_sycl_grouped_gemm_esimd(const char *                        src0_dd,
                                   bool                                reordered,
                                   int64_t                             n_tiles,
                                   dpct::queue_ptr                     stream,
-                                  ggml_sycl_scale_args                scale) {
+                                  ggml_sycl_scale_args                scale,
+                                  int                                 bn) {
     static_assert(grouped_gemm_esimd_a<block_q_t>::supported == ggml_sycl_grouped_gemm_esimd_has<block_q_t>,
                   "the header's format list and the formats implemented here must agree");
     static_assert(NW == 8 || NW == 16, "the dpas widths of Xe-HPG and of Xe2 / Xe-HPC");
     if constexpr (NW == 16) {
-        return grouped_gemm_esimd_run<block_q_t, T, grouped_gemm_xe2>(src0_dd, expert_stride, tiles, packed, dst, M,
-                                                                      Npad, K, dst_rows, reordered, n_tiles, stream, scale);
+        if (bn == 16) {
+            return grouped_gemm_esimd_run<block_q_t, T, grouped_gemm_xe2, 16>(src0_dd, expert_stride, tiles, packed, dst, M,
+                                                                              Npad, K, dst_rows, reordered, n_tiles, stream, scale);
+        }
+        return grouped_gemm_esimd_run<block_q_t, T, grouped_gemm_xe2, GGML_SYCL_GROUPED_GEMM_BN>(
+            src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, reordered, n_tiles, stream, scale);
     } else {
-        return grouped_gemm_esimd_run<block_q_t, T, grouped_gemm_xehpg>(src0_dd, expert_stride, tiles, packed, dst, M,
-                                                                        Npad, K, dst_rows, reordered, n_tiles, stream, scale);
+        if (bn != GGML_SYCL_GROUPED_GEMM_BN) {
+            return false;
+        }
+        return grouped_gemm_esimd_run<block_q_t, T, grouped_gemm_xehpg, GGML_SYCL_GROUPED_GEMM_BN>(
+            src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, reordered, n_tiles, stream, scale);
     }
 }
 
 #define GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, T, NW)                                               \
     template bool ggml_sycl_grouped_gemm_esimd<block_q_t, T, NW>(                                     \
         const char *, size_t, const ggml_sycl_grouped_gemm_tile *, const T *, float *, int, int, int, \
-        const ggml_sycl_grouped_gemm_rows &, bool, int64_t, dpct::queue_ptr, ggml_sycl_scale_args);
+        const ggml_sycl_grouped_gemm_rows &, bool, int64_t, dpct::queue_ptr, ggml_sycl_scale_args, int);
 #define GROUPED_GEMM_ESIMD_INSTANCE(block_q_t)                                \
+    template bool ggml_sycl_grouped_gemm_esimd_can_run<block_q_t, 16>(const char *, size_t, int, int, bool); \
+    template bool ggml_sycl_grouped_gemm_esimd_can_run<block_q_t, 8>(const char *, size_t, int, int, bool);  \
     GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half, 16)                  \
     GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, 16) \
     GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half, 8)                   \

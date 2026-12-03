@@ -1563,16 +1563,16 @@ using mmid_sched_atomic = sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed
                                            sycl::memory_scope::work_group,
                                            sycl::access::address_space::local_space>;
 
-bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
-                                   int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,
+static bool ggml_sycl_build_mmid_schedule_bn(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
+                                   int64_t n_tokens, int64_t n_tiles_max, int bn, mmid_row_mapping * row_mapping,
                                    ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
                                    dpct::queue_ptr stream,
                                    ggml_sycl_grouped_gemm_rows zero_dst, int64_t zero_cols) {
-    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 || n_ids > INT32_MAX / n_tokens) {
+    if (n_as <= 0 || n_as > GGML_SYCL_MMID_SCHED_MAX_EXPERTS || n_ids <= 0 || n_tokens <= 0 || n_ids > INT32_MAX / n_tokens || bn <= 0) {
         return false;
     }
     const int64_t n_routes = n_tokens * n_ids;
-    if (n_tiles_max < grouped_gemm_max_tiles(n_routes, n_as, GGML_SYCL_FG_BN)) {
+    if (n_tiles_max < grouped_gemm_max_tiles(n_routes, n_as, bn)) {
         return false;
     }
 
@@ -1635,8 +1635,9 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                 }
                 sycl::group_barrier(grp);
 
+                const uint32_t bn_u = (uint32_t) bn;
                 for (int64_t e = tid; e < n_as; e += MMID_SCHED_WG) {
-                    cnt[e] = (off[e + 1] - off[e] + GGML_SYCL_FG_BN - 1) / GGML_SYCL_FG_BN;
+                    cnt[e] = (off[e + 1] - off[e] + bn_u - 1u) / bn_u;
                 }
                 sycl::group_barrier(grp);
 
@@ -1652,8 +1653,8 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
                     const uint32_t base = off[e];
                     const uint32_t end  = off[e + 1];
                     for (uint32_t j = 0; j < cnt[e]; ++j) {
-                        const uint32_t n0 = base + j * GGML_SYCL_FG_BN;
-                        const uint32_t n1 = n0 + GGML_SYCL_FG_BN < end ? n0 + GGML_SYCL_FG_BN : end;
+                        const uint32_t n0 = base + j * bn_u;
+                        const uint32_t n1 = n0 + bn_u < end ? n0 + bn_u : end;
                         tiles[toff[e] + j] = { (int32_t) e, (int32_t) n0, (int32_t) n1 };
                     }
                 }
@@ -1685,6 +1686,15 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
     return true;
 }
 
+bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
+                                   int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,
+                                   ggml_sycl_grouped_gemm_tile * tiles, uint32_t * expert_offsets,
+                                   dpct::queue_ptr stream,
+                                   ggml_sycl_grouped_gemm_rows zero_dst, int64_t zero_cols) {
+    return ggml_sycl_build_mmid_schedule_bn(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, n_tiles_max,
+                                            GGML_SYCL_FG_BN, row_mapping, tiles, expert_offsets, stream, zero_dst, zero_cols);
+}
+
 template <typename S>
 static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const void * src0_base, size_t expert_stride,
                                    ggml_sycl_grouped_gemm_rows src1, ggml_sycl_grouped_gemm_rows dst,
@@ -1694,22 +1704,40 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
     if constexpr (S::BN != GGML_SYCL_FG_BN) {
         return false;
     } else {
+        static const int mmid_bn16 = ggml_sycl_get_env("GGML_SYCL_MMID_BN16", 1);
+        bool use_bn16 = false;
+        if constexpr (fg_esimd_combo<S>() && S::SG == 16) {
+            if (mmid_bn16 && ggml_sycl_grouped_gemm_esimd_enabled() && n_tokens <= 16) {
+                fg_visit_type(src0_type, reordered, [&](auto tag) {
+                    using T = decltype(tag);
+                    if constexpr (ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
+                        use_bn16 = ggml_sycl_grouped_gemm_esimd_can_run<typename T::type, S::SG>(
+                            (const char *) src0_base, expert_stride, (int) M, (int) K, T::reordered);
+                    }
+                });
+            }
+        }
+        const int bn = use_bn16 ? 16 : S::BN;
         const int64_t total_rows = n_tokens * n_ids;
-        const int64_t max_tiles = grouped_gemm_max_tiles(total_rows, n_as, S::BN);
-        if (max_tiles > INT32_MAX / S::BN) {
+        const int64_t max_tiles = grouped_gemm_max_tiles(total_rows, n_as, bn);
+        if (max_tiles > INT32_MAX / bn) {
             return false;
         }
-        const int Npad = (int) (max_tiles * S::BN);
+        const int Npad = (int) (max_tiles * bn);
         ggml_sycl_pool_alloc<mmid_row_mapping> rows(pool, total_rows);
         ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles(pool, max_tiles);
         ggml_sycl_pool_alloc<uint32_t> offsets(pool, n_as + 1);
-        if (!ggml_sycl_build_mmid_schedule(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles,
-                                           rows.get(), tiles.get(), offsets.get(), stream, dst, M)) {
+        if (!ggml_sycl_build_mmid_schedule_bn(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, max_tiles, bn,
+                                              rows.get(), tiles.get(), offsets.get(), stream, dst, M)) {
             return false;
         }
         src1.map = rows.get();
         dst.map = rows.get();
         ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
+        if (use_bn16 && ((uintptr_t) packed_b.get() % 64) != 0) {
+            // Unreachable for pool allocations (256-byte aligned), but guard safely
+            return false;
+        }
         const ggml_sycl_grouped_gemm_tile * tile_ptr = tiles.get();
         typename S::tsb * packed = packed_b.get();
         using E = typename S::EB;
@@ -1718,8 +1746,13 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
             const size_t idx = id[0];
             const int kq = idx / Npad;
             const int n = idx - (size_t) kq * Npad;
-            const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n / S::BN];
-            const int row = tile.n0 + n % S::BN;
+            const int bn_shift = use_bn16 ? 4 : 5;
+            const int bn_mask  = (1 << bn_shift) - 1;
+            const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n >> bn_shift];
+            if (tile.n1 <= tile.n0) {
+                return;
+            }
+            const int row = tile.n0 + (n & bn_mask);
             typename S::tsb vals[V] = {};
             if (row < tile.n1) {
                 const mmid_row_mapping mapping = src1.map[row];
@@ -1735,6 +1768,18 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
                 out[v] = vals[v];
             }
         });
+        if (use_bn16) {
+            bool launched = false;
+            fg_visit_type(src0_type, reordered, [&](auto tag) {
+                using T = decltype(tag);
+                if constexpr (fg_esimd_combo<S>() && ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
+                    launched = ggml_sycl_grouped_gemm_esimd<typename T::type, typename S::tsb, S::SG>(
+                        (const char *) src0_base, expert_stride, tile_ptr, packed, (float *) dst.base,
+                        (int) M, Npad, (int) K, dst, T::reordered, max_tiles, stream, scale, 16);
+                }
+            });
+            return launched;
+        }
         const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
         return fg_visit_type(src0_type, reordered, [&](auto tag) {
             using T = decltype(tag);
