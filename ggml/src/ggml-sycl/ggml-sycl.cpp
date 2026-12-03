@@ -8600,6 +8600,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
         i = match.last_idx;
     }
+    ggml_sycl_topk_moe_add_alloc_deps(cgraph, params);
 }
 
 static ggml_backend_i ggml_backend_sycl_interface = {
