@@ -3225,17 +3225,111 @@ static void top_k_f32_sycl(
     });
 }
 
-static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
-                               const int nrows, queue_ptr stream) {
+static void argmax_f32_i32_sycl(ggml_backend_sycl_context & ctx, const float * x, int * dst,
+                                const int ncols, const int nrows, queue_ptr stream) {
+    constexpr int WG = SYCL_ARGMAX_BLOCK_SIZE; // 256
+    if (ncols >= 4096) {
+        const int nsplit = std::min<int>(128, (ncols + WG - 1) / WG);
+        ggml_sycl_pool_alloc<float>   part_vals(ctx.pool(), (size_t) nrows * (size_t) nsplit);
+        ggml_sycl_pool_alloc<int32_t> part_idxs(ctx.pool(), (size_t) nrows * (size_t) nsplit);
+        float *   pv = part_vals.get();
+        int32_t * pi = part_idxs.get();
+
+        // Pass 1: split each row across nsplit coalesced workgroups
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1>   sval(sycl::range<1>(WG), cgh);
+            sycl::local_accessor<int32_t, 1> sidx(sycl::range<1>(WG), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>((size_t) nrows * (size_t) nsplit, WG),
+                                  sycl::range<2>(1, WG)),
+                [=](sycl::nd_item<2> it) {
+                    const int g   = (int) it.get_group(0);
+                    const int row = g / nsplit;
+                    const int sp  = g % nsplit;
+                    const int tid = (int) it.get_local_id(1);
+                    const float * row_x = x + (size_t) row * (size_t) ncols;
+
+                    float   max_val = -INFINITY;
+                    int32_t max_idx = -1;
+                    const int stride_col = nsplit * WG;
+                    for (int col = sp * WG + tid; col < ncols; col += stride_col) {
+                        const float val = row_x[col];
+                        if (val > max_val || (max_idx < 0 && val == max_val)) {
+                            max_val = val;
+                            max_idx = col;
+                        }
+                    }
+                    sval[tid] = max_val;
+                    sidx[tid] = max_idx;
+                    sycl::group_barrier(it.get_group());
+
+                    for (int st = WG / 2; st > 0; st >>= 1) {
+                        if (tid < st) {
+                            const float   v1 = sval[tid];
+                            const int32_t i1 = sidx[tid];
+                            const float   v2 = sval[tid + st];
+                            const int32_t i2 = sidx[tid + st];
+                            if (i2 >= 0 && (i1 < 0 || v2 > v1 || (v2 == v1 && i2 < i1))) {
+                                sval[tid] = v2;
+                                sidx[tid] = i2;
+                            }
+                        }
+                        sycl::group_barrier(it.get_group());
+                    }
+                    if (tid == 0) {
+                        pv[(size_t) row * (size_t) nsplit + sp] = sval[0];
+                        pi[(size_t) row * (size_t) nsplit + sp] = sidx[0];
+                    }
+                });
+        });
+
+        // Pass 2: 1 WG per row reduces the nsplit (<= 128) partials
+        constexpr int RWG = 128;
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1>   sval(sycl::range<1>(RWG), cgh);
+            sycl::local_accessor<int32_t, 1> sidx(sycl::range<1>(RWG), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>((size_t) nrows, RWG),
+                                  sycl::range<2>(1, RWG)),
+                [=](sycl::nd_item<2> it) {
+                    const int row = (int) it.get_group(0);
+                    const int tid = (int) it.get_local_id(1);
+                    if (tid < nsplit) {
+                        sval[tid] = pv[(size_t) row * (size_t) nsplit + tid];
+                        sidx[tid] = pi[(size_t) row * (size_t) nsplit + tid];
+                    } else {
+                        sval[tid] = -INFINITY;
+                        sidx[tid] = -1;
+                    }
+                    sycl::group_barrier(it.get_group());
+
+                    for (int st = RWG / 2; st > 0; st >>= 1) {
+                        if (tid < st) {
+                            const float   v1 = sval[tid];
+                            const int32_t i1 = sidx[tid];
+                            const float   v2 = sval[tid + st];
+                            const int32_t i2 = sidx[tid + st];
+                            if (i2 >= 0 && (i1 < 0 || v2 > v1 || (v2 == v1 && i2 < i1))) {
+                                sval[tid] = v2;
+                                sidx[tid] = i2;
+                            }
+                        }
+                        sycl::group_barrier(it.get_group());
+                    }
+                    if (tid == 0) {
+                        dst[row] = sidx[0] >= 0 ? sidx[0] : 0;
+                    }
+                });
+        });
+        return;
+    }
+
     const sycl::range<3> block_dims(1, 1, SYCL_ARGMAX_BLOCK_SIZE);
     const sycl::range<3> block_nums(1, nrows, 1);
-    const size_t shared_mem = 256 * sizeof(float);
 
-    stream->submit([&](sycl::handler &cgh) {
-        sycl::local_accessor<float, 1> shared_data(
-            sycl::range<1>(shared_mem/sizeof(float)), cgh);
-        sycl::local_accessor<int, 1> shared_indices(
-            sycl::range<1>(shared_mem/sizeof(float)), cgh);
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> shared_data(sycl::range<1>(WG), cgh);
+        sycl::local_accessor<int, 1>   shared_indices(sycl::range<1>(WG), cgh);
 
         cgh.parallel_for(
             sycl::nd_range<3>(block_nums * block_dims, block_dims),
@@ -3244,35 +3338,36 @@ static void argmax_f32_i32_sycl(const float *x, int *dst, const int ncols,
                 const int row = item_ct1.get_global_id(1);
 
                 float max_val = -INFINITY;
-                int max_idx = -1;
+                int   max_idx = -1;
 
-                for (int col = tid; col < ncols; col += 256) {
-                    float val = x[row * ncols + col];
-                    if (val > max_val) {
+                for (int col = tid; col < ncols; col += WG) {
+                    const float val = x[(size_t) row * (size_t) ncols + col];
+                    if (val > max_val || (max_idx < 0 && val == max_val)) {
                         max_val = val;
                         max_idx = col;
                     }
                 }
 
-                shared_data[tid] = max_val;
+                shared_data[tid]    = max_val;
                 shared_indices[tid] = max_idx;
-                item_ct1.barrier(sycl::access::fence_space::local_space);
+                sycl::group_barrier(item_ct1.get_group());
 
-                for (int stride = 256/2; stride > 0; stride >>= 1) {
+                for (int stride = WG / 2; stride > 0; stride >>= 1) {
                     if (tid < stride) {
-                        float val1 = shared_data[tid];
-                        float val2 = shared_data[tid + stride];
-                        if (val2 > val1) {
-                            shared_data[tid] = val2;
-                            shared_indices[tid] = shared_indices[tid + stride];
+                        const float val1 = shared_data[tid];
+                        const int   idx1 = shared_indices[tid];
+                        const float val2 = shared_data[tid + stride];
+                        const int   idx2 = shared_indices[tid + stride];
+                        if (idx2 >= 0 && (idx1 < 0 || val2 > val1 || (val2 == val1 && idx2 < idx1))) {
+                            shared_data[tid]    = val2;
+                            shared_indices[tid] = idx2;
                         }
                     }
-                    item_ct1.barrier(sycl::access::fence_space::local_space);
+                    sycl::group_barrier(item_ct1.get_group());
                 }
 
-
                 if (tid == 0) {
-                    dst[row] = shared_indices[0];
+                    dst[row] = shared_indices[0] >= 0 ? shared_indices[0] : 0;
                 }
             });
     });
@@ -3675,7 +3770,7 @@ inline void ggml_sycl_op_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * d
     // the kernel indexes in 32-bit
     GGML_ASSERT(ncols * nrows <= INT32_MAX);
 
-    argmax_f32_i32_sycl(src0_dd, dst_dd, ncols, nrows, main_stream);
+    argmax_f32_i32_sycl(ctx, src0_dd, dst_dd, ncols, nrows, main_stream);
 }
 
 static void tri_f32_sycl(
@@ -7828,6 +7923,120 @@ static int ggml_sycl_try_fuse_depth_mix(ggml_backend_sycl_context & ctx, const g
 
 // Fused 8-op Inkling loop controller:
 //   {MUL_MAT(w_f, gate), UNARY(TANH), MUL(f, cur), SUB(cur, f*cur), MUL_MAT(w_g, gate), UNARY(TANH), MUL(g, msg), ADD}
+
+struct ggml_sycl_pad_mm_sub_match {
+    const ggml_tensor * src0     = nullptr;
+    const ggml_tensor * src1     = nullptr;
+    const ggml_tensor * sub_src  = nullptr;
+    ggml_tensor *       out      = nullptr;
+    int64_t             pad_rows = 0;
+    int                 last_idx = -1;
+};
+
+// Matches Inkling attn_rel_bias chain:
+//   PAD(src0, lp=0, rp1>0, circular=0) -> MUL_MAT(pad, src1) [-> [RESHAPE] -> SUB(mm, sub_src)]
+static bool ggml_sycl_match_pad_small_k_mm_sub(const ggml_cgraph * cgraph, int i, ggml_sycl_pad_mm_sub_match & m) {
+    m = {};
+    if (!g_ggml_sycl_enable_fusion || i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * pad = cgraph->nodes[i];
+    ggml_tensor *       mm  = cgraph->nodes[i + 1];
+    if (pad->op != GGML_OP_PAD || mm->op != GGML_OP_MUL_MAT || mm->src[0] != pad) {
+        return false;
+    }
+    if ((pad->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+    if ((pad->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || ggml_node_get_use_count(cgraph, i) != 1) {
+        return false;
+    }
+    if (ggml_get_src_scale(mm, 0) != nullptr || ggml_get_src_scale(mm, 1) != nullptr) {
+        return false;
+    }
+    const int32_t lp0      = ggml_get_op_params_i32(pad, 0);
+    const int32_t rp0      = ggml_get_op_params_i32(pad, 1);
+    const int32_t lp1      = ggml_get_op_params_i32(pad, 2);
+    const int32_t rp1      = ggml_get_op_params_i32(pad, 3);
+    const int32_t lp2      = ggml_get_op_params_i32(pad, 4);
+    const int32_t rp2      = ggml_get_op_params_i32(pad, 5);
+    const int32_t lp3      = ggml_get_op_params_i32(pad, 6);
+    const int32_t rp3      = ggml_get_op_params_i32(pad, 7);
+    const int32_t circular = ggml_get_op_params_i32(pad, 8);
+    if (lp0 != 0 || rp0 != 0 || lp1 != 0 || rp1 <= 0 || lp2 != 0 || rp2 != 0 || lp3 != 0 || rp3 != 0 || circular != 0) {
+        return false;
+    }
+    const ggml_tensor * src0 = pad->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    if (!src0 || !src1 || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(mm) ||
+        src0->ne[2] != 1 || src0->ne[3] != 1) {
+        return false;
+    }
+    const int64_t K = src0->ne[0];
+    const int64_t N = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (K < 4 || K > 32 || (K % 4) != 0 || N < 1 || N > 4096 || src0->ne[1] + rp1 != mm->ne[0]) {
+        return false;
+    }
+
+    m.src0     = src0;
+    m.src1     = src1;
+    m.pad_rows = rp1;
+    m.out      = mm;
+    m.last_idx = i + 1;
+
+    // Optional trailing [RESHAPE] -> SUB(mm, sub_src)
+    if ((mm->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && ggml_node_get_use_count(cgraph, i + 1) == 1) {
+        int sub_idx = i + 2;
+        const ggml_tensor * rsh = nullptr;
+        if (sub_idx + 1 < cgraph->n_nodes && cgraph->nodes[sub_idx]->op == GGML_OP_RESHAPE &&
+            (cgraph->nodes[sub_idx]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+            ggml_node_get_use_count(cgraph, sub_idx) == 1) {
+            rsh = cgraph->nodes[sub_idx];
+            sub_idx++;
+        }
+        if (sub_idx < cgraph->n_nodes) {
+            ggml_tensor * sub = cgraph->nodes[sub_idx];
+            if (sub->op == GGML_OP_SUB && (sub->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                sub->src[0] == mm && sub->src[1] != nullptr &&
+                (rsh == nullptr || sub->src[1] == rsh) &&
+                sub->type == GGML_TYPE_F32 && ggml_is_contiguous(sub) &&
+                sub->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(sub->src[1]) &&
+                sub->src[1]->ne[0] == 1 && sub->src[1]->ne[1] == sub->ne[1] &&
+                sub->src[1]->ne[2] == sub->ne[2] && sub->src[1]->ne[3] == sub->ne[3] &&
+                ggml_are_same_shape(mm, sub)) {
+                m.sub_src  = sub->src[1];
+                m.out      = sub;
+                m.last_idx = sub_idx;
+            }
+        }
+    }
+    return true;
+}
+
+static int ggml_sycl_try_fuse_pad_small_k_mm_sub(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_sycl_pad_mm_sub_match m;
+    if (!ggml_sycl_match_pad_small_k_mm_sub(cgraph, i, m)) {
+        return 0;
+    }
+    if (ggml_backend_buffer_is_sycl_split(m.src0->buffer) ||
+        ggml_backend_buffer_is_sycl_split(m.src1->buffer) ||
+        (m.sub_src && ggml_backend_buffer_is_sycl_split(m.sub_src->buffer))) {
+        return 0;
+    }
+    if (ggml_sycl_ranges_overlap(m.out->data, ggml_nbytes(m.out), m.src0->data, ggml_nbytes(m.src0)) ||
+        ggml_sycl_ranges_overlap(m.out->data, ggml_nbytes(m.out), m.src1->data, ggml_nbytes(m.src1)) ||
+        (m.sub_src && ggml_sycl_ranges_overlap(m.out->data, ggml_nbytes(m.out), m.sub_src->data, ggml_nbytes(m.sub_src)))) {
+        return 0;
+    }
+    if (!ggml_sycl_mul_mat_f32_small_k(ctx, m.src0, m.src1, m.out, m.pad_rows, m.sub_src)) {
+        return 0;
+    }
+    return m.last_idx - i;
+}
+
 static int ggml_sycl_try_fuse_loop_ctrl(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const int fuse_loop_ctrl = ggml_sycl_get_env("GGML_SYCL_FUSE_LOOP_CTRL", 1);
     if (!g_ggml_sycl_enable_fusion || !fuse_loop_ctrl || i + 7 >= cgraph->n_nodes) {
@@ -8096,6 +8305,14 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             const int sts_skip = ggml_sycl_try_fuse_scale_tanh_scale(*sycl_ctx, cgraph, i);
             if (sts_skip > 0) {
                 i += sts_skip;
+                continue;
+            }
+        }
+
+        if (node->op == GGML_OP_PAD) {
+            const int pad_mm_skip = ggml_sycl_try_fuse_pad_small_k_mm_sub(*sycl_ctx, cgraph, i);
+            if (pad_mm_skip > 0) {
+                i += pad_mm_skip;
                 continue;
             }
         }
@@ -8599,6 +8816,29 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             params->add_alloc_dep(params->user_data, base, match.out);
         }
         i = match.last_idx;
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op != GGML_OP_PAD) {
+            continue;
+        }
+        ggml_sycl_pad_mm_sub_match pm;
+        if (!ggml_sycl_match_pad_small_k_mm_sub(cgraph, i, pm)) {
+            continue;
+        }
+        auto add_base_dep = [&](const ggml_tensor * t) {
+            if (!t) {
+                return;
+            }
+            ggml_tensor * base = const_cast<ggml_tensor *>(t);
+            while (base->view_src != nullptr) {
+                base = base->view_src;
+            }
+            params->add_alloc_dep(params->user_data, base, pm.out);
+        };
+        add_base_dep(pm.src0);
+        add_base_dep(pm.src1);
+        add_base_dep(pm.sub_src);
+        i = pm.last_idx;
     }
     ggml_sycl_topk_moe_add_alloc_deps(cgraph, params);
 }
