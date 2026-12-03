@@ -8068,9 +8068,17 @@ static int ggml_sycl_try_fuse_rms_norm_mul_silu(ggml_backend_sycl_context & ctx,
     ggml_tensor * silu    = nullptr;
     ggml_tensor * mul_out = nullptr;
 
+    auto is_norm_gate = [](const ggml_tensor * t) {
+        if (t->op != GGML_OP_UNARY) {
+            return false;
+        }
+        const ggml_unary_op u = ggml_get_unary_op(t);
+        return u == GGML_UNARY_OP_SILU || u == GGML_UNARY_OP_SIGMOID;
+    };
+
     if (i + 4 < cgraph->n_nodes &&
         (cgraph->nodes[i + 2]->op == GGML_OP_VIEW || cgraph->nodes[i + 2]->op == GGML_OP_RESHAPE) &&
-        cgraph->nodes[i + 3]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 3]) == GGML_UNARY_OP_SILU &&
+        is_norm_gate(cgraph->nodes[i + 3]) &&
         cgraph->nodes[i + 4]->op == GGML_OP_MUL) {
         if (ggml_can_fuse_subgraph(cgraph, i,
                 { GGML_OP_RMS_NORM, GGML_OP_MUL, cgraph->nodes[i + 2]->op, GGML_OP_UNARY, GGML_OP_MUL },
@@ -8084,7 +8092,7 @@ static int ggml_sycl_try_fuse_rms_norm_mul_silu(ggml_backend_sycl_context & ctx,
         }
     }
     if (skip == 0 &&
-        cgraph->nodes[i + 2]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU &&
+        is_norm_gate(cgraph->nodes[i + 2]) &&
         cgraph->nodes[i + 3]->op == GGML_OP_MUL) {
         if (ggml_can_fuse_subgraph(cgraph, i,
                 { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL },
