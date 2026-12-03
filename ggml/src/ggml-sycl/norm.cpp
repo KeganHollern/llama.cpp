@@ -1533,3 +1533,164 @@ void ggml_sycl_l2_norm_batch(ggml_backend_sycl_context & ctx, ggml_tensor ** nod
 
     l2_norm_f32_batch_sycl<WARP_SIZE>(p, st, count, ncols, nrows_total, eps, ctx.stream());
 }
+
+// Fused GDN post-norm: dst = rms_norm(x, eps) * w * silu(z).
+// Fast path: 16-lane sub-group per row with float4 loads/stores (zero SLM barrier) for ncols <= 512 && ncols % 4 == 0.
+static void rms_norm_mul_silu_f32_sycl(
+        const float * x, const float * w, const float * z, float * dst,
+        int ncols, int nrows, int nchannels, int nsamples,
+        int64_t xs1, int64_t xs2, int64_t xs3,
+        int64_t ws1, int64_t ws2, int64_t ws3, int w_ne1, int w_ne2, int w_ne3,
+        int64_t zs1, int64_t zs2, int64_t zs3,
+        int64_t ds1, int64_t ds2, int64_t ds3,
+        float eps, dpct::queue_ptr stream) {
+    const int64_t total_rows = (int64_t) nrows * nchannels * nsamples;
+    if (total_rows == 0 || ncols == 0) {
+        return;
+    }
+
+    const bool can_vec4 = (ncols % 4 == 0) &&
+                          ((uintptr_t) x % 16 == 0) && ((uintptr_t) w % 16 == 0) &&
+                          ((uintptr_t) z % 16 == 0) && ((uintptr_t) dst % 16 == 0) &&
+                          (xs1 % 4 == 0) && (xs2 % 4 == 0) && (xs3 % 4 == 0) &&
+                          (ws1 % 4 == 0) && (ws2 % 4 == 0) && (ws3 % 4 == 0) &&
+                          (zs1 % 4 == 0) && (zs2 % 4 == 0) && (zs3 % 4 == 0) &&
+                          (ds1 % 4 == 0) && (ds2 % 4 == 0) && (ds3 % 4 == 0);
+
+    if (can_vec4 && ncols <= 512) {
+        // 16-lane sub-group per row, 8 rows per 128-thread work-group.
+        constexpr int SG = 16;
+        constexpr int ROWS_PER_WG = 8;
+        constexpr int WG = SG * ROWS_PER_WG;
+        const int64_t nwg = (total_rows + ROWS_PER_WG - 1) / ROWS_PER_WG;
+        const int ncols4 = ncols / 4;
+        const int64_t xs1_4 = xs1 / 4, xs2_4 = xs2 / 4, xs3_4 = xs3 / 4;
+        const int64_t ws1_4 = ws1 / 4, ws2_4 = ws2 / 4, ws3_4 = ws3 / 4;
+        const int64_t zs1_4 = zs1 / 4, zs2_4 = zs2 / 4, zs3_4 = zs3 / 4;
+        const int64_t ds1_4 = ds1 / 4, ds2_4 = ds2 / 4, ds3_4 = ds3 / 4;
+
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) nwg * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                const int tid  = (int) it.get_local_id(0);
+                const int sgid = tid / SG;
+                const int lane = tid % SG;
+                const int64_t row_id = (int64_t) it.get_group(0) * ROWS_PER_WG + sgid;
+                if (row_id >= total_rows) {
+                    return;
+                }
+                const int64_t r  = row_id % nrows;
+                const int64_t rc = row_id / nrows;
+                const int64_t c  = rc % nchannels;
+                const int64_t s  = rc / nchannels;
+
+                const sycl::float4 * x4 = (const sycl::float4 *) x + s * xs3_4 + c * xs2_4 + r * xs1_4;
+                const sycl::float4 * w4 = (const sycl::float4 *) w + (s % w_ne3) * ws3_4 + (c % w_ne2) * ws2_4 + (r % w_ne1) * ws1_4;
+                const sycl::float4 * z4 = (const sycl::float4 *) z + s * zs3_4 + c * zs2_4 + r * zs1_4;
+                sycl::float4 *       d4 = (sycl::float4 *) dst + s * ds3_4 + c * ds2_4 + r * ds1_4;
+
+                // Up to 512 / 4 / 16 = 8 float4s per lane.
+                sycl::float4 xv[8];
+                float tmp = 0.0f;
+                int k = 0;
+                for (int i = lane; i < ncols4; i += SG, ++k) {
+                    const sycl::float4 v = x4[i];
+                    xv[k] = v;
+                    tmp += v.x() * v.x() + v.y() * v.y() + v.z() * v.z() + v.w() * v.w();
+                }
+                const float mean  = sycl::reduce_over_group(it.get_sub_group(), tmp, sycl::plus<>()) / (float) ncols;
+                const float scale = sycl::rsqrt(mean + eps);
+
+                k = 0;
+                for (int i = lane; i < ncols4; i += SG, ++k) {
+                    const sycl::float4 wv = w4[i];
+                    const sycl::float4 zv = z4[i];
+                    const sycl::float4 sv(
+                        zv.x() / (1.0f + sycl::exp(-zv.x())),
+                        zv.y() / (1.0f + sycl::exp(-zv.y())),
+                        zv.z() / (1.0f + sycl::exp(-zv.z())),
+                        zv.w() / (1.0f + sycl::exp(-zv.w())));
+                    d4[i] = xv[k] * scale * wv * sv;
+                }
+            });
+        return;
+    }
+
+    // General fallback: 1 work-group of 256 threads per row.
+    constexpr int WG = 256;
+    constexpr int SG = 16;
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(WG / SG), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) total_rows * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                const int64_t row_id = (int64_t) it.get_group(0);
+                const int tid  = (int) it.get_local_id(0);
+                const int sgid = tid / SG;
+                const int lane = tid % SG;
+                auto      sg   = it.get_sub_group();
+
+                const int64_t r  = row_id % nrows;
+                const int64_t rc = row_id / nrows;
+                const int64_t c  = rc % nchannels;
+                const int64_t s  = rc / nchannels;
+
+                const float * xr = x + s * xs3 + c * xs2 + r * xs1;
+                const float * wr = w + (s % w_ne3) * ws3 + (c % w_ne2) * ws2 + (r % w_ne1) * ws1;
+                const float * zr = z + s * zs3 + c * zs2 + r * zs1;
+                float *       dr = dst + s * ds3 + c * ds2 + r * ds1;
+
+                float tmp = 0.0f;
+                for (int i = tid; i < ncols; i += WG) {
+                    const float xi = xr[i];
+                    tmp += xi * xi;
+                }
+                const float sg_sum = sycl::reduce_over_group(sg, tmp, sycl::plus<>());
+                if (lane == 0) {
+                    s_sum[sgid] = sg_sum;
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                float total = 0.0f;
+                if (sgid == 0) {
+                    const float v = (lane < WG / SG) ? s_sum[lane] : 0.0f;
+                    total = sycl::reduce_over_group(sg, v, sycl::plus<>());
+                    if (lane == 0) {
+                        s_sum[0] = sycl::rsqrt(total / (float) ncols + eps);
+                    }
+                }
+                it.barrier(sycl::access::fence_space::local_space);
+                const float scale = s_sum[0];
+                for (int i = tid; i < ncols; i += WG) {
+                    const float zi = zr[i];
+                    const float si = zi / (1.0f + sycl::exp(-zi));
+                    dr[i] = xr[i] * scale * wr[i] * si;
+                }
+            });
+    });
+}
+
+void ggml_sycl_op_rms_norm_mul_silu_fused(ggml_backend_sycl_context & ctx, ggml_tensor * rms_node,
+                                          ggml_tensor * mul_w, ggml_tensor * silu_node, ggml_tensor * mul_out) {
+    scope_op_debug_print scope_dbg_print(__func__, mul_out, /*num_src=*/2);
+    const ggml_tensor * x = rms_node->src[0];
+    const ggml_tensor * w = (mul_w->src[0] == rms_node) ? mul_w->src[1] : mul_w->src[0];
+    const ggml_tensor * z = silu_node->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_node->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                z->type == GGML_TYPE_F32 && mul_out->type == GGML_TYPE_F32);
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    constexpr size_t fs = sizeof(float);
+    rms_norm_mul_silu_f32_sycl(
+        static_cast<const float *>(x->data), static_cast<const float *>(w->data),
+        static_cast<const float *>(z->data), static_cast<float *>(mul_out->data),
+        (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3],
+        x->nb[1] / fs, x->nb[2] / fs, x->nb[3] / fs,
+        w->nb[1] / fs, w->nb[2] / fs, w->nb[3] / fs, (int) w->ne[1], (int) w->ne[2], (int) w->ne[3],
+        z->nb[1] / fs, z->nb[2] / fs, z->nb[3] / fs,
+        mul_out->nb[1] / fs, mul_out->nb[2] / fs, mul_out->nb[3] / fs,
+        eps, ctx.stream());
+}

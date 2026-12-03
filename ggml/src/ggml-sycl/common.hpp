@@ -662,6 +662,70 @@ struct ggml_backend_sycl_context {
     }
 
     ggml_sycl_pool & host_pool() { return host_pool(device); }
+
+    bool in_comm_group = false;
+
+    struct q8_1_cache_slot {
+        void *        dev_buf         = nullptr;
+        size_t        dev_buf_cap     = 0;
+        sycl::queue * alloc_queue     = nullptr;
+        const void *  src1_ptr        = nullptr;
+        size_t        src1_bytes      = 0;
+        int64_t       ne10            = 0;
+        int64_t       nrows1          = 0;
+        int64_t       padded_col_size = 0;
+        bool          valid           = false;
+
+        void invalidate() { valid = false; }
+        void invalidate_if_overlaps(const void * ptr, size_t nbytes) {
+            if (!valid || ptr == nullptr || nbytes == 0) {
+                return;
+            }
+            const uintptr_t a0 = (uintptr_t) src1_ptr;
+            const uintptr_t a1 = a0 + src1_bytes;
+            const uintptr_t b0 = (uintptr_t) ptr;
+            const uintptr_t b1 = b0 + nbytes;
+            if (a0 < b1 && b0 < a1) {
+                valid = false;
+            }
+        }
+        void release() {
+            if (dev_buf != nullptr && alloc_queue != nullptr) {
+                try {
+                    alloc_queue->wait();
+                    sycl::free(dev_buf, *alloc_queue);
+                } catch (...) {}
+            }
+            dev_buf = nullptr;
+            dev_buf_cap = 0;
+            alloc_queue = nullptr;
+            valid = false;
+        }
+    };
+
+    struct q8_1_cache_state {
+        // slot 0: plain quantize_q8_1, slot 1: quantize_and_reorder_q8_1_soa
+        q8_1_cache_slot slots[2];
+        void invalidate() {
+            slots[0].invalidate();
+            slots[1].invalidate();
+        }
+        bool any_valid() const {
+            return slots[0].valid || slots[1].valid;
+        }
+        void invalidate_if_overlaps(const void * ptr, size_t nbytes) {
+            slots[0].invalidate_if_overlaps(ptr, nbytes);
+            slots[1].invalidate_if_overlaps(ptr, nbytes);
+        }
+        void release() {
+            slots[0].release();
+            slots[1].release();
+        }
+    } q8_1_cache;
+
+    ~ggml_backend_sycl_context() {
+        q8_1_cache.release();
+    }
 };
 
 // common device functions

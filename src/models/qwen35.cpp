@@ -271,6 +271,8 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
 
     ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
     cb(z, "z", il);
+    ggml_build_forward_expand(gf, qkv_mixed);
+    ggml_build_forward_expand(gf, z);
 
     return { qkv_mixed, z };
 }
@@ -399,6 +401,8 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     }
     cb(beta, "beta", il);
     cb(alpha, "alpha", il);
+    ggml_build_forward_expand(gf, beta);
+    ggml_build_forward_expand(gf, alpha);
 
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
