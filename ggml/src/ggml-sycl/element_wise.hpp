@@ -159,10 +159,13 @@ void ggml_sycl_op_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, const 
                                          const ggml_tensor * weights, ggml_tensor * dst);
 
 // Fused depth-attention mix:
-//   scores = softmax(scale * (states^T * queries)), out = scores^T * states^T
-//   states: [D, B, T], queries: [D, Q, Tq] (Tq == T or 1), dst: [Q, D, T], all contiguous F32.
-void ggml_sycl_op_depth_mix_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * states,
-                                  const ggml_tensor * queries, ggml_tensor * dst, float scale);
+//   states = concat(states_a [D, Ba, T], norm_b ? rms_norm(states_b [D, 1, T], eps) : states_b [D, Bb, T], dim=1)
+//   scores = softmax(scale * (states^T * queries)), out = states * scores
+//   out_dtq=false: dst [D, Q, T]; out_dtq=true: dst [D, T, Q]. All contiguous F32.
+void ggml_sycl_op_depth_mix_fused(ggml_backend_sycl_context & ctx,
+                                  const ggml_tensor * states_a, const ggml_tensor * states_b,
+                                  bool norm_b, float norm_eps,
+                                  const ggml_tensor * queries, ggml_tensor * dst, float scale, bool out_dtq);
 
 // Fused Inkling loop controller:
 //   out = (cur - tanh(w_forget * gate) * cur) + tanh(w_gain * gate) * msg
