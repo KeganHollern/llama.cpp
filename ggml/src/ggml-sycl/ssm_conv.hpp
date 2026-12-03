@@ -28,10 +28,13 @@ struct ggml_sycl_conv_window_match {
     const ggml_tensor * post_add    = nullptr; // optional trailing residual ADD(post_add, out)
     bool                apply_silu  = false;
     bool                residual_x  = false;
-    bool                in_place    = false;
-    float               out_scale   = 1.0f;
+    const ggml_tensor * state_get_rows = nullptr; // optional build_rs GET_ROWS(cache, rs_s_copy)
+    int64_t             state_chan_off = 0;       // float offset inside cache row
+    bool                in_place       = false;
+    float               out_scale      = 1.0f;
 };
 
 // Purely structural, so graph_optimize and the compute loop see the same answer.
 bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_sycl_conv_window_match & m);
-void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_window_match & m);
+void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_window_match & m,
+                               bool use_direct_cache_state = false);

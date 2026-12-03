@@ -1316,10 +1316,11 @@ void ggml_sycl_op_l2_norm(ggml_backend_sycl_context& ctx, ggml_tensor* dst) {
 }
 
 template <int warp_size, bool HAS_MUL>
-static void l2_norm_scale_f32(const float * x, const float * w, float * dst, const int ncols,
+static void l2_norm_scale_f32(const float * x, const float * w, const float * tau, float * dst, const int ncols,
                               const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
                               const int64_t ws0, const int64_t ws1, const int64_t ws2, const int64_t ws3,
                               const int64_t w_ne0, const int64_t w_ne1, const int64_t w_ne2, const int64_t w_ne3,
+                              const int64_t ts2, const int64_t t_ne2,
                               const int64_t ds0, const int64_t ds1, const int64_t ds2, const int64_t ds3,
                               const float eps, const float out_scale,
                               const sycl::nd_item<3> & item_ct1, float * s_sum, const int block_size) {
@@ -1346,7 +1347,8 @@ static void l2_norm_scale_f32(const float * x, const float * w, float * dst, con
     }
 
     tmp = block_reduce<block_reduce_method::SUM, warp_size>(tmp, s_sum, block_size);
-    const float scale = sycl::rsqrt(sycl::fmax(tmp, eps * eps)) * out_scale;
+    const float t_mul = (tau != nullptr) ? tau[(channel % t_ne2) * ts2] : 1.0f;
+    const float scale = sycl::rsqrt(sycl::fmax(tmp, eps * eps)) * out_scale * t_mul;
 
     for (int col = tid; col < ncols; col += block_size) {
         float xi = x[col * ss0];
@@ -1359,11 +1361,12 @@ static void l2_norm_scale_f32(const float * x, const float * w, float * dst, con
 }
 
 template <int warp_size, bool HAS_MUL>
-static void l2_norm_scale_f32_sycl(const float * x, const float * w, float * dst,
+static void l2_norm_scale_f32_sycl(const float * x, const float * w, const float * tau, float * dst,
                                    const int ncols, const int nrows, const int nchannels, const int nsamples,
                                    const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
                                    const int64_t ws0, const int64_t ws1, const int64_t ws2, const int64_t ws3,
                                    const int64_t w_ne0, const int64_t w_ne1, const int64_t w_ne2, const int64_t w_ne3,
+                                   const int64_t ts2, const int64_t t_ne2,
                                    const int64_t ds0, const int64_t ds1, const int64_t ds2, const int64_t ds3,
                                    const float eps, const float out_scale, queue_ptr stream, int device) {
     const dpct::dim3 blocks_num(nrows, nchannels, nsamples);
@@ -1374,8 +1377,8 @@ static void l2_norm_scale_f32_sycl(const float * x, const float * w, float * dst
                 sycl::nd_range<3>(blocks_num * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(warp_size)]] {
                     l2_norm_scale_f32<warp_size, HAS_MUL>(
-                        x, w, dst, ncols, ss0, ss1, ss2, ss3, ws0, ws1, ws2, ws3,
-                        w_ne0, w_ne1, w_ne2, w_ne3, ds0, ds1, ds2, ds3,
+                        x, w, tau, dst, ncols, ss0, ss1, ss2, ss3, ws0, ws1, ws2, ws3,
+                        w_ne0, w_ne1, w_ne2, w_ne3, ts2, t_ne2, ds0, ds1, ds2, ds3,
                         eps, out_scale, item_ct1, nullptr, warp_size);
                 });
         });
@@ -1389,8 +1392,8 @@ static void l2_norm_scale_f32_sycl(const float * x, const float * w, float * dst
                 sycl::nd_range<3>(blocks_num * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(warp_size)]] {
                     l2_norm_scale_f32<warp_size, HAS_MUL>(
-                        x, w, dst, ncols, ss0, ss1, ss2, ss3, ws0, ws1, ws2, ws3,
-                        w_ne0, w_ne1, w_ne2, w_ne3, ds0, ds1, ds2, ds3,
+                        x, w, tau, dst, ncols, ss0, ss1, ss2, ss3, ws0, ws1, ws2, ws3,
+                        w_ne0, w_ne1, w_ne2, w_ne3, ts2, t_ne2, ds0, ds1, ds2, ds3,
                         eps, out_scale, item_ct1, get_pointer(s_sum), work_group_size);
                 });
         });
@@ -1523,31 +1526,39 @@ void ggml_sycl_op_l2_norm_scale_fused(ggml_backend_sycl_context & ctx, ggml_tens
     GGML_ASSERT(eps >= 0.0f);
     constexpr size_t fs = sizeof(float);
     l2_norm_scale_f32_sycl<WARP_SIZE, false>(
-        static_cast<const float *>(src0->data), nullptr, static_cast<float *>(scale_node->data),
+        static_cast<const float *>(src0->data), nullptr, nullptr, static_cast<float *>(scale_node->data),
         (int) src0->ne[0], (int) src0->ne[1], (int) src0->ne[2], (int) src0->ne[3],
         src0->nb[0] / fs, src0->nb[1] / fs, src0->nb[2] / fs, src0->nb[3] / fs,
-        0, 0, 0, 0, 1, 1, 1, 1,
+        0, 0, 0, 0, 1, 1, 1, 1, 0, 1,
         scale_node->nb[0] / fs, scale_node->nb[1] / fs, scale_node->nb[2] / fs, scale_node->nb[3] / fs,
         eps, out_scale, ctx.stream(), ctx.device);
 }
 
 void ggml_sycl_op_mul_l2_norm_scale_fused(ggml_backend_sycl_context & ctx, ggml_tensor * mul_node,
-                                          ggml_tensor * l2_node, ggml_tensor * scale_node) {
+                                          ggml_tensor * l2_node, ggml_tensor * scale_node,
+                                          ggml_tensor * post_mul_node) {
     const ggml_tensor * x = ggml_are_same_shape(mul_node->src[0], mul_node) ? mul_node->src[0] : mul_node->src[1];
     const ggml_tensor * w = (x == mul_node->src[0]) ? mul_node->src[1] : mul_node->src[0];
-    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32);
+    ggml_tensor * out = post_mul_node ? post_mul_node : scale_node;
+    const ggml_tensor * tau = nullptr;
+    if (post_mul_node != nullptr) {
+        tau = (post_mul_node->src[0] == scale_node) ? post_mul_node->src[1] : post_mul_node->src[0];
+    }
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && out->type == GGML_TYPE_F32);
     float eps = 0.0f, out_scale = 1.0f;
     memcpy(&eps, l2_node->op_params, sizeof(float));
     memcpy(&out_scale, scale_node->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
     constexpr size_t fs = sizeof(float);
     l2_norm_scale_f32_sycl<WARP_SIZE, true>(
-        static_cast<const float *>(x->data), static_cast<const float *>(w->data), static_cast<float *>(scale_node->data),
+        static_cast<const float *>(x->data), static_cast<const float *>(w->data),
+        tau ? static_cast<const float *>(tau->data) : nullptr, static_cast<float *>(out->data),
         (int) x->ne[0], (int) x->ne[1], (int) x->ne[2], (int) x->ne[3],
         x->nb[0] / fs, x->nb[1] / fs, x->nb[2] / fs, x->nb[3] / fs,
         w->nb[0] / fs, w->nb[1] / fs, w->nb[2] / fs, w->nb[3] / fs,
         w->ne[0], w->ne[1], w->ne[2], w->ne[3],
-        scale_node->nb[0] / fs, scale_node->nb[1] / fs, scale_node->nb[2] / fs, scale_node->nb[3] / fs,
+        tau ? (int64_t) (tau->nb[2] / fs) : 0, tau ? tau->ne[2] : 1,
+        out->nb[0] / fs, out->nb[1] / fs, out->nb[2] / fs, out->nb[3] / fs,
         eps, out_scale, ctx.stream(), ctx.device);
 }
 

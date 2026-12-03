@@ -440,14 +440,17 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         return true;
     }
 
-    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_MUL && ops.begin()[1] == GGML_OP_L2_NORM &&
-        ops.begin()[2] == GGML_OP_SCALE) {
-        const ggml_tensor * mul     = cgraph->nodes[node_idx];
-        const ggml_tensor * l2_norm = cgraph->nodes[node_idx + 1];
-        const ggml_tensor * scale   = cgraph->nodes[node_idx + 2];
+    if ((ops.size() == 3 || ops.size() == 4) && ops.begin()[0] == GGML_OP_MUL && ops.begin()[1] == GGML_OP_L2_NORM &&
+        ops.begin()[2] == GGML_OP_SCALE && (ops.size() == 3 || ops.begin()[3] == GGML_OP_MUL)) {
+        const ggml_tensor * mul      = cgraph->nodes[node_idx];
+        const ggml_tensor * l2_norm  = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * scale    = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * post_mul = ops.size() == 4 ? cgraph->nodes[node_idx + 3] : nullptr;
+        const ggml_tensor * out      = post_mul ? post_mul : scale;
         if (l2_norm->src[0] != mul || scale->src[0] != l2_norm ||
             mul->src[0]->type != GGML_TYPE_F32 || mul->src[1]->type != GGML_TYPE_F32 ||
-            mul->type != GGML_TYPE_F32 || l2_norm->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32) {
+            mul->type != GGML_TYPE_F32 || l2_norm->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 ||
+            out->type != GGML_TYPE_F32) {
             return false;
         }
         float bias = 0.0f;
@@ -461,16 +464,35 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
             return false;
         }
         const ggml_tensor * w = (x == mul->src[0]) ? mul->src[1] : mul->src[0];
-        const ggml_tensor * sb = scale;
-        while (sb->view_src != nullptr) sb = sb->view_src;
+        const ggml_tensor * tau = nullptr;
+        if (post_mul != nullptr) {
+            if (post_mul->src[0] != scale && post_mul->src[1] != scale) {
+                return false;
+            }
+            tau = (post_mul->src[0] == scale) ? post_mul->src[1] : post_mul->src[0];
+            if (tau->type != GGML_TYPE_F32 || tau->ne[0] != 1 || tau->ne[1] != 1 || tau->ne[3] != 1 ||
+                (tau->ne[2] != 1 && tau->ne[2] != scale->ne[2]) || tau->nb[2] % sizeof(float) != 0 ||
+                !ggml_are_same_shape(post_mul, scale)) {
+                return false;
+            }
+        }
+        const ggml_tensor * ob = out;
+        while (ob->view_src != nullptr) ob = ob->view_src;
         const ggml_tensor * wb = w;
         while (wb->view_src != nullptr) wb = wb->view_src;
-        if (sb == wb) {
+        if (ob == wb) {
             return false;
+        }
+        if (tau != nullptr) {
+            const ggml_tensor * tb = tau;
+            while (tb->view_src != nullptr) tb = tb->view_src;
+            if (ob == tb) {
+                return false;
+            }
         }
         for (int d = 0; d < GGML_MAX_DIMS; ++d) {
             if (w->ne[d] <= 0 || mul->ne[d] % w->ne[d] != 0 ||
-                x->nb[d] % sizeof(float) != 0 || w->nb[d] % sizeof(float) != 0 || scale->nb[d] % sizeof(float) != 0) {
+                x->nb[d] % sizeof(float) != 0 || w->nb[d] % sizeof(float) != 0 || out->nb[d] % sizeof(float) != 0) {
                 return false;
             }
         }

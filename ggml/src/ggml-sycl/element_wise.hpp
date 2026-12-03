@@ -177,6 +177,17 @@ void ggml_sycl_op_loop_ctrl_pre_fused(ggml_backend_sycl_context & ctx,
                                       const ggml_tensor * w_down, const ggml_tensor * cur,
                                       const ggml_tensor * msg, ggml_tensor * dst, float eps);
 
+// Fused DSpark Markov RNN step:
+//   x = [state; w1_prev; hidden_i; optional f_rnn] (no concat copies)
+//   joint = w_joint * x + b_joint  (BF16 [K, 3*R])
+//   if out_state: out_state = tanh(cand) + sigmoid(gate) * (state - tanh(cand))
+//   out_markov = tanh(markov_pre)
+void ggml_sycl_op_dspark_rnn_step_fused(ggml_backend_sycl_context & ctx,
+                                        const ggml_tensor * w_joint, const ggml_tensor * b_joint,
+                                        const ggml_tensor * state, const ggml_tensor * w1_prev,
+                                        const ggml_tensor * hidden_i, const ggml_tensor * f_rnn,
+                                        ggml_tensor * out_state, ggml_tensor * out_markov);
+
 void ggml_sycl_op_loop_ctrl_fused(ggml_backend_sycl_context & ctx,
                                   const ggml_tensor * w_forget, const ggml_tensor * w_gain,
                                   const ggml_tensor * gate, const ggml_tensor * cur,
