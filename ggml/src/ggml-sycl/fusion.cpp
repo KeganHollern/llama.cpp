@@ -56,9 +56,14 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
 #else
     const bool esimd_pair   = false;
 #endif
-    // q8_0 rows are walked in 32-wide blocks, so they only need to be a multiple of QK8_0
-    const int64_t row_align = esimd_pair && wu->type == GGML_TYPE_Q8_0 ? QK8_0 : QK_K;
-    if ((!reorder_pair && !plain_pair && !xmx_pair && !esimd_pair) || wu->ne[0] % row_align != 0) {
+#ifdef GGML_SYCL_HAS_BF16
+    const bool bf16_pair = wu->type == GGML_TYPE_BF16 && wg->type == GGML_TYPE_BF16 && act->ne[1] <= 16;
+#else
+    const bool bf16_pair = false;
+#endif
+    // q8_0 rows are walked in 32-wide blocks, bf16 in 16-wide blocks
+    const int64_t row_align = bf16_pair ? 16 : (esimd_pair && wu->type == GGML_TYPE_Q8_0 ? QK8_0 : QK_K);
+    if ((!reorder_pair && !plain_pair && !xmx_pair && !esimd_pair && !bf16_pair) || wu->ne[0] % row_align != 0) {
         return false;
     }
 
@@ -78,7 +83,7 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
         return false;
     }
     // mat-vec only: one column per decoded token, up to the batch the reorder kernels cover
-    const int max_cols = xmx_pair ? std::max(MMVQ_MAX_BATCH_SIZE, g_ggml_sycl_xmx_glu_max_cols) : MMVQ_MAX_BATCH_SIZE;
+    const int max_cols = bf16_pair ? 16 : (xmx_pair ? std::max(MMVQ_MAX_BATCH_SIZE, g_ggml_sycl_xmx_glu_max_cols) : MMVQ_MAX_BATCH_SIZE);
     if (act->ne[1] > max_cols) {
         return false;
     }

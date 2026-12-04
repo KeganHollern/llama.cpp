@@ -6217,6 +6217,27 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
         return false;
     }
 
+#ifdef GGML_SYCL_HAS_BF16
+    if (wu->type == GGML_TYPE_BF16 && wg->type == GGML_TYPE_BF16) {
+        const char * act_begin = (const char *) act->data;
+        const char * glu_begin = (const char *) glu->data;
+        const bool overlaps = act_begin < glu_begin + ggml_nbytes(glu) && glu_begin < act_begin + ggml_nbytes(act);
+        ggml_sycl_pool_alloc<float> act_tmp(ctx.pool());
+        const float * act_ptr = (const float *) act->data;
+        if (overlaps) {
+            const size_t n = ggml_nelements(act);
+            act_tmp.alloc(n);
+            ctx.stream()->memcpy(act_tmp.get(), act_ptr, n * sizeof(float));
+            act_ptr = act_tmp.get();
+        }
+        scope_op_debug_print scope_dbg_print(__func__, up, /*num_src=*/2, " : fused with gate + GLU (BF16)");
+        SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+        return ggml_sycl_mul_mat_bf16_glu(ggml_get_glu_op(glu), wg->data, wu->data, act_ptr, (float *) glu->data,
+                                          (int) wu->ne[0], (int) wu->ne[1], (int) act->ne[1], (int) glu->ne[0],
+                                          ctx.device, ctx.stream());
+    }
+#endif
+
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
     // single-column same-type K-quant or Q8_0 pairs take the ESIMD kernel, as the unfused mul-mats
     // would via DMMV; if the reorder layout could not be installed, fall through to mmvq
@@ -9231,6 +9252,111 @@ static int ggml_sycl_try_fuse_bf16_mv_add2_softcap(ggml_backend_sycl_context & c
     return m.last_idx - i;
 }
 
+struct ggml_sycl_gated_shexp_match {
+    const ggml_tensor * w     = nullptr;
+    const ggml_tensor * cur   = nullptr;
+    const ggml_tensor * shexp = nullptr;
+    const ggml_tensor * moe   = nullptr;
+    ggml_tensor *       out   = nullptr;
+};
+
+static bool ggml_sycl_match_gated_shexp_add(const ggml_cgraph * cgraph, int i, ggml_sycl_gated_shexp_match & m) {
+    static const int fuse_shexp = ggml_sycl_get_env("GGML_SYCL_FUSE_SHEXP", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_shexp || i + 3 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * mm  = cgraph->nodes[i + 0];
+    const ggml_tensor * sig = cgraph->nodes[i + 1];
+    const ggml_tensor * mul = cgraph->nodes[i + 2];
+    ggml_tensor *       add = cgraph->nodes[i + 3];
+
+    if (mm->op != GGML_OP_MUL_MAT || sig->op != GGML_OP_UNARY ||
+        ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
+        mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD) {
+        return false;
+    }
+    if (sig->src[0] != mm || (mul->src[0] != sig && mul->src[1] != sig) ||
+        (add->src[0] != mul && add->src[1] != mul)) {
+        return false;
+    }
+    if (ggml_get_src_scale(mm, 0) != nullptr) {
+        return false;
+    }
+
+    const ggml_tensor * w     = mm->src[0];
+    const ggml_tensor * cur   = mm->src[1];
+    const ggml_tensor * shexp = (mul->src[0] == sig) ? mul->src[1] : mul->src[0];
+    const ggml_tensor * moe   = (add->src[0] == mul) ? add->src[1] : add->src[0];
+
+    if (!w || !cur || !shexp || !moe ||
+        w->type != GGML_TYPE_F32 || cur->type != GGML_TYPE_F32 ||
+        shexp->type != GGML_TYPE_F32 || moe->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        cur->ne[0] != w->ne[0] || cur->ne[2] != 1 || cur->ne[3] != 1 ||
+        shexp->ne[1] != cur->ne[1] || shexp->ne[2] != 1 || shexp->ne[3] != 1 ||
+        !ggml_are_same_shape(shexp, moe) || !ggml_are_same_shape(shexp, add)) {
+        return false;
+    }
+    if (w->ne[0] < 4 || (w->ne[0] % 4) != 0 || shexp->ne[0] < 4 || (shexp->ne[0] % 4) != 0) {
+        return false;
+    }
+    if (!ggml_is_contiguous(w) || !ggml_is_contiguous(cur) ||
+        !ggml_is_contiguous(shexp) || !ggml_is_contiguous(moe) || !ggml_is_contiguous(add)) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 3 })) {
+        return false;
+    }
+
+    m.w     = w;
+    m.cur   = cur;
+    m.shexp = shexp;
+    m.moe   = moe;
+    m.out   = add;
+    return true;
+}
+
+static int ggml_sycl_try_fuse_gated_shexp_add(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_sycl_gated_shexp_match m;
+    if (!ggml_sycl_match_gated_shexp_add(cgraph, i, m)) {
+        return 0;
+    }
+    if (ggml_backend_buffer_is_sycl_split(m.w->buffer)) {
+        return 0;
+    }
+    if (((uintptr_t) m.w->data % 16) != 0 || ((uintptr_t) m.cur->data % 16) != 0 ||
+        ((uintptr_t) m.shexp->data % 16) != 0 || ((uintptr_t) m.moe->data % 16) != 0 ||
+        ((uintptr_t) m.out->data % 16) != 0) {
+        return 0;
+    }
+    const bool bad_alias =
+        ggml_sycl_ranges_overlap(m.out->data, ggml_nbytes(m.out), m.w->data, ggml_nbytes(m.w)) ||
+        (ggml_sycl_ranges_overlap(m.out->data, ggml_nbytes(m.out), m.cur->data, ggml_nbytes(m.cur)) &&
+         !(m.out->data == m.cur->data && m.out->ne[0] == m.cur->ne[0])) ||
+        (ggml_sycl_ranges_overlap(m.out->data, ggml_nbytes(m.out), m.shexp->data, ggml_nbytes(m.shexp)) &&
+         m.out->data != m.shexp->data) ||
+        (ggml_sycl_ranges_overlap(m.out->data, ggml_nbytes(m.out), m.moe->data, ggml_nbytes(m.moe)) &&
+         m.out->data != m.moe->data);
+    if (bad_alias) {
+        return 0;
+    }
+
+    scope_op_debug_print scope_dbg_print(__func__, m.out, /*num_src=*/2, " : fused gated_shexp_add");
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    ggml_sycl_op_gated_shexp_add_fused(
+        (const float *) m.w->data,
+        (const float *) m.cur->data,
+        (const float *) m.shexp->data,
+        (const float *) m.moe->data,
+        (float *) m.out->data,
+        (int) m.w->ne[0], (int) m.shexp->ne[0], (int) m.cur->ne[1],
+        ctx.device, ctx.stream());
+    return 3;
+}
+
 static int ggml_sycl_try_fuse_loop_ctrl(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const int fuse_loop_ctrl = ggml_sycl_get_env("GGML_SYCL_FUSE_LOOP_CTRL", 1);
     if (!g_ggml_sycl_enable_fusion || !fuse_loop_ctrl || i + 7 >= cgraph->n_nodes) {
@@ -9739,6 +9865,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
 
         if (node->op == GGML_OP_MUL_MAT) {
+            const int shexp_skip = ggml_sycl_try_fuse_gated_shexp_add(*sycl_ctx, cgraph, i);
+            if (shexp_skip > 0) {
+                i += shexp_skip;
+                continue;
+            }
             const int loop_ctrl_skip = ggml_sycl_try_fuse_loop_ctrl(*sycl_ctx, cgraph, i);
             if (loop_ctrl_skip > 0) {
                 i += loop_ctrl_skip;
@@ -10294,6 +10425,24 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
+            ggml_sycl_gated_shexp_match sm;
+            if (ggml_sycl_match_gated_shexp_add(cgraph, i, sm)) {
+                add_compute_dep(sm.w, sm.out);
+                add_compute_dep(sm.cur, sm.out);
+                add_compute_dep(sm.shexp, sm.out);
+                add_compute_dep(sm.moe, sm.out);
+                i += 3;
+                continue;
+            }
+            if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
+                ggml_sycl_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU }, {})) {
+                ggml_tensor * glu = cgraph->nodes[i + 2];
+                add_compute_dep(glu->src[0]->src[0], glu);
+                add_compute_dep(glu->src[1]->src[0], glu);
+                add_compute_dep(glu->src[1]->src[1], glu);
+                i += 2;
+                continue;
+            }
             ggml_sycl_bf16_mv_epilogue_match bm;
             if (ggml_sycl_match_bf16_mv_add2_softcap(cgraph, i, bm)) {
                 add_compute_dep(bm.x, bm.out);
