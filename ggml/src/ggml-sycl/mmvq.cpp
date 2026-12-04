@@ -2228,6 +2228,8 @@ static bool ggml_sycl_mul_mat_vec_q_xmx_type(ggml_type       type,
             XMX_RUN(xmx_traits_q6_k);
         case GGML_TYPE_Q8_0:
             XMX_RUN(xmx_traits_q8_0);
+        case GGML_TYPE_IQ3_XXS:
+            XMX_RUN(xmx_traits_iq3_xxs);
         case GGML_TYPE_IQ4_NL:
             XMX_RUN(xmx_traits_iq4_nl);
         case GGML_TYPE_IQ4_XS:
@@ -3854,4 +3856,136 @@ bool ggml_sycl_mul_mat_vec_q_glu_reorder(enum ggml_type src0_type, enum ggml_glu
         default:
             return false;
     }
+}
+
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+template <template <bool> class Traits, bool FUSED>
+static void ggml_sycl_mul_mat_vec_q_id_xmx_run(
+    bool short_rows, const void * vx_base, const void * vg_base, const char * vy_base,
+    const int32_t * ids_dev, float * dst_base, int ncols, int nrows,
+    int n_experts_used, int n_tokens, size_t expert_weight_stride,
+    size_t ids_token_stride, size_t dst_row_stride, size_t dst_token_stride,
+    size_t src1_row_stride, size_t src1_token_stride, int stride_y_bytes,
+    int glu_op, dpct::queue_ptr stream) {
+    if (short_rows) {
+        ggml_sycl_esimd::xmx_mul_mat_id_launch<Traits<true>, FUSED>(
+            vx_base, vg_base, vy_base, ids_dev, dst_base, ncols, nrows,
+            n_experts_used, n_tokens, expert_weight_stride, ids_token_stride,
+            dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride,
+            stride_y_bytes, glu_op, stream);
+    } else {
+        ggml_sycl_esimd::xmx_mul_mat_id_launch<Traits<false>, FUSED>(
+            vx_base, vg_base, vy_base, ids_dev, dst_base, ncols, nrows,
+            n_experts_used, n_tokens, expert_weight_stride, ids_token_stride,
+            dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride,
+            stride_y_bytes, glu_op, stream);
+    }
+}
+
+template <bool FUSED>
+static bool ggml_sycl_mul_mat_vec_q_id_xmx_dispatch(
+    int device, enum ggml_type src0_type, int glu_op,
+    const void * vx_base, const void * vg_base, const void * vy,
+    const int32_t * ids_dev, float * dst_base, int ncols, int nrows,
+    int n_experts_used, int n_tokens, size_t expert_weight_stride,
+    size_t ids_token_stride, size_t dst_row_stride, size_t dst_token_stride,
+    size_t src1_row_stride, size_t src1_token_stride, int stride_y_bytes,
+    dpct::queue_ptr stream) {
+    static const int moe_xmx = ggml_sycl_get_env("GGML_SYCL_MOE_XMX", 1);
+    if (!moe_xmx || !ggml_sycl_xmx_enabled(device) || !ggml_sycl_xmx_supports_type(src0_type)) {
+        return false;
+    }
+    // Keep Q8_0 on direct-FP32 ESIMD (dmmv.cpp) for ungrouped 1-col dispatch
+    if (src0_type == GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (!ggml_sycl_esimd::xmx_supported(vx_base, ncols) || expert_weight_stride % 64 != 0) {
+        return false;
+    }
+    if constexpr (FUSED) {
+        if (!ggml_sycl_esimd::xmx_supported(vg_base, ncols)) {
+            return false;
+        }
+    }
+    if ((uintptr_t) vy % 64 != 0 || stride_y_bytes % 16 != 0 ||
+        src1_row_stride % 64 != 0 || src1_token_stride % 64 != 0) {
+        return false;
+    }
+    static const int short_n1 = ggml_sycl_get_env("GGML_SYCL_MOE_XMX_SHORT_N1", 1);
+    if (!short_n1 && n_tokens == 1 && ncols < 4 * QK_K) {
+        return false;
+    }
+    const int bpr = ncols / QK_K;
+    const int min_bpr_2d = (src0_type == GGML_TYPE_Q2_K) ? 4 :
+                           (src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_Q5_K) ? 2 : 1;
+    const bool short_rows = bpr < min_bpr_2d;
+#define XMX_ID_RUN(TRAITS)                                                                                         \
+    ggml_sycl_mul_mat_vec_q_id_xmx_run<ggml_sycl_esimd::TRAITS, FUSED>(                                            \
+        short_rows, vx_base, vg_base, (const char *) vy, ids_dev, dst_base, ncols, nrows,                          \
+        n_experts_used, n_tokens, expert_weight_stride, ids_token_stride, dst_row_stride, dst_token_stride,        \
+        src1_row_stride, src1_token_stride, stride_y_bytes, glu_op, stream);                                       \
+    return true
+    switch (src0_type) {
+        case GGML_TYPE_Q4_0:    XMX_ID_RUN(xmx_traits_q4_0);
+        case GGML_TYPE_Q2_K:    XMX_ID_RUN(xmx_traits_q2_k);
+        case GGML_TYPE_Q3_K:    XMX_ID_RUN(xmx_traits_q3_k);
+        case GGML_TYPE_Q4_K:    XMX_ID_RUN(xmx_traits_q4_k);
+        case GGML_TYPE_Q5_K:    XMX_ID_RUN(xmx_traits_q5_k);
+        case GGML_TYPE_Q6_K:    XMX_ID_RUN(xmx_traits_q6_k);
+        case GGML_TYPE_IQ3_XXS: XMX_ID_RUN(xmx_traits_iq3_xxs);
+        case GGML_TYPE_IQ4_NL:  XMX_ID_RUN(xmx_traits_iq4_nl);
+        case GGML_TYPE_IQ4_XS:  XMX_ID_RUN(xmx_traits_iq4_xs);
+        default: return false;
+    }
+#undef XMX_ID_RUN
+}
+#endif
+
+bool ggml_sycl_mul_mat_vec_q_id_xmx(
+    int device, enum ggml_type src0_type, const void * vx_base, const void * vy,
+    const int32_t * ids_dev, float * dst_base, int ncols, int nrows,
+    int n_experts_used, int n_tokens, size_t expert_weight_stride,
+    size_t ids_token_stride, size_t dst_row_stride, size_t dst_token_stride,
+    size_t src1_row_stride, size_t src1_token_stride, int stride_y_bytes,
+    dpct::queue_ptr stream) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    return ggml_sycl_mul_mat_vec_q_id_xmx_dispatch<false>(
+        device, src0_type, 0, vx_base, nullptr, vy, ids_dev, dst_base, ncols, nrows,
+        n_experts_used, n_tokens, expert_weight_stride, ids_token_stride,
+        dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride,
+        stride_y_bytes, stream);
+#else
+    GGML_UNUSED_VARS(device, src0_type, vx_base, vy, ids_dev, dst_base, ncols, nrows,
+                     n_experts_used, n_tokens, expert_weight_stride, ids_token_stride,
+                     dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride,
+                     stride_y_bytes, stream);
+    return false;
+#endif
+}
+
+bool ggml_sycl_mul_mat_vec_q_id_glu_xmx(
+    int device, enum ggml_type src0_type, enum ggml_glu_op glu_op,
+    const void * vgate_base, const void * vup_base, const void * vy,
+    const int32_t * ids_dev, float * dst_base, int ncols, int nrows,
+    int n_experts_used, int n_tokens, size_t expert_weight_stride,
+    size_t ids_token_stride, size_t dst_row_stride, size_t dst_token_stride,
+    size_t src1_row_stride, size_t src1_token_stride, int stride_y_bytes,
+    dpct::queue_ptr stream) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) {
+        return false;
+    }
+    // Note: xmx_mul_mat computes vx (up) * act(vg (gate))
+    return ggml_sycl_mul_mat_vec_q_id_xmx_dispatch<true>(
+        device, src0_type, (int) glu_op, vup_base, vgate_base, vy, ids_dev, dst_base, ncols, nrows,
+        n_experts_used, n_tokens, expert_weight_stride, ids_token_stride,
+        dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride,
+        stride_y_bytes, stream);
+#else
+    GGML_UNUSED_VARS(device, src0_type, glu_op, vgate_base, vup_base, vy, ids_dev, dst_base, ncols, nrows,
+                     n_experts_used, n_tokens, expert_weight_stride, ids_token_stride,
+                     dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride,
+                     stride_y_bytes, stream);
+    return false;
+#endif
 }

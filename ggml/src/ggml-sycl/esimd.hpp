@@ -649,7 +649,7 @@ template <bool SR, int NC_WIDE, xmx_scale_kind KIND> struct xmx_traits_base {
     static constexpr bool has_min    = KIND == xmx_scale_kind::min;
     static constexpr bool plain      = KIND == xmx_scale_kind::plain;
     static constexpr bool min16      = KIND == xmx_scale_kind::min16;
-    static constexpr bool has_iq4_slm = false;
+    static constexpr int  slm_lut_kind = 0; // 0=none, 1=iq4_pair (1KB), 2=iq3xxs_grid (1KB)
 };
 
 // The part of a context every quant type shares: the last row (the clamp of 2D loads), this thread's first row and
@@ -1055,7 +1055,7 @@ ESIMD_INLINE simd<uint32_t, 128> xmx_iq4_unpack_slm(simd<uint32_t, 64> q, uint32
 // IQ4_XS reorder layout: [qs: nb*128 bytes] [meta: nb*8 bytes ({half d, u16 scales_h, u8 scales_l[4]})]
 // Each 16-byte group holds 32 nibbles: low nibbles = weights 0..15, high nibbles = weights 16..31.
 template <bool SR> struct xmx_traits_iq4_xs : xmx_traits_base<SR, 16, xmx_scale_kind::plain> {
-    static constexpr bool has_iq4_slm = true;
+    static constexpr int slm_lut_kind = 1;
     struct ctx : xmx_ctx_base {
         const uint8_t * qs;
         const uint8_t * meta;
@@ -1105,7 +1105,7 @@ template <bool SR> struct xmx_traits_iq4_xs : xmx_traits_base<SR, 16, xmx_scale_
         return p;
     }
 
-    static ESIMD_INLINE simd<uint32_t, 128> unpack_slm(const part_t & p, int g, uint32_t slm_off) {
+    static ESIMD_INLINE simd<uint32_t, 128> unpack_slm(const part_t & p, const scales_t &, int g, int, uint32_t slm_off) {
         simd<uint32_t, 128> src = (g < 2) ? p.a : p.b;
         simd<uint32_t, 64>  q   = src.template select<64, 1>((g & 1) * 64);
         return xmx_iq4_unpack_slm(q, slm_off);
@@ -1114,7 +1114,7 @@ template <bool SR> struct xmx_traits_iq4_xs : xmx_traits_base<SR, 16, xmx_scale_
 
 // IQ4_NL reorder layout: [qs: nrows*bpr*128 bytes] [d: 8 halfs per 256 weights]
 template <bool SR> struct xmx_traits_iq4_nl : xmx_traits_base<SR, 16, xmx_scale_kind::plain> {
-    static constexpr bool has_iq4_slm = true;
+    static constexpr int slm_lut_kind = 1;
     struct ctx : xmx_ctx_base {
         const uint8_t *    qs;
         const sycl::half * dh;
@@ -1155,8 +1155,101 @@ template <bool SR> struct xmx_traits_iq4_nl : xmx_traits_base<SR, 16, xmx_scale_
         return p;
     }
 
-    static ESIMD_INLINE simd<uint32_t, 128> unpack_slm(const part_t & p, int g, uint32_t slm_off) {
-        return xmx_traits_iq4_xs<SR>::unpack_slm(p, g, slm_off);
+    static ESIMD_INLINE simd<uint32_t, 128> unpack_slm(const part_t & p, const scales_t &, int g, int, uint32_t slm_off) {
+        simd<uint32_t, 128> src = (g < 2) ? p.a : p.b; return xmx_iq4_unpack_slm(src.template select<64, 1>((g & 1) * 64), slm_off);
+    }
+};
+
+// Populate 256-entry iq3xxs_grid in SLM at byte offset slm_off (1024 bytes).
+ESIMD_INLINE void xmx_init_iq3_xxs_slm(uint32_t slm_off, int lid, int ks) {
+    using namespace sycl::ext::intel::esimd;
+    for (int base = lid * 16; base < 256; base += ks * 16) {
+        simd<uint32_t, 16> entries = block_load<uint32_t, 16>(iq3xxs_grid + base);
+        slm_block_store<uint32_t, 16>(slm_off + (uint32_t) base * 4u, entries);
+    }
+}
+
+// IQ3_XXS reorder layout: [qs: nb*96 bytes (64 grid idx bytes + 8 u32 aux words)] [d: nb*2 bytes]
+template <bool SR> struct xmx_traits_iq3_xxs : xmx_traits_base<SR, 16, xmx_scale_kind::plain> {
+    static constexpr int slm_lut_kind = 2;
+    struct ctx : xmx_ctx_base {
+        const uint8_t *    qs;
+        const sycl::half * dh;
+        unsigned           pq;
+    };
+
+    static ESIMD_INLINE ctx make(const void * vx, int nrows, int bpr, int row0) {
+        const size_t nb = (size_t) nrows * bpr;
+        ctx          c;
+        xmx_ctx_init(c, nrows, bpr, row0);
+        c.qs = (const uint8_t *) vx;
+        c.dh = (const sycl::half *) (c.qs + nb * (3 * QK_K / 8));
+        c.pq = xmx_pitch(bpr, 3 * QK_K / 8);
+        return c;
+    }
+
+    struct scales_t {
+        xmx_row_scales<8>  d;
+        simd<uint32_t, 16> aux[8];
+    };
+
+    static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
+        using namespace sycl::ext::intel::esimd;
+        scales_t           s;
+        simd<float, 16>    d   = convert<float>(gather<sycl::half, 16>(c.dh, (rows * c.bpr + sb) * (uint32_t) sizeof(sycl::half)));
+        simd<uint32_t, 128> aw = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 24 + 16, c.row0);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            simd<uint32_t, 16> ax = aw.template select<16, 1>(j * 16);
+            s.aux[j]              = ax;
+            s.d.v[j]              = d * (0.5f + convert<float>(ax >> 28u)) * 0.5f;
+        }
+        return s;
+    }
+
+    struct part_t {
+        simd<uint32_t, 128> q;
+    };
+
+    static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
+        part_t p;
+        p.q = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 24 + part * 8, c.row0);
+        return p;
+    }
+
+    static ESIMD_INLINE simd<uint32_t, 128> unpack_slm(const part_t & p, const scales_t & sc, int g, int part, uint32_t slm_off) {
+        using namespace sycl::ext::intel::esimd;
+        simd<uint32_t, 128> pq = p.q;
+        simd<uint32_t, 16>  q0 = pq.template select<16, 1>((2 * g + 0) * 16);
+        simd<uint32_t, 16>  q1 = pq.template select<16, 1>((2 * g + 1) * 16);
+        simd<uint32_t, 16> ax = sc.aux[4 * part + g];
+
+        simd<uint32_t, 128> out;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const simd<uint32_t, 16> & qw = (l < 2) ? q0 : q1;
+            const uint32_t             sh = (uint32_t) ((l & 1) * 16);
+            simd<uint32_t, 32>         idx;
+            idx.template select<16, 1>(0)  = (qw >> sh) & 0xFFu;
+            idx.template select<16, 1>(16) = (qw >> (sh + 8u)) & 0xFFu;
+            simd<uint32_t, 32> g32         = slm_gather<uint32_t, 32>(idx * 4u + slm_off);
+
+            simd<uint32_t, 16> si = (ax >> (uint32_t) (7 * l)) & 127u;
+            simd<uint32_t, 16> pp = si ^ (si >> 4u);
+            pp ^= (pp >> 2u);
+            pp ^= (pp >> 1u);
+            simd<uint32_t, 16> sb = si | ((pp & 1u) << 7u);
+
+            simd<uint32_t, 16> m0 = sb & 0xFu;
+            simd<uint32_t, 16> m1 = (sb >> 4u) & 0xFu;
+            simd<uint32_t, 16> t0 = (m0 & 1u) | ((m0 & 2u) << 7u) | ((m0 & 4u) << 14u) | ((m0 & 8u) << 21u);
+            simd<uint32_t, 16> t1 = (m1 & 1u) | ((m1 & 2u) << 7u) | ((m1 & 4u) << 14u) | ((m1 & 8u) << 21u);
+            simd<uint32_t, 16> g0 = g32.template select<16, 1>(0);
+            simd<uint32_t, 16> g1 = g32.template select<16, 1>(16);
+            out.template select<16, 1>((2 * l + 0) * 16) = (g0 ^ (t0 * 0xFFu)) + t0;
+            out.template select<16, 1>((2 * l + 1) * 16) = (g1 ^ (t1 * 0xFFu)) + t1;
+        }
+        return out;
     }
 };
 
@@ -1266,8 +1359,8 @@ ESIMD_INLINE void xmx_group(simd<float, NC * XMX_ROWS> & Cf,
     const int gi = 4 * part + g;
 
     simd<uint32_t, 128> x;
-    if constexpr (T::has_iq4_slm) {
-        x = T::unpack_slm(pd, g, slm_lut_off);
+    if constexpr (T::slm_lut_kind != 0) {
+        x = T::unpack_slm(pd, sc, g, part, slm_lut_off);
     } else {
         x = T::unpack(pd, g, part);
     }
@@ -1378,12 +1471,15 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
     constexpr bool pair  = (RC * 32) % 64 == 0;  // a block of RC rows fills whole registers
 
     constexpr uint32_t slm_red_bytes = (KS > 1) ? (uint32_t) (N_ACC * KS * NC * NT * sizeof(float)) : 0u;
-    constexpr uint32_t slm_lut_bytes = T::has_iq4_slm ? 1024u : 0u;
+    constexpr uint32_t slm_lut_bytes = (T::slm_lut_kind != 0) ? 1024u : 0u;
     if constexpr (slm_red_bytes + slm_lut_bytes > 0) {
         slm_init<slm_red_bytes + slm_lut_bytes>();
     }
-    if constexpr (T::has_iq4_slm) {
+    if constexpr (T::slm_lut_kind == 1) {
         xmx_init_iq4_slm(slm_red_bytes, lid, ks);
+        barrier();
+    } else if constexpr (T::slm_lut_kind == 2) {
+        xmx_init_iq3_xxs_slm(slm_red_bytes, lid, ks);
         barrier();
     }
 
@@ -1611,6 +1707,110 @@ static void xmx_mul_mat_ncols(const void *    vx,
     }
 }
 
+
+// MoE (MUL_MAT_ID) XMX DPAS launcher: reuses xmx_mul_mat<T, 1, ks_max, FUSED> across (tile, slot, tok).
+// FUSED=true computes up (vx_base) * act(gate (vg_base)) with glu_op in a single pass.
+template <typename T, int KS_MAX, bool FUSED>
+ESIMD_INLINE void xmx_mul_mat_id_body(const void *    vx_base,
+                                      const void *    vg_base,
+                                      const char *    vy_base,
+                                      const int32_t * ids_dev,
+                                      float *         dst_base,
+                                      const int       ncols,
+                                      const int       nrows,
+                                      const size_t    expert_weight_stride,
+                                      const size_t    ids_token_stride,
+                                      const size_t    dst_row_stride,
+                                      const size_t    dst_token_stride,
+                                      const size_t    src1_row_stride,
+                                      const size_t    src1_token_stride,
+                                      const int       stride_y_bytes,
+                                      const int       glu_op,
+                                      const int       tile,
+                                      const int       lid,
+                                      const int       ks,
+                                      const int       slot,
+                                      const int       tok) {
+    using namespace sycl::ext::intel::esimd;
+    const int32_t i02      = *(const int32_t *) ((const char *) ids_dev + (size_t) tok * ids_token_stride + (size_t) slot * sizeof(int32_t));
+    float *       dst_slot = (float *) ((char *) dst_base + (size_t) tok * dst_token_stride + (size_t) slot * dst_row_stride);
+    if (i02 < 0) {
+        if (lid == 0) {
+            const int row0 = tile * XMX_ROWS;
+            if (row0 + XMX_ROWS <= nrows && (uintptr_t) dst_slot % 16 == 0) {
+                block_store<float, XMX_ROWS>(dst_slot + row0, simd<float, XMX_ROWS>(0.0f));
+            } else {
+                simd<uint32_t, XMX_ROWS> lane(0, 1);
+                scatter<float, XMX_ROWS>(dst_slot + row0, lane * (uint32_t) sizeof(float),
+                                         simd<float, XMX_ROWS>(0.0f), (lane + row0) < (uint32_t) nrows);
+            }
+        }
+        return;
+    }
+    const void * vx_e = (const char *) vx_base + (size_t) i02 * expert_weight_stride;
+    const void * vg_e = FUSED ? ((const char *) vg_base + (size_t) i02 * expert_weight_stride) : vx_e;
+    const char * y_e  = vy_base + (size_t) tok * src1_token_stride + (size_t) slot * src1_row_stride;
+    xmx_mul_mat<T, 1, KS_MAX, FUSED>(vx_e, vg_e, y_e, dst_slot, ncols, nrows, 1,
+                                     stride_y_bytes, nrows, glu_op, tile, lid, ks);
+}
+
+template <typename T, bool FUSED = false>
+static void xmx_mul_mat_id_launch(const void *    vx_base,
+                                  const void *    vg_base,
+                                  const char *    vy_base,
+                                  const int32_t * ids_dev,
+                                  float *         dst_base,
+                                  const int       ncols,
+                                  const int       nrows,
+                                  const int       n_experts_used,
+                                  const int       n_tokens,
+                                  const size_t    expert_weight_stride,
+                                  const size_t    ids_token_stride,
+                                  const size_t    dst_row_stride,
+                                  const size_t    dst_token_stride,
+                                  const size_t    src1_row_stride,
+                                  const size_t    src1_token_stride,
+                                  const int       stride_y_bytes,
+                                  const int       glu_op,
+                                  dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols % QK_K == 0);
+    constexpr int ks_max  = xmx_n_split<1>() / (FUSED ? 2 : 1);
+    const size_t  n_tiles = (nrows + XMX_ROWS - 1) / XMX_ROWS;
+    const int     bpr     = ncols / QK_K;
+    const int     rounds  = (bpr + ks_max - 1) / ks_max;
+    const int     ks      = (bpr + rounds - 1) / rounds;
+
+    if (n_tokens == 1) {
+        stream->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(n_tiles * ks, (size_t) n_experts_used), sycl::range<2>(ks, 1)),
+                sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::intel::experimental::grf_size<xmx_grf<T, 1, FUSED>()> },
+                [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
+                    xmx_mul_mat_id_body<T, ks_max, FUSED>(
+                        vx_base, vg_base, vy_base, ids_dev, dst_base, ncols, nrows,
+                        expert_weight_stride, ids_token_stride, dst_row_stride, dst_token_stride,
+                        src1_row_stride, src1_token_stride, stride_y_bytes, glu_op,
+                        (int) it.get_group(0), (int) it.get_local_id(0), ks, (int) it.get_group(1), 0);
+                });
+        });
+    } else {
+        stream->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(
+                sycl::nd_range<3>(sycl::range<3>(n_tiles * ks, (size_t) n_experts_used, (size_t) n_tokens),
+                                  sycl::range<3>(ks, 1, 1)),
+                sycl::ext::oneapi::experimental::properties{
+                    sycl::ext::intel::experimental::grf_size<xmx_grf<T, 1, FUSED>()> },
+                [=](sycl::nd_item<3> it) [[intel::sycl_explicit_simd]] {
+                    xmx_mul_mat_id_body<T, ks_max, FUSED>(
+                        vx_base, vg_base, vy_base, ids_dev, dst_base, ncols, nrows,
+                        expert_weight_stride, ids_token_stride, dst_row_stride, dst_token_stride,
+                        src1_row_stride, src1_token_stride, stride_y_bytes, glu_op,
+                        (int) it.get_group(0), (int) it.get_local_id(0), ks, (int) it.get_group(1), (int) it.get_group(2));
+                });
+        });
+    }
+}
 #endif // GGML_SYCL_MMVQ_HAS_XMX
 
 } // namespace ggml_sycl_esimd

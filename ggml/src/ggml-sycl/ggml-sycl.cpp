@@ -6179,6 +6179,13 @@ static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml
     const size_t src1_row_stride   = (ne11 == 1) ? 0 : bytes_per_qrow;
     const size_t src1_token_stride = (size_t) ne11 * bytes_per_qrow;
 
+    if (ggml_sycl_mul_mat_vec_q_id_glu_xmx(
+            ctx.device, wg->type, glu_op, wg->data, wu->data, src1_ddq, (const int32_t *) ids->data,
+            (float *) glu->data, (int) ne10, nrows, n_experts_used, n_tokens,
+            wg->nb[2], ids->nb[1], glu->nb[1], glu->nb[2], src1_row_stride, src1_token_stride,
+            (int) bytes_per_qrow, stream)) {
+        return true;
+    }
     return ggml_sycl_mul_mat_vec_q_id_glu_reorder(
         wg->type, glu_op, wg->data, wu->data, src1_ddq, (const int32_t *) ids->data,
         (float *) glu->data, (int) ne10, nrows, n_experts_used, n_tokens,
@@ -6541,6 +6548,14 @@ static bool ggml_sycl_mul_mat_id_mmvq_fused(
     const size_t src1_token_stride = (size_t) ne11 * bytes_per_qrow;
 
     if (use_reorder) {
+        if (!scale.data && ggml_sycl_mul_mat_vec_q_id_xmx(
+                ctx.device, src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
+                (float *) dst->data, (int) ne10, nrows, n_experts_used, n_tokens,
+                /*expert_weight_stride=*/ src0->nb[2], ids->nb[1],
+                /*dst_row_stride=*/ dst->nb[1], dst->nb[2],
+                src1_row_stride, src1_token_stride, (int) bytes_per_qrow, stream)) {
+            return true;
+        }
         return ggml_sycl_mul_mat_vec_q_id_reorder(
             src0->type, src0->data, src1_ddq, (const int32_t *) ids->data,
             (float *) dst->data, (int) ne10, nrows, n_experts_used, n_tokens,
