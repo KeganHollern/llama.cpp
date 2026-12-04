@@ -9411,6 +9411,121 @@ struct ggml_sycl_qsa_k_raw_match {
     int                 skip     = 0;
 };
 
+
+// Fused Q8_0 MUL_MAT(ssm_beta_alpha) + ADD(alpha, dt) + SOFTPLUS + MUL(ssm_a) + SIGMOID(beta)
+struct ggml_sycl_ssm_ba_mm_match {
+    const ggml_tensor * w_ba     = nullptr;
+    const ggml_tensor * cur      = nullptr;
+    const ggml_tensor * dt       = nullptr;
+    const ggml_tensor * ssm_a    = nullptr;
+    ggml_tensor *       gate_out = nullptr;
+    ggml_tensor *       beta_out = nullptr;
+    int                 H        = 0;
+    int                 T        = 0;
+    int                 alpha_row_off = 0;
+    int                 beta_row_off  = 0;
+    int                 skip     = 0;
+};
+
+static bool ggml_sycl_match_ssm_ba_mm(const ggml_cgraph * cgraph, int i, ggml_sycl_ssm_ba_mm_match & m) {
+    static const int fuse_ssm_ba_mm = ggml_sycl_get_env("GGML_SYCL_FUSE_SSM_BA_MM", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_ssm_ba_mm || i + 4 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        ggml_node_get_use_count(cgraph, i) != 2 || mm->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * w_ba = mm->src[0];
+    const ggml_tensor * cur  = mm->src[1];
+    if (!w_ba || !cur || w_ba->type != GGML_TYPE_Q8_0 || cur->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(w_ba) || !ggml_is_contiguous(cur) ||
+        w_ba->ne[2] != 1 || w_ba->ne[3] != 1 || cur->ne[2] != 1 || cur->ne[3] != 1) {
+        return false;
+    }
+    const int64_t K = w_ba->ne[0];
+    const int64_t M = w_ba->ne[1];
+    const int64_t T = cur->ne[1];
+    if ((K % QK8_0) != 0 || cur->ne[0] != K || T < 1 || T > 4 || (M % 2) != 0 || M < 2 || M > 256) {
+        return false;
+    }
+
+    int j = i + 1;
+    for (int nv = 0; nv < 4 && j < cgraph->n_nodes &&
+         (cgraph->nodes[j]->op == GGML_OP_VIEW || cgraph->nodes[j]->op == GGML_OP_RESHAPE); ++nv, ++j) {
+        if (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return false;
+        }
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_ADD) {
+        return false;
+    }
+    ggml_sycl_gdn_ba_match bam;
+    if (!ggml_sycl_match_gdn_beta_alpha(cgraph, j, bam) || bam.beta_out == nullptr) {
+        return false;
+    }
+    if (bam.alpha->view_src != mm || bam.beta->view_src != mm) {
+        return false;
+    }
+    const int64_t H = bam.alpha->ne[0];
+    if (M != 2 * H || bam.alpha->ne[1] * bam.alpha->ne[2] != T ||
+        (bam.alpha->view_offs % sizeof(float)) != 0 || (bam.beta->view_offs % sizeof(float)) != 0 ||
+        bam.alpha->nb[1] != (size_t) M * sizeof(float) || bam.beta->nb[2] != (size_t) M * sizeof(float) ||
+        bam.beta->nb[1] != sizeof(float)) {
+        return false;
+    }
+    const int a_off = (int) (bam.alpha->view_offs / sizeof(float));
+    const int b_off = (int) (bam.beta->view_offs / sizeof(float));
+    if (!((a_off == 0 && b_off == (int) H) || (b_off == 0 && a_off == (int) H))) {
+        return false;
+    }
+
+    m.w_ba          = w_ba;
+    m.cur           = cur;
+    m.dt            = bam.dt;
+    m.ssm_a         = bam.ssm_a;
+    m.gate_out      = bam.gate_out;
+    m.beta_out      = bam.beta_out;
+    m.H             = (int) H;
+    m.T             = (int) T;
+    m.alpha_row_off = a_off;
+    m.beta_row_off  = b_off;
+    m.skip          = (j + bam.skip) - i;
+    return true;
+}
+
+static int ggml_sycl_try_fuse_ssm_ba_mm(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_sycl_ssm_ba_mm_match m;
+    if (!ggml_sycl_match_ssm_ba_mm(cgraph, i, m)) {
+        return 0;
+    }
+    if (ggml_backend_buffer_is_sycl_split(m.w_ba->buffer)) {
+        return 0;
+    }
+    if (ggml_sycl_ranges_overlap(m.gate_out->data, ggml_nbytes(m.gate_out), m.beta_out->data, ggml_nbytes(m.beta_out)) ||
+        ggml_sycl_ranges_overlap(m.gate_out->data, ggml_nbytes(m.gate_out), m.w_ba->data, ggml_nbytes(m.w_ba)) ||
+        ggml_sycl_ranges_overlap(m.gate_out->data, ggml_nbytes(m.gate_out), m.cur->data, ggml_nbytes(m.cur)) ||
+        ggml_sycl_ranges_overlap(m.gate_out->data, ggml_nbytes(m.gate_out), m.dt->data, ggml_nbytes(m.dt)) ||
+        ggml_sycl_ranges_overlap(m.gate_out->data, ggml_nbytes(m.gate_out), m.ssm_a->data, ggml_nbytes(m.ssm_a)) ||
+        ggml_sycl_ranges_overlap(m.beta_out->data, ggml_nbytes(m.beta_out), m.w_ba->data, ggml_nbytes(m.w_ba)) ||
+        ggml_sycl_ranges_overlap(m.beta_out->data, ggml_nbytes(m.beta_out), m.cur->data, ggml_nbytes(m.cur)) ||
+        ggml_sycl_ranges_overlap(m.beta_out->data, ggml_nbytes(m.beta_out), m.dt->data, ggml_nbytes(m.dt)) ||
+        ggml_sycl_ranges_overlap(m.beta_out->data, ggml_nbytes(m.beta_out), m.ssm_a->data, ggml_nbytes(m.ssm_a))) {
+        return 0;
+    }
+    const ggml_tensor_extra_gpu * extra = static_cast<const ggml_tensor_extra_gpu *>(m.w_ba->extra);
+    const bool reordered = (extra != nullptr && extra->optimized_feature.reorder);
+    scope_op_debug_print scope_dbg_print(__func__, m.gate_out, /*num_src=*/4, " : fused q8_0_ssm_beta_alpha");
+    ggml_sycl_op_q8_0_mm_gdn_beta_alpha_fused(
+        m.w_ba->data, reordered, (const float *) m.cur->data,
+        (const float *) m.dt->data, (const float *) m.ssm_a->data,
+        (float *) m.gate_out->data, (float *) m.beta_out->data,
+        (int) m.w_ba->ne[0], m.H, m.T, m.alpha_row_off, m.beta_row_off,
+        ctx.device, ctx.stream());
+    return m.skip;
+}
+
 static bool ggml_sycl_match_qsa_k_raw_set_rows(const ggml_cgraph * cgraph, int i, ggml_sycl_qsa_k_raw_match & m) {
     static const int fuse_qsa = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA", 15);
     if (!g_ggml_sycl_enable_fusion || !(fuse_qsa & 1) || i + 2 >= cgraph->n_nodes) {
@@ -10774,6 +10889,16 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
 
         if (node->op == GGML_OP_MUL_MAT) {
+            const int hc_up_skip = ggml_sycl_try_fuse_hc_up_pre(*sycl_ctx, cgraph, i);
+            if (hc_up_skip > 0) {
+                i += hc_up_skip;
+                continue;
+            }
+            const int ssm_ba_skip = ggml_sycl_try_fuse_ssm_ba_mm(*sycl_ctx, cgraph, i);
+            if (ssm_ba_skip > 0) {
+                i += ssm_ba_skip;
+                continue;
+            }
             const int q8_hc_skip = ggml_sycl_try_fuse_q8_0_hc_scale_silu(*sycl_ctx, cgraph, i);
             if (q8_hc_skip > 0) {
                 i += q8_hc_skip;
@@ -11419,6 +11544,20 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
+            ggml_sycl_ssm_ba_mm_match sbam;
+            if (ggml_sycl_match_ssm_ba_mm(cgraph, i, sbam)) {
+                add_compute_dep(sbam.w_ba, sbam.gate_out);
+                add_compute_dep(sbam.cur, sbam.gate_out);
+                add_compute_dep(sbam.dt, sbam.gate_out);
+                add_compute_dep(sbam.ssm_a, sbam.gate_out);
+                add_compute_dep(sbam.w_ba, sbam.beta_out);
+                add_compute_dep(sbam.cur, sbam.beta_out);
+                add_compute_dep(sbam.dt, sbam.beta_out);
+                add_compute_dep(sbam.ssm_a, sbam.beta_out);
+                add_compute_dep(sbam.gate_out, sbam.beta_out);
+                i += sbam.skip;
+                continue;
+            }
             ggml_sycl_q8_hc_silu_match qhm;
             if (ggml_sycl_match_q8_0_hc_scale_silu(cgraph, i, qhm)) {
                 add_compute_dep(qhm.w, qhm.silu_node);

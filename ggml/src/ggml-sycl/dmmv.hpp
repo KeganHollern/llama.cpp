@@ -99,6 +99,22 @@ void ggml_sycl_op_gated_shexp_add_fused(
     dpct::queue_ptr stream);
 
 
+void ggml_sycl_op_q8_0_mm_gdn_beta_alpha_fused(
+    const void *    w_data,
+    bool            reordered,
+    const float *   x_data,
+    const float *   dt_data,
+    const float *   ssm_a_data,
+    float *         gate_out,
+    float *         beta_out,
+    int             K,
+    int             H,
+    int             T,
+    int             alpha_row_off,
+    int             beta_row_off,
+    int             device,
+    dpct::queue_ptr stream);
+
 bool ggml_sycl_mul_mat_f32_small(
     const float *   vx,
     const float *   vy,
