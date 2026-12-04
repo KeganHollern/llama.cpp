@@ -1811,6 +1811,330 @@ static void xmx_mul_mat_id_launch(const void *    vx_base,
         });
     }
 }
+
+// Compact per-expert route group produced by the 1-WG grouping pass for T=2..8 MoE (max 4 cols/group).
+struct xmx_moe_group {
+    int32_t expert_id;  // >= 0 active expert, -1 skipped-route zero group
+    int32_t count;      // 1..4
+    int32_t tok[4];
+    int32_t slot[4];
+};
+
+// Multi-column XMX core for one unique expert serving RC padded columns (1, 2, or 4; ncv <= RC active).
+template <typename T, int RC, int KS_MAX, bool FUSED>
+ESIMD_INLINE void xmx_mul_mat_id_grouped_core(const void *          vx_e,
+                                              const void *          vg_e,
+                                              const char *          vy_base,
+                                              float *               dst_base,
+                                              const xmx_moe_group & grp,
+                                              const int             ncols,
+                                              const int             nrows,
+                                              const int             nrows_weight,
+                                              const int             up_row_off,
+                                              const int             gate_row_off,
+                                              const size_t          dst_row_stride,
+                                              const size_t          dst_token_stride,
+                                              const size_t          src1_row_stride,
+                                              const size_t          src1_token_stride,
+                                              const int             glu_op,
+                                              const int             tile,
+                                              const int             lid,
+                                              const int             ks,
+                                              const uint32_t        slm_lut_off) {
+    using namespace sycl::ext::intel::esimd;
+
+    constexpr int  NT   = XMX_ROWS;
+    constexpr bool pair = (RC * 32) % 64 == 0;  // true for RC=2,4; false for RC=1
+
+    const int  bpr  = ncols / QK_K;
+    const int  row0 = tile * NT;
+    const auto c    = T::make(vx_e, nrows_weight, bpr, row0 + up_row_off);
+    const auto cg   = T::make(FUSED ? vg_e : vx_e, nrows_weight, bpr, row0 + gate_row_off);
+
+    simd<uint32_t, NT> rows_u;
+    simd<uint32_t, NT> rows_g;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const uint32_t r = (uint32_t) (row0 + n < nrows ? row0 + n : nrows - 1);
+        rows_u[n] = r + (uint32_t) up_row_off;
+        rows_g[n] = r + (uint32_t) gate_row_off;
+    }
+
+    const int ncv = grp.count;
+    const char * y_ptrs[RC];
+#pragma unroll
+    for (int m = 0; m < RC; ++m) {
+        const int mc = (m < ncv) ? m : 0;
+        y_ptrs[m] = vy_base + (size_t) grp.tok[mc] * src1_token_stride + (size_t) grp.slot[mc] * src1_row_stride;
+    }
+
+    simd<float, RC * NT> Cf  = 0.0f;
+    simd<float, RC * NT> Cfg = 0.0f;
+    simd<int8_t, 512>    Bl  = int8_t(0);
+    simd<int8_t, 512>    Bh  = int8_t(0);
+    simd<int8_t, 512>    Ol  = int8_t(0);
+    if constexpr (T::has_min) {
+        Ol = int8_t(1);
+    }
+
+    for (int sb = lid; sb < bpr; sb += ks) {
+        auto                 sc = T::load_scales(c, sb, rows_u);
+        typename T::scales_t scg;
+        if constexpr (FUSED) {
+            scg = T::load_scales(cg, sb, rows_g);
+        }
+
+        simd<float, 8 * RC> d8f[1];
+#pragma unroll
+        for (int m = 0; m < RC; ++m) {
+            simd<sycl::half, 16> dh = block_load<sycl::half, 16>(
+                (const sycl::half *) (y_ptrs[m] + ncols) + sb * 16, element_aligned_tag{});
+            d8f[0].template select<8, 1>(m * 8) = convert<float>(simd<sycl::half, 8>(dh.template select<8, 2>(0)));
+        }
+
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const auto         pd = T::load_part(c, sb, part);
+            typename T::part_t pdg;
+            if constexpr (FUSED) {
+                pdg = T::load_part(cg, sb, part);
+            }
+
+            simd<uint32_t, 16 * RC> A2[1];
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int gi = 4 * part + g;
+                if constexpr (pair) {
+                    if (g % 2 == 0) {
+#pragma unroll
+                        for (int m = 0; m < RC; ++m) {
+                            simd<uint32_t, 16> y16 = block_load<uint32_t, 16>(
+                                (const uint32_t *) (y_ptrs[m] + sb * QK_K + gi * QK8_1), element_aligned_tag{});
+                            A2[0].template select<8, 1>(m * 8)          = y16.template select<8, 1>(0);
+                            A2[0].template select<8, 1>(RC * 8 + m * 8) = y16.template select<8, 1>(8);
+                        }
+                    }
+                } else {
+                    A2[0].template select<8, 1>(0) = block_load<uint32_t, 8>(
+                        (const uint32_t *) (y_ptrs[0] + sb * QK_K + gi * QK8_1), element_aligned_tag{});
+                }
+
+                xmx_group<T, RC>(Cf, pd, sc, A2, d8f, Bl, Bh, Ol, g, part, slm_lut_off);
+                if constexpr (FUSED) {
+                    xmx_group<T, RC>(Cfg, pdg, scg, A2, d8f, Bl, Bh, Ol, g, part, slm_lut_off);
+                }
+            }
+        }
+    }
+
+    if constexpr (KS_MAX > 1) {
+        slm_block_store<float, RC * NT>((uint32_t) lid * RC * NT * sizeof(float), Cf);
+        if constexpr (FUSED) {
+            slm_block_store<float, RC * NT>((uint32_t) (KS_MAX + lid) * RC * NT * sizeof(float), Cfg);
+        }
+        barrier();
+        if (lid != 0) {
+            return;
+        }
+        Cf  = 0.0f;
+        Cfg = 0.0f;
+#pragma unroll 4
+        for (int j = 0; j < ks; ++j) {
+            Cf += slm_block_load<float, RC * NT>((uint32_t) j * RC * NT * sizeof(float));
+            if constexpr (FUSED) {
+                Cfg += slm_block_load<float, RC * NT>((uint32_t) (KS_MAX + j) * RC * NT * sizeof(float));
+            }
+        }
+    }
+
+    if constexpr (FUSED) {
+        Cf *= xmx_glu_act<RC * NT>(Cfg, glu_op);
+    }
+
+    const bool full_tile = (row0 + NT <= nrows);
+    simd<uint32_t, NT> lane(0, 1);
+    simd_mask<NT>      in_rows = (lane + row0) < (uint32_t) nrows;
+#pragma unroll
+    for (int m = 0; m < RC; ++m) {
+        if (m < ncv) {
+            float * dst_m = (float *) ((char *) dst_base + (size_t) grp.tok[m] * dst_token_stride +
+                                       (size_t) grp.slot[m] * dst_row_stride);
+            simd<float, NT> v = Cf.template select<NT, 1>(m * NT);
+            if (full_tile && (uintptr_t) dst_m % 16 == 0) {
+                block_store<float, NT>(dst_m + row0, v);
+            } else {
+                scatter<float, NT>(dst_m + row0, lane * (uint32_t) sizeof(float), v, in_rows);
+            }
+        }
+    }
+}
+
+template <typename T, int KS_MAX, bool FUSED>
+ESIMD_INLINE void xmx_mul_mat_id_grouped_body(const void *          vx_base,
+                                              const void *          vg_base,
+                                              const char *          vy_base,
+                                              const xmx_moe_group * groups_dev,
+                                              const uint32_t *      n_groups_dev,
+                                              float *               dst_base,
+                                              const int             ncols,
+                                              const int             nrows,
+                                              const int             nrows_weight,
+                                              const int             up_row_off,
+                                              const int             gate_row_off,
+                                              const size_t          expert_weight_stride,
+                                              const size_t          dst_row_stride,
+                                              const size_t          dst_token_stride,
+                                              const size_t          src1_row_stride,
+                                              const size_t          src1_token_stride,
+                                              const int             glu_op,
+                                              const int             tile,
+                                              const int             lid,
+                                              const int             ks,
+                                              const int             grp_idx) {
+    using namespace sycl::ext::intel::esimd;
+    constexpr int      N_ACC             = FUSED ? 2 : 1;
+    constexpr uint32_t slm_red_bytes_max = (KS_MAX > 1) ? (uint32_t) (N_ACC * KS_MAX * 4 * XMX_ROWS * sizeof(float)) : 0u;
+    constexpr uint32_t slm_lut_bytes     = (T::slm_lut_kind != 0) ? 1024u : 0u;
+    if constexpr (slm_red_bytes_max + slm_lut_bytes > 0) {
+        slm_init<slm_red_bytes_max + slm_lut_bytes>();
+    }
+
+    if ((uint32_t) grp_idx >= *n_groups_dev) {
+        return;
+    }
+    const xmx_moe_group grp = groups_dev[grp_idx];
+    if (grp.expert_id < 0) {
+        if (lid == 0) {
+            const int row0 = tile * XMX_ROWS;
+            const bool full_tile = (row0 + XMX_ROWS <= nrows);
+            simd<uint32_t, XMX_ROWS> lane(0, 1);
+            simd_mask<XMX_ROWS>      in_rows = (lane + row0) < (uint32_t) nrows;
+            simd<float, XMX_ROWS>    z(0.0f);
+            for (int m = 0; m < grp.count; ++m) {
+                float * dst_m = (float *) ((char *) dst_base + (size_t) grp.tok[m] * dst_token_stride +
+                                           (size_t) grp.slot[m] * dst_row_stride);
+                if (full_tile && (uintptr_t) dst_m % 16 == 0) {
+                    block_store<float, XMX_ROWS>(dst_m + row0, z);
+                } else {
+                    scatter<float, XMX_ROWS>(dst_m + row0, lane * (uint32_t) sizeof(float), z, in_rows);
+                }
+            }
+        }
+        return;
+    }
+
+    if constexpr (T::slm_lut_kind == 1) {
+        xmx_init_iq4_slm(slm_red_bytes_max, lid, ks);
+        barrier();
+    } else if constexpr (T::slm_lut_kind == 2) {
+        xmx_init_iq3_xxs_slm(slm_red_bytes_max, lid, ks);
+        barrier();
+    }
+
+    const void * vx_e = (const char *) vx_base + (size_t) grp.expert_id * expert_weight_stride;
+    const void * vg_e = FUSED ? ((const char *) vg_base + (size_t) grp.expert_id * expert_weight_stride) : vx_e;
+
+    if (grp.count == 1) {
+        xmx_mul_mat_id_grouped_core<T, 1, KS_MAX, FUSED>(
+            vx_e, vg_e, vy_base, dst_base, grp, ncols, nrows, nrows_weight, up_row_off, gate_row_off,
+            dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride,
+            glu_op, tile, lid, ks, slm_red_bytes_max);
+    } else if (grp.count == 2) {
+        xmx_mul_mat_id_grouped_core<T, 2, KS_MAX, FUSED>(
+            vx_e, vg_e, vy_base, dst_base, grp, ncols, nrows, nrows_weight, up_row_off, gate_row_off,
+            dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride,
+            glu_op, tile, lid, ks, slm_red_bytes_max);
+    } else {
+        xmx_mul_mat_id_grouped_core<T, 4, KS_MAX, FUSED>(
+            vx_e, vg_e, vy_base, dst_base, grp, ncols, nrows, nrows_weight, up_row_off, gate_row_off,
+            dst_row_stride, dst_token_stride, src1_row_stride, src1_token_stride,
+            glu_op, tile, lid, ks, slm_red_bytes_max);
+    }
+}
+
+template <typename T, int KS_MAX, bool FUSED>
+static void xmx_mul_mat_id_grouped_launch_ks(const void *          vx_base,
+                                             const void *          vg_base,
+                                             const char *          vy_base,
+                                             const xmx_moe_group * groups_dev,
+                                             const uint32_t *      n_groups_dev,
+                                             float *               dst_base,
+                                             const int             ncols,
+                                             const int             nrows,
+                                             const int             nrows_weight,
+                                             const int             up_row_off,
+                                             const int             gate_row_off,
+                                             const int             max_groups,
+                                             const size_t          expert_weight_stride,
+                                             const size_t          dst_row_stride,
+                                             const size_t          dst_token_stride,
+                                             const size_t          src1_row_stride,
+                                             const size_t          src1_token_stride,
+                                             const int             glu_op,
+                                             dpct::queue_ptr       stream) {
+    const size_t n_tiles = (nrows + XMX_ROWS - 1) / XMX_ROWS;
+    const int    bpr     = ncols / QK_K;
+    const int    rounds  = (bpr + KS_MAX - 1) / KS_MAX;
+    const int    ks      = (bpr + rounds - 1) / rounds;
+
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(n_tiles * ks, (size_t) max_groups), sycl::range<2>(ks, 1)),
+            sycl::ext::oneapi::experimental::properties{
+                sycl::ext::intel::experimental::grf_size<FUSED ? 256 : 128> },
+            [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
+                xmx_mul_mat_id_grouped_body<T, KS_MAX, FUSED>(
+                    vx_base, vg_base, vy_base, groups_dev, n_groups_dev, dst_base,
+                    ncols, nrows, nrows_weight, up_row_off, gate_row_off,
+                    expert_weight_stride, dst_row_stride, dst_token_stride,
+                    src1_row_stride, src1_token_stride, glu_op,
+                    (int) it.get_group(0), (int) it.get_local_id(0), ks, (int) it.get_group(1));
+            });
+    });
+}
+
+template <typename T, bool FUSED = false>
+static void xmx_mul_mat_id_grouped_launch(const void *          vx_base,
+                                          const void *          vg_base,
+                                          const char *          vy_base,
+                                          const xmx_moe_group * groups_dev,
+                                          const uint32_t *      n_groups_dev,
+                                          float *               dst_base,
+                                          const int             ncols,
+                                          const int             nrows,
+                                          const int             nrows_weight,
+                                          const int             up_row_off,
+                                          const int             gate_row_off,
+                                          const int             max_groups,
+                                          const size_t          expert_weight_stride,
+                                          const size_t          dst_row_stride,
+                                          const size_t          dst_token_stride,
+                                          const size_t          src1_row_stride,
+                                          const size_t          src1_token_stride,
+                                          const int             glu_op,
+                                          dpct::queue_ptr       stream) {
+    GGML_ASSERT(ncols % QK_K == 0);
+    const int bpr = ncols / QK_K;
+    if (bpr <= 2) {
+        xmx_mul_mat_id_grouped_launch_ks<T, 2, FUSED>(
+            vx_base, vg_base, vy_base, groups_dev, n_groups_dev, dst_base,
+            ncols, nrows, nrows_weight, up_row_off, gate_row_off, max_groups,
+            expert_weight_stride, dst_row_stride, dst_token_stride,
+            src1_row_stride, src1_token_stride, glu_op, stream);
+    } else if (bpr <= 4) {
+        xmx_mul_mat_id_grouped_launch_ks<T, 4, FUSED>(
+            vx_base, vg_base, vy_base, groups_dev, n_groups_dev, dst_base,
+            ncols, nrows, nrows_weight, up_row_off, gate_row_off, max_groups,
+            expert_weight_stride, dst_row_stride, dst_token_stride,
+            src1_row_stride, src1_token_stride, glu_op, stream);
+    } else {
+        xmx_mul_mat_id_grouped_launch_ks<T, 16, FUSED>(
+            vx_base, vg_base, vy_base, groups_dev, n_groups_dev, dst_base,
+            ncols, nrows, nrows_weight, up_row_off, gate_row_off, max_groups,
+            expert_weight_stride, dst_row_stride, dst_token_stride,
+            src1_row_stride, src1_token_stride, glu_op, stream);
+    }
+}
 #endif // GGML_SYCL_MMVQ_HAS_XMX
 
 } // namespace ggml_sycl_esimd
