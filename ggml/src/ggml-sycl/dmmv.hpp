@@ -59,6 +59,31 @@ bool ggml_sycl_mul_mat_bf16_esimd(
     int             ldd,
     dpct::queue_ptr stream);
 
+bool ggml_sycl_mul_mat_bf16_glu(
+    enum ggml_glu_op glu_op,
+    const void *     vgate,
+    const void *     vup,
+    const float *    vy,
+    float *          dst,
+    int              ncols,
+    int              nrows,
+    int              ncols_dst,
+    int              ldd,
+    int              device,
+    dpct::queue_ptr  stream);
+
+void ggml_sycl_op_gated_shexp_add_fused(
+    const float *   w,
+    const float *   cur,
+    const float *   shexp,
+    const float *   moe,
+    float *         dst,
+    int             K,
+    int             D,
+    int             n_tokens,
+    int             device,
+    dpct::queue_ptr stream);
+
 
 bool ggml_sycl_mul_mat_f32_small(
     const float *   vx,

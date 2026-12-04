@@ -2492,20 +2492,45 @@ static void bf16_esimd_xmx_launch(const void * vx, const float * vy, float * dst
 
                 if constexpr (KS > 1) {
                     if (ks > 1) {
-                        const uint32_t base0 = (uint32_t) (lid * NC * NT * sizeof(float));
+                        const uint32_t stride_b = (uint32_t) (NC * NT * sizeof(float));
+                        const uint32_t base0    = (uint32_t) lid * stride_b;
                         bf16_slm_store_tile<RC0>(base0, C0);
                         if constexpr (RC1 > 0) {
                             bf16_slm_store_tile<RC1>(base0 + (uint32_t) (RC0 * NT * sizeof(float)), C1);
                         }
                         barrier();
-                        if (lid != 0) {
-                            return;
-                        }
-                        for (int p = 1; p < ks; ++p) {
-                            const uint32_t bp = (uint32_t) (p * NC * NT * sizeof(float));
-                            bf16_slm_acc_tile<RC0>(bp, C0);
-                            if constexpr (RC1 > 0) {
-                                bf16_slm_acc_tile<RC1>(bp + (uint32_t) (RC0 * NT * sizeof(float)), C1);
+                        if (ks <= 4) {
+                            if (lid != 0) {
+                                return;
+                            }
+                            for (int p = 1; p < ks; ++p) {
+                                const uint32_t bp = (uint32_t) p * stride_b;
+                                bf16_slm_acc_tile<RC0>(bp, C0);
+                                if constexpr (RC1 > 0) {
+                                    bf16_slm_acc_tile<RC1>(bp + (uint32_t) (RC0 * NT * sizeof(float)), C1);
+                                }
+                            }
+                        } else {
+                            for (int s = ks >> 1; s > 0; s >>= 1) {
+                                if (lid < s) {
+                                    const uint32_t bp = (uint32_t) (lid + s) * stride_b;
+                                    bf16_slm_acc_tile<RC0>(bp, C0);
+                                    if constexpr (RC1 > 0) {
+                                        bf16_slm_acc_tile<RC1>(bp + (uint32_t) (RC0 * NT * sizeof(float)), C1);
+                                    }
+                                    if (s > 1) {
+                                        bf16_slm_store_tile<RC0>(base0, C0);
+                                        if constexpr (RC1 > 0) {
+                                            bf16_slm_store_tile<RC1>(base0 + (uint32_t) (RC0 * NT * sizeof(float)), C1);
+                                        }
+                                    }
+                                }
+                                if (s > 1) {
+                                    barrier();
+                                }
+                            }
+                            if (lid != 0) {
+                                return;
                             }
                         }
                     }
@@ -2585,6 +2610,369 @@ bool ggml_sycl_mul_mat_bf16_esimd(
     GGML_UNUSED(ncols); GGML_UNUSED(nrows); GGML_UNUSED(ncols_dst); GGML_UNUSED(ldd); GGML_UNUSED(stream);
     return false;
 #endif
+}
+
+#ifdef GGML_SYCL_DMMV_HAS_BF16
+template <bool VEC4>
+static void mul_mat_vec_bf16_glu_f32(
+        const void * __restrict__ vgate, const void * __restrict__ vup,
+        const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int nrows, const int glu_op,
+        const sycl::nd_item<3> & item_ct1) {
+    const int row = item_ct1.get_group(2) * item_ct1.get_local_range(1) + item_ct1.get_local_id(1);
+    if (row >= nrows) {
+        return;
+    }
+
+    const int        lane   = item_ct1.get_local_id(2);
+    const uint16_t * xg_row = (const uint16_t *) vgate + (size_t) row * ncols;
+    const uint16_t * xu_row = (const uint16_t *) vup   + (size_t) row * ncols;
+    float            tmp_g  = 0.0f;
+    float            tmp_u  = 0.0f;
+
+    if constexpr (VEC4) {
+        const int            nvec = ncols / 4;
+        const sycl::uint2 *  xgv  = (const sycl::uint2 *) xg_row;
+        const sycl::uint2 *  xuv  = (const sycl::uint2 *) xu_row;
+        const sycl::float4 * yv   = (const sycl::float4 *) y;
+        for (int i = lane; i < nvec; i += WARP_SIZE) {
+            const sycl::float4 a  = yv[i];
+            const sycl::uint2  wg = xgv[i];
+            const sycl::uint2  wu = xuv[i];
+            const float g0 = sycl::bit_cast<float>((wg.x() & 0xffffu) << 16);
+            const float g1 = sycl::bit_cast<float>(wg.x() & 0xffff0000u);
+            const float g2 = sycl::bit_cast<float>((wg.y() & 0xffffu) << 16);
+            const float g3 = sycl::bit_cast<float>(wg.y() & 0xffff0000u);
+            tmp_g += g0 * a.x() + g1 * a.y() + g2 * a.z() + g3 * a.w();
+            const float u0 = sycl::bit_cast<float>((wu.x() & 0xffffu) << 16);
+            const float u1 = sycl::bit_cast<float>(wu.x() & 0xffff0000u);
+            const float u2 = sycl::bit_cast<float>((wu.y() & 0xffffu) << 16);
+            const float u3 = sycl::bit_cast<float>(wu.y() & 0xffff0000u);
+            tmp_u += u0 * a.x() + u1 * a.y() + u2 * a.z() + u3 * a.w();
+        }
+    } else {
+        for (int i = lane; i < ncols; i += WARP_SIZE) {
+            const float a  = y[i];
+            const float wg = sycl::bit_cast<float>((uint32_t) xg_row[i] << 16);
+            const float wu = sycl::bit_cast<float>((uint32_t) xu_row[i] << 16);
+            tmp_g += wg * a;
+            tmp_u += wu * a;
+        }
+    }
+
+#pragma unroll
+    for (int mask = WARP_SIZE / 2; mask > 0; mask >>= 1) {
+        tmp_g += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), tmp_g, mask);
+        tmp_u += dpct::permute_sub_group_by_xor(item_ct1.get_sub_group(), tmp_u, mask);
+    }
+
+    if (lane == 0) {
+        float act;
+        if (glu_op == GGML_GLU_OP_SWIGLU) {
+            act = tmp_g / (1.0f + sycl::exp(-tmp_g));
+        } else {
+            const float a = 0.79788456080286535587989211986876f * tmp_g * (1.0f + 0.044715f * tmp_g * tmp_g);
+            act = 0.5f * tmp_g * (1.0f + sycl::tanh(a));
+        }
+        dst[row] = act * tmp_u;
+    }
+}
+
+static void launch_mul_mat_vec_bf16_glu_f32(
+        const void * vgate, const void * vup, const float * y, float * dst,
+        const int ncols, const int nrows, const int glu_op, dpct::queue_ptr stream) {
+    const int            block_num_y = (nrows + GGML_SYCL_MMV_Y - 1) / GGML_SYCL_MMV_Y;
+    const sycl::range<3> block_nums(1, 1, block_num_y);
+    const sycl::range<3> block_dims(1, GGML_SYCL_MMV_Y, WARP_SIZE);
+    const bool           vec4_ok = (ncols % 4 == 0) && (((uintptr_t) vgate % 8) == 0) &&
+                                   (((uintptr_t) vup % 8) == 0) && (((uintptr_t) y % 16) == 0);
+    if (vec4_ok) {
+        stream->parallel_for(
+            sycl::nd_range<3>(block_nums * block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                mul_mat_vec_bf16_glu_f32<true>(vgate, vup, y, dst, ncols, nrows, glu_op, item_ct1);
+            });
+    } else {
+        stream->parallel_for(
+            sycl::nd_range<3>(block_nums * block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                mul_mat_vec_bf16_glu_f32<false>(vgate, vup, y, dst, ncols, nrows, glu_op, item_ct1);
+            });
+    }
+}
+#endif
+
+#if defined(GGML_SYCL_DMMV_HAS_ESIMD) && defined(GGML_SYCL_MMVQ_HAS_XMX) && defined(GGML_SYCL_HAS_BF16)
+template <int RC, int KS, bool L2D>
+static void bf16_esimd_xmx_glu_launch(
+        const void * vgate, const void * vup, const float * vy, float * dst,
+        const int ncols, const int nrows, const int ncols_dst, const int ldd,
+        const int ks, const int glu_op, dpct::queue_ptr stream) {
+    using namespace sycl::ext::intel::esimd;
+    namespace xmx = sycl::ext::intel::esimd::xmx;
+    using bf16    = sycl::ext::oneapi::bfloat16;
+
+    constexpr int NT  = 16;
+    constexpr int GRF = (RC >= 4) ? 256 : 128;
+
+    const int      n_tiles = (nrows + NT - 1) / NT;
+    const int      n_k     = ncols / 16;
+    const unsigned pitch   = (unsigned) ncols * 2u - 1u;
+    const unsigned h       = (unsigned) nrows - 1u;
+    const unsigned vy_w    = (unsigned) ncols * 4u - 1u;
+    const unsigned vy_h    = (unsigned) ncols_dst - 1u;
+
+    sycl::ext::oneapi::experimental::properties props{ sycl::ext::intel::experimental::grf_size<GRF> };
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_tiles * ks), sycl::range<1>((size_t) ks)),
+            props,
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                constexpr uint32_t tile_bytes = (uint32_t) (RC * NT * sizeof(float));
+                constexpr uint32_t slm_bytes  = (KS > 1) ? (uint32_t) (KS * 2u * tile_bytes) : 0u;
+                if constexpr (slm_bytes > 0) {
+                    slm_init<slm_bytes>();
+                }
+                const int tile = (int) it.get_group(0);
+                const int lid  = (int) it.get_local_id(0);
+                const int row0 = tile * NT;
+
+                simd<float, RC * NT> Cg = 0.0f;
+                simd<float, RC * NT> Cu = 0.0f;
+
+                for (int kb = lid; kb < n_k; kb += ks) {
+                    simd<bf16, RC * 16> A0 = bf16_load_a_tile<RC, L2D>(vy, vy_w, vy_h, 0, ncols_dst, ncols, kb);
+
+                    simd<uint32_t, 128> bg_u;
+                    if constexpr (L2D) {
+                        bg_u = load_2d<uint32_t, 8, NT, 1, true, false>(
+                            (const uint32_t *) vgate, pitch, h, pitch, kb * 8, row0);
+                    } else {
+                        for (int n = 0; n < NT; ++n) {
+                            const int r = (row0 + n < nrows) ? (row0 + n) : (nrows - 1);
+                            bg_u.template select<8, NT>(n) = block_load<uint32_t, 8>(
+                                (const uint32_t *) ((const uint16_t *) vgate + (size_t) r * ncols + (size_t) kb * 16),
+                                element_aligned);
+                        }
+                    }
+                    simd<bf16, 256> Bg = bg_u.template bit_cast_view<bf16>();
+                    Cg = xmx::dpas<8, RC, float, float>(Cg, Bg, A0);
+
+                    simd<uint32_t, 128> bu_u;
+                    if constexpr (L2D) {
+                        bu_u = load_2d<uint32_t, 8, NT, 1, true, false>(
+                            (const uint32_t *) vup, pitch, h, pitch, kb * 8, row0);
+                    } else {
+                        for (int n = 0; n < NT; ++n) {
+                            const int r = (row0 + n < nrows) ? (row0 + n) : (nrows - 1);
+                            bu_u.template select<8, NT>(n) = block_load<uint32_t, 8>(
+                                (const uint32_t *) ((const uint16_t *) vup + (size_t) r * ncols + (size_t) kb * 16),
+                                element_aligned);
+                        }
+                    }
+                    simd<bf16, 256> Bu = bu_u.template bit_cast_view<bf16>();
+                    Cu = xmx::dpas<8, RC, float, float>(Cu, Bu, A0);
+                }
+
+                if constexpr (KS > 1) {
+                    if (ks > 1) {
+                        const uint32_t stride_b = 2u * tile_bytes;
+                        const uint32_t base0    = (uint32_t) lid * stride_b;
+                        bf16_slm_store_tile<RC>(base0, Cg);
+                        bf16_slm_store_tile<RC>(base0 + tile_bytes, Cu);
+                        barrier();
+                        if (ks <= 4) {
+                            if (lid != 0) {
+                                return;
+                            }
+                            for (int p = 1; p < ks; ++p) {
+                                const uint32_t bp = (uint32_t) p * stride_b;
+                                bf16_slm_acc_tile<RC>(bp, Cg);
+                                bf16_slm_acc_tile<RC>(bp + tile_bytes, Cu);
+                            }
+                        } else {
+                            for (int s = ks >> 1; s > 0; s >>= 1) {
+                                if (lid < s) {
+                                    const uint32_t bp = (uint32_t) (lid + s) * stride_b;
+                                    bf16_slm_acc_tile<RC>(bp, Cg);
+                                    bf16_slm_acc_tile<RC>(bp + tile_bytes, Cu);
+                                    if (s > 1) {
+                                        bf16_slm_store_tile<RC>(base0, Cg);
+                                        bf16_slm_store_tile<RC>(base0 + tile_bytes, Cu);
+                                    }
+                                }
+                                if (s > 1) {
+                                    barrier();
+                                }
+                            }
+                            if (lid != 0) {
+                                return;
+                            }
+                        }
+                    }
+                }
+
+                simd<float, RC * NT> out;
+                if (glu_op == GGML_GLU_OP_SWIGLU) {
+                    out = (Cg / (1.0f + sycl::ext::intel::esimd::exp(-Cg))) * Cu;
+                } else {
+                    simd<float, RC * NT> a = 0.79788456f * Cg * (1.0f + 0.044715f * Cg * Cg);
+                    simd<float, RC * NT> t = 1.0f - 2.0f / (sycl::ext::intel::esimd::exp(2.0f * a) + 1.0f);
+                    out = 0.5f * Cg * (1.0f + t) * Cu;
+                }
+                bf16_store_c_tile<RC>(dst, out, 0, ncols_dst, row0, nrows, ldd);
+            });
+    });
+}
+
+template <int RC, bool L2D>
+static void bf16_esimd_xmx_glu_pick_ks(
+        const void * vgate, const void * vup, const float * vy, float * dst,
+        const int ncols, const int nrows, const int ncols_dst, const int ldd,
+        const int glu_op, dpct::queue_ptr stream) {
+    constexpr int KS_MAX = (RC <= 4) ? 16 : 8;
+    const int n_tiles = (nrows + 15) / 16;
+    const int n_k     = ncols / 16;
+    int ks = 1;
+    while (ks * 2 <= KS_MAX && ks * 2 <= n_k && n_tiles * ks < 1024) {
+        ks *= 2;
+    }
+    if (ks == 1) {
+        bf16_esimd_xmx_glu_launch<RC, 1, L2D>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, 1, glu_op, stream);
+    } else {
+        bf16_esimd_xmx_glu_launch<RC, KS_MAX, L2D>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, ks, glu_op, stream);
+    }
+}
+
+static void bf16_esimd_xmx_glu_dispatch_le8(
+        const void * vgate, const void * vup, const float * vy, float * dst,
+        const int ncols, const int nrows, const int ncols_dst, const int ldd,
+        const int glu_op, dpct::queue_ptr stream) {
+    if (ncols_dst == 1) {
+        launch_mul_mat_vec_bf16_glu_f32(vgate, vup, vy, dst, ncols, nrows, glu_op, stream);
+        return;
+    }
+    const bool l2d = (((uintptr_t) vgate % 64) == 0) && (((uintptr_t) vup % 64) == 0) &&
+                     (((uintptr_t) vy % 64) == 0) && ((ncols * 2) >= 64) && (((ncols * 2) % 16) == 0);
+    if (l2d) {
+        switch (ncols_dst) {
+            case 2:  bf16_esimd_xmx_glu_pick_ks<2, true>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, glu_op, stream); break;
+            case 3:  bf16_esimd_xmx_glu_pick_ks<3, true>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, glu_op, stream); break;
+            case 4:  bf16_esimd_xmx_glu_pick_ks<4, true>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, glu_op, stream); break;
+            case 5:
+            case 6:  bf16_esimd_xmx_glu_pick_ks<6, true>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, glu_op, stream); break;
+            default: bf16_esimd_xmx_glu_pick_ks<8, true>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, glu_op, stream); break;
+        }
+    } else {
+        if (ncols_dst <= 4) {
+            bf16_esimd_xmx_glu_pick_ks<4, false>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, glu_op, stream);
+        } else {
+            bf16_esimd_xmx_glu_pick_ks<8, false>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, glu_op, stream);
+        }
+    }
+}
+#endif
+
+bool ggml_sycl_mul_mat_bf16_glu(
+        enum ggml_glu_op glu_op,
+        const void * vgate, const void * vup, const float * vy, float * dst,
+        int ncols, int nrows, int ncols_dst, int ldd, int device, dpct::queue_ptr stream) {
+#if defined(GGML_SYCL_DMMV_HAS_BF16) && defined(GGML_SYCL_HAS_BF16)
+    static const int fuse_bf16_glu = ggml_sycl_get_env("GGML_SYCL_FUSE_BF16_GLU", 1);
+    if (!fuse_bf16_glu || (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) ||
+        ncols < 16 || (ncols % 16) != 0 || nrows < 1 || ncols_dst < 1 || ncols_dst > 16) {
+        return false;
+    }
+    if (ncols_dst == 1) {
+        launch_mul_mat_vec_bf16_glu_f32(vgate, vup, vy, dst, ncols, nrows, (int) glu_op, stream);
+        return true;
+    }
+#if defined(GGML_SYCL_DMMV_HAS_ESIMD) && defined(GGML_SYCL_MMVQ_HAS_XMX)
+    static const int bf16_esimd = ggml_sycl_get_env("GGML_SYCL_BF16_ESIMD", 1);
+    if (!bf16_esimd || !g_ggml_sycl_enable_esimd || !g_ggml_sycl_enable_xmx_esimd || !ggml_sycl_xmx_enabled(device)) {
+        return false;
+    }
+    if (ncols_dst <= 8) {
+        bf16_esimd_xmx_glu_dispatch_le8(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, (int) glu_op, stream);
+    } else {
+        bf16_esimd_xmx_glu_dispatch_le8(vgate, vup, vy, dst, ncols, nrows, 8, ldd, (int) glu_op, stream);
+        bf16_esimd_xmx_glu_dispatch_le8(vgate, vup, vy + (size_t) 8 * ncols, dst + (size_t) 8 * ldd,
+                                        ncols, nrows, ncols_dst - 8, ldd, (int) glu_op, stream);
+    }
+    return true;
+#else
+    GGML_UNUSED(device);
+    return false;
+#endif
+#else
+    GGML_UNUSED(glu_op); GGML_UNUSED(vgate); GGML_UNUSED(vup); GGML_UNUSED(vy); GGML_UNUSED(dst);
+    GGML_UNUSED(ncols); GGML_UNUSED(nrows); GGML_UNUSED(ncols_dst); GGML_UNUSED(ldd); GGML_UNUSED(device); GGML_UNUSED(stream);
+    return false;
+#endif
+}
+
+// Fused shared-expert gated residual add:
+//   gate[t] = sigmoid(dot(w[0..K), cur[0..K, t]))
+//   dst[0..D, t] = moe[0..D, t] + shexp[0..D, t] * gate[t]
+void ggml_sycl_op_gated_shexp_add_fused(
+        const float * w, const float * cur, const float * shexp, const float * moe, float * dst,
+        int K, int D, int n_tokens, int device, dpct::queue_ptr stream) {
+    const int k4     = K / 4;
+    const int d4_len = D / 4;
+    const int max_wg = std::min(256, ggml_sycl_info().max_work_group_sizes[device]);
+    int wg = WARP_SIZE;
+    while (wg * 2 <= max_wg && wg < std::max(k4, d4_len)) {
+        wg *= 2;
+    }
+    const int nwarps = wg / WARP_SIZE;
+    const sycl::range<3> global_dims(1, 1, (size_t) n_tokens);
+    const sycl::range<3> block_dims(1, 1, (size_t) wg);
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(nwarps), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<3>(global_dims * block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const int it  = (int) item_ct1.get_group(2);
+                const int tid = (int) item_ct1.get_local_id(2);
+
+                const sycl::float4 * w4 = reinterpret_cast<const sycl::float4 *>(w);
+                const sycl::float4 * c4 = reinterpret_cast<const sycl::float4 *>(cur + (size_t) it * K);
+
+                float dot = 0.0f;
+                for (int i = tid; i < k4; i += wg) {
+                    dot += sycl::dot(w4[i], c4[i]);
+                }
+
+                dot = warp_reduce_sum(dot, item_ct1);
+                if (wg > WARP_SIZE) {
+                    const auto sub_group = item_ct1.get_sub_group();
+                    if (sub_group.get_local_linear_id() == 0) {
+                        s_sum[sub_group.get_group_linear_id()] = dot;
+                    }
+                    item_ct1.barrier(sycl::access::fence_space::local_space);
+                    const size_t nreduce = ceil_div((size_t) nwarps, (size_t) WARP_SIZE);
+                    dot = 0.0f;
+                    for (size_t i = 0; i < nreduce; ++i) {
+                        const size_t idx = sub_group.get_local_linear_id() + i * WARP_SIZE;
+                        if (idx < (size_t) nwarps) {
+                            dot += s_sum[idx];
+                        }
+                    }
+                    dot = warp_reduce_sum(dot, item_ct1);
+                }
+
+                const float gate = 1.0f / (1.0f + sycl::exp(-dot));
+
+                const sycl::float4 * s4 = reinterpret_cast<const sycl::float4 *>(shexp + (size_t) it * D);
+                const sycl::float4 * m4 = reinterpret_cast<const sycl::float4 *>(moe   + (size_t) it * D);
+                sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst   + (size_t) it * D);
+
+                for (int i = tid; i < d4_len; i += wg) {
+                    d4[i] = m4[i] + s4[i] * gate;
+                }
+            });
+    });
 }
 
 
@@ -2940,7 +3328,7 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
             break;
 #ifdef GGML_SYCL_DMMV_HAS_BF16
         case GGML_TYPE_BF16: {
-            static const int bf16_esimd_n1 = ggml_sycl_get_env("GGML_SYCL_BF16_ESIMD_N1", 1);
+            static const int bf16_esimd_n1 = ggml_sycl_get_env("GGML_SYCL_BF16_ESIMD_N1", 0);
             if (bf16_esimd_n1 && ggml_sycl_xmx_enabled(ctx.device) &&
                 ggml_sycl_mul_mat_bf16_esimd(src0_dd_i, src1_ddf_i, dst_dd_i, ne00, row_diff, 1, row_diff, stream)) {
                 break;
