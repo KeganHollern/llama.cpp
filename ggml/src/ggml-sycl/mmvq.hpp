@@ -170,7 +170,7 @@ bool ggml_sycl_mul_mat_vec_q_id_supports_type(enum ggml_type src0_type);
 bool ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(enum ggml_type src0_type);
 
 bool ggml_sycl_mul_mat_vec_q_id_xmx(
-    int                device,
+    ggml_backend_sycl_context & ctx,
     enum ggml_type     src0_type,
     const void *       vx_base,
     const void *       vy,
@@ -178,6 +178,7 @@ bool ggml_sycl_mul_mat_vec_q_id_xmx(
     float *            dst_base,
     int                ncols,
     int                nrows,
+    int                n_experts,
     int                n_experts_used,
     int                n_tokens,
     size_t             expert_weight_stride,
@@ -190,7 +191,7 @@ bool ggml_sycl_mul_mat_vec_q_id_xmx(
     dpct::queue_ptr    stream);
 
 bool ggml_sycl_mul_mat_vec_q_id_glu_xmx(
-    int                device,
+    ggml_backend_sycl_context & ctx,
     enum ggml_type     src0_type,
     enum ggml_glu_op   glu_op,
     const void *       vgate_base,
@@ -200,6 +201,7 @@ bool ggml_sycl_mul_mat_vec_q_id_glu_xmx(
     float *            dst_base,
     int                ncols,
     int                nrows,
+    int                n_experts,
     int                n_experts_used,
     int                n_tokens,
     size_t             expert_weight_stride,
@@ -209,6 +211,8 @@ bool ggml_sycl_mul_mat_vec_q_id_glu_xmx(
     size_t             src1_row_stride,
     size_t             src1_token_stride,
     int                stride_y_bytes,
-    dpct::queue_ptr    stream);
+    dpct::queue_ptr    stream,
+    bool               split_gate_up = false,
+    bool               swapped       = false);
 
 #endif // GGML_SYCL_MMVQ_HPP
