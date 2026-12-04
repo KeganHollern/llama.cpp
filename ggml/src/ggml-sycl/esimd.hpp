@@ -1477,7 +1477,7 @@ template <int N> ESIMD_INLINE simd<float, N> xmx_glu_act(const simd<float, N> & 
 // weights instead, zeros in B drop the other half of K.
 // KS is the most threads that split K for one tile, the launch may use fewer.
 // FUSED computes up * act(gate) from the weights vx (up) and vg (gate), reading the activations once.
-template <typename T, int NC, int KS, bool FUSED>
+template <typename T, int NC, int KS, bool FUSED, bool HC_SILU = false>
 ESIMD_INLINE void xmx_mul_mat(const void * vx,
                               const void * vg,
                               const char * vy,
@@ -1490,7 +1490,13 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
                               const int    glu_op,
                               const int    tile,
                               const int    lid,
-                              const int    ks) {
+                              const int    ks,
+                              float *      silu_dst     = nullptr,
+                              const float  hc_scale     = 1.0f,
+                              const int    view_col_off = 0,
+                              const int    view_ne0     = 0,
+                              const int    lds          = 0,
+                              const bool   write_scale  = true) {
     using namespace sycl::ext::intel::esimd;
 
     constexpr int  NT    = XMX_ROWS;
@@ -1616,6 +1622,56 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
         Cf *= xmx_glu_act<NC * NT>(Cfg, glu_op);
     }
 
+    if constexpr (HC_SILU) {
+        Cf *= hc_scale;
+        if (write_scale) {
+            if (row0 + NT <= nrows && ldd % 4 == 0 && (uintptr_t) dst % 16 == 0) {
+#pragma unroll
+                for (int m = 0; m < NC; ++m) {
+                    if (m < ncv) {
+                        block_store<float, NT>(dst + (size_t) m * ldd + row0, Cf.template select<NT, 1>(m * NT));
+                    }
+                }
+            } else {
+                simd<uint32_t, NT> lane(0, 1);
+                simd_mask<NT>      in_rows = (lane + row0) < (uint32_t) nrows;
+#pragma unroll
+                for (int m = 0; m < NC; ++m) {
+                    if (m < ncv) {
+                        scatter<float, NT>(dst + (size_t) m * ldd + row0, lane * (uint32_t) sizeof(float),
+                                           Cf.template select<NT, 1>(m * NT), in_rows);
+                    }
+                }
+            }
+        }
+        const int v_end = view_col_off + view_ne0;
+        if (row0 < v_end && row0 + NT > view_col_off) {
+            simd<float, NC * NT> Cs = Cf / (1.0f + exp(-Cf));
+            if (row0 >= view_col_off && row0 + NT <= v_end && lds % 4 == 0 && (uintptr_t) silu_dst % 16 == 0) {
+                const int s_off = row0 - view_col_off;
+#pragma unroll
+                for (int m = 0; m < NC; ++m) {
+                    if (m < ncv) {
+                        block_store<float, NT>(silu_dst + (size_t) m * lds + s_off, Cs.template select<NT, 1>(m * NT));
+                    }
+                }
+            } else {
+                simd<int, NT> lane(0, 1);
+                simd<int, NT> r_idx = lane + row0;
+                simd_mask<NT> mask  = (r_idx >= view_col_off) & (r_idx < v_end);
+                simd<uint32_t, NT> byte_offs = convert<uint32_t>(r_idx - view_col_off) * (uint32_t) sizeof(float);
+#pragma unroll
+                for (int m = 0; m < NC; ++m) {
+                    if (m < ncv) {
+                        scatter<float, NT>(silu_dst + (size_t) m * lds, byte_offs,
+                                           Cs.template select<NT, 1>(m * NT), mask);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     if (row0 + NT <= nrows && ldd % 4 == 0 && (uintptr_t) dst % 16 == 0) {
 #pragma unroll
         for (int m = 0; m < NC; ++m) {
@@ -1736,6 +1792,57 @@ static void xmx_mul_mat_ncols(const void *    vx,
     }
 }
 
+
+template <typename T, int NC>
+static void xmx_mul_mat_hc_silu_launch(
+        const void * vx, const char * vy, float * scale_dst, float * silu_dst,
+        const int ncols, const int nrows, const int ncv,
+        const int stride_y_bytes, const int ldd, const int lds,
+        const float hc_scale, const int view_col_off, const int view_ne0, const bool write_scale,
+        dpct::queue_ptr stream) {
+    constexpr int ks_max = xmx_n_split<NC>();
+    GGML_ASSERT(ncols % QK_K == 0);
+    const size_t n_tiles = (nrows + XMX_ROWS - 1) / XMX_ROWS;
+    const int    bpr     = ncols / QK_K;
+    const int    rounds  = (bpr + ks_max - 1) / ks_max;
+    const int    ks      = (bpr + rounds - 1) / rounds;
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tiles * ks), sycl::range<1>(ks)),
+                         sycl::ext::oneapi::experimental::properties{
+                             sycl::ext::intel::experimental::grf_size<xmx_grf<T, NC, false>()> },
+                         [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                             xmx_mul_mat<T, NC, ks_max, false, true>(
+                                 vx, nullptr, vy, scale_dst, ncols, nrows, ncv, stride_y_bytes, ldd, 0,
+                                 (int) it.get_group(0), (int) it.get_local_id(0), ks,
+                                 silu_dst, hc_scale, view_col_off, view_ne0, lds, write_scale);
+                         });
+    });
+}
+
+template <typename T>
+static void xmx_mul_mat_hc_silu_ncols(
+        const void * vx, const char * vy, float * scale_dst, float * silu_dst,
+        const int ncols, const int nrows, const int ncols_dst,
+        const int stride_y_bytes, const int ldd, const int lds,
+        const float hc_scale, const int view_col_off, const int view_ne0, const bool write_scale,
+        dpct::queue_ptr stream) {
+    constexpr int chunk_max = 16;
+    for (int c0 = 0; c0 < ncols_dst; c0 += chunk_max) {
+        const int    n  = std::min(chunk_max, ncols_dst - c0);
+        const char * y  = vy + (size_t) c0 * stride_y_bytes;
+        float *      d  = scale_dst ? (scale_dst + (size_t) c0 * ldd) : nullptr;
+        float *      sd = silu_dst + (size_t) c0 * lds;
+        const int    nc = (n > 8) ? 16 : (n <= 2 ? 2 : (n == 5 ? 6 : (n == 7 ? 8 : n)));
+        switch (nc) {
+            case 2:  xmx_mul_mat_hc_silu_launch<T, 2>(vx, y, d, sd, ncols, nrows, n, stride_y_bytes, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream); break;
+            case 3:  xmx_mul_mat_hc_silu_launch<T, 3>(vx, y, d, sd, ncols, nrows, n, stride_y_bytes, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream); break;
+            case 4:  xmx_mul_mat_hc_silu_launch<T, 4>(vx, y, d, sd, ncols, nrows, n, stride_y_bytes, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream); break;
+            case 6:  xmx_mul_mat_hc_silu_launch<T, 6>(vx, y, d, sd, ncols, nrows, n, stride_y_bytes, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream); break;
+            case 8:  xmx_mul_mat_hc_silu_launch<T, 8>(vx, y, d, sd, ncols, nrows, n, stride_y_bytes, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream); break;
+            default: xmx_mul_mat_hc_silu_launch<T, 16>(vx, y, d, sd, ncols, nrows, n, stride_y_bytes, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream); break;
+        }
+    }
+}
 
 // MoE (MUL_MAT_ID) XMX DPAS launcher: reuses xmx_mul_mat<T, 1, ks_max, FUSED> across (tile, slot, tok).
 // FUSED=true computes up (vx_base) * act(gate (vg_base)) with glu_op in a single pass.

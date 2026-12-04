@@ -4123,3 +4123,26 @@ bool ggml_sycl_mul_mat_vec_q_id_glu_xmx(
     return false;
 #endif
 }
+
+bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_xmx(
+        int device, const void * vx, const void * vy, float * scale_dst, float * silu_dst,
+        int ncols, int nrows, int ncols_dst, int stride_col_y_bytes, int ldd, int lds,
+        float hc_scale, int view_col_off, int view_ne0, bool write_scale, dpct::queue_ptr stream) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    if (!ggml_sycl_xmx_enabled(device) || ncols_dst < 2 || ncols_dst > g_ggml_sycl_xmx_max_cols) {
+        return false;
+    }
+    if (ncols < 4 * QK_K || !ggml_sycl_esimd::xmx_supported(vx, ncols) ||
+        (uintptr_t) vy % 64 != 0 || stride_col_y_bytes % 16 != 0) {
+        return false;
+    }
+    ggml_sycl_esimd::xmx_mul_mat_hc_silu_ncols<ggml_sycl_esimd::xmx_traits_q8_0<false>>(
+        vx, (const char *) vy, scale_dst, silu_dst, ncols, nrows, ncols_dst,
+        stride_col_y_bytes, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream);
+    return true;
+#else
+    GGML_UNUSED_VARS(device, vx, vy, scale_dst, silu_dst, ncols, nrows, ncols_dst,
+                     stride_col_y_bytes, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream);
+    return false;
+#endif
+}

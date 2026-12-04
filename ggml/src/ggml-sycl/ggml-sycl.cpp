@@ -9252,6 +9252,261 @@ static int ggml_sycl_try_fuse_bf16_mv_add2_softcap(ggml_backend_sycl_context & c
     return m.last_idx - i;
 }
 
+struct ggml_sycl_mmid_wsum_match {
+    ggml_tensor *                mmid = nullptr;
+    ggml_sycl_moe_weighted_sum_match wm;
+    int                          skip = 0;
+};
+
+static bool ggml_sycl_match_mul_mat_id_wsum(const ggml_cgraph * cgraph, int i, ggml_sycl_mmid_wsum_match & m) {
+    static const int fuse_wsum = ggml_sycl_get_env("GGML_SYCL_FUSE_MMID_WSUM", 1);
+    static const int moe_esimd = ggml_sycl_get_env("GGML_SYCL_MOE_ESIMD", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_wsum || !moe_esimd || !g_ggml_sycl_enable_esimd || i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * mmid = cgraph->nodes[i];
+    if (mmid->op != GGML_OP_MUL_MAT_ID || (mmid->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        mmid->src[0]->type != GGML_TYPE_Q8_0 || !ggml_sycl_mul_mat_id_should_use_mmvq(mmid) ||
+        ggml_node_get_use_count(cgraph, i) != 1) {
+        return false;
+    }
+    if (!ggml_sycl_match_moe_weighted_sum(cgraph, i + 1, m.wm)) {
+        return false;
+    }
+    if (m.wm.experts != mmid) {
+        return false;
+    }
+    if (m.wm.weights != nullptr && (m.wm.weights->type != GGML_TYPE_F32 || m.wm.weights->nb[0] != sizeof(float))) {
+        return false;
+    }
+    if (m.wm.dst->type != GGML_TYPE_F32 || m.wm.dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+    m.mmid = mmid;
+    m.skip = 1 + m.wm.skip;
+    return true;
+}
+
+static int ggml_sycl_try_fuse_mul_mat_id_wsum(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_sycl_mmid_wsum_match m;
+    if (!ggml_sycl_match_mul_mat_id_wsum(cgraph, i, m)) {
+        return 0;
+    }
+    const ggml_tensor * src0    = m.mmid->src[0];
+    const ggml_tensor * src1    = m.mmid->src[1];
+    const ggml_tensor * ids     = m.mmid->src[2];
+    const ggml_tensor * weights = m.wm.weights;
+    ggml_tensor *       dst     = m.wm.dst;
+
+    if (ggml_backend_buffer_is_sycl_split(src0->buffer)) {
+        return 0;
+    }
+    if (ggml_sycl_ranges_overlap(dst->data, ggml_nbytes(dst), src1->data, ggml_nbytes(src1)) ||
+        ggml_sycl_ranges_overlap(dst->data, ggml_nbytes(dst), ids->data, ggml_nbytes(ids)) ||
+        (weights && ggml_sycl_ranges_overlap(dst->data, ggml_nbytes(dst), weights->data, ggml_nbytes(weights)))) {
+        return 0;
+    }
+
+    opt_for_reorder_id(&ctx, src0);
+    const ggml_tensor_extra_gpu * src0_extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
+    if (!src0_extra || !src0_extra->optimized_feature.reorder) {
+        return 0;
+    }
+
+    const int64_t ne10           = src1->ne[0];
+    const int64_t ne11           = src1->ne[1];
+    const int     n_tokens       = (int) src1->ne[2];
+    const int     n_experts_used = (int) ids->ne[0];
+    const int     nrows          = (int) src0->ne[1];
+    const size_t  src1_f32_stride = (ne11 == 1) ? 0 : src1->nb[1];
+    const size_t  w_row_stride    = weights ? weights->nb[1] : 0;
+    const size_t  w_tok_stride    = (weights && weights->ne[2] > 1) ? weights->nb[2] : 0;
+    const ggml_sycl_scale_args scale = ggml_sycl_make_mul_mat_id_scale_args(m.mmid);
+
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2, " : fused mul_mat_id_q8_0 + moe_wsum");
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    if (!ggml_sycl_dequantize_mul_mat_vec_q8_0_id_wsum_reorder_esimd(
+            src0->data, (const float *) src1->data, (const int32_t *) ids->data,
+            weights ? (const float *) weights->data : nullptr, (float *) dst->data,
+            (int) ne10, nrows, n_experts_used, n_tokens,
+            src0->nb[2], ids->nb[1], w_row_stride, w_tok_stride,
+            dst->nb[1], src1_f32_stride, src1->nb[2], ctx.stream(), scale)) {
+        return 0;
+    }
+    return m.skip;
+}
+
+struct ggml_sycl_q8_hc_silu_match {
+    const ggml_tensor * w            = nullptr;
+    const ggml_tensor * act          = nullptr;
+    ggml_tensor *       mm           = nullptr;
+    ggml_tensor *       scale_node   = nullptr;
+    ggml_tensor *       silu_node    = nullptr;
+    int                 skip         = 0;
+    bool                has_view     = false;
+    int                 view_col_off = 0;
+    int                 view_ne0     = 0;
+    float               scale        = 1.0f;
+};
+
+static bool ggml_sycl_match_q8_0_hc_scale_silu(const ggml_cgraph * cgraph, int i, ggml_sycl_q8_hc_silu_match & m) {
+    static const int fuse_q8_hc = ggml_sycl_get_env("GGML_SYCL_FUSE_Q8_HC_SILU", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_q8_hc || !g_ggml_sycl_enable_esimd || i + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * mm         = cgraph->nodes[i + 0];
+    ggml_tensor * scale_node = cgraph->nodes[i + 1];
+    if (mm->op != GGML_OP_MUL_MAT || scale_node->op != GGML_OP_SCALE ||
+        scale_node->src[0] != mm || ggml_get_src_scale(mm, 0) != nullptr ||
+        ggml_get_op_params_f32(scale_node, 1) != 0.0f) {
+        return false;
+    }
+    const ggml_tensor * w   = mm->src[0];
+    const ggml_tensor * act = mm->src[1];
+    if (!w || !act || w->type != GGML_TYPE_Q8_0 || act->type != GGML_TYPE_F32 ||
+        mm->type != GGML_TYPE_F32 || scale_node->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (w->ne[2] != 1 || w->ne[3] != 1 || act->ne[2] != 1 || act->ne[3] != 1 ||
+        act->ne[0] != w->ne[0] || (w->ne[0] % QK8_0) != 0 ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(act) || !ggml_is_contiguous(scale_node)) {
+        return false;
+    }
+    if (act->ne[1] < 1 || act->ne[1] > g_ggml_sycl_xmx_max_cols) {
+        return false;
+    }
+
+    const float sc = ggml_get_op_params_f32(scale_node, 0);
+
+    // Case A: MUL_MAT -> SCALE -> VIEW -> SILU
+    if (i + 3 < cgraph->n_nodes &&
+        cgraph->nodes[i + 2]->op == GGML_OP_VIEW &&
+        cgraph->nodes[i + 3]->op == GGML_OP_UNARY &&
+        ggml_get_unary_op(cgraph->nodes[i + 3]) == GGML_UNARY_OP_SILU) {
+        const ggml_tensor * view_node = cgraph->nodes[i + 2];
+        ggml_tensor *       silu_node = cgraph->nodes[i + 3];
+        if (view_node->view_src == scale_node && silu_node->src[0] == view_node &&
+            silu_node->type == GGML_TYPE_F32 && ggml_is_contiguous(silu_node) &&
+            view_node->ne[2] == 1 && view_node->ne[3] == 1 &&
+            view_node->ne[1] == scale_node->ne[1] &&
+            view_node->nb[0] == sizeof(float) && view_node->nb[1] == scale_node->nb[1] &&
+            (view_node->view_offs % sizeof(float)) == 0 &&
+            silu_node->ne[0] == view_node->ne[0] && silu_node->ne[1] == view_node->ne[1] &&
+            silu_node->ne[2] == 1 && silu_node->ne[3] == 1) {
+            const int col_off = (int) (view_node->view_offs / sizeof(float));
+            if (col_off >= 0 && col_off + view_node->ne[0] <= scale_node->ne[0] &&
+                ggml_can_fuse_subgraph(cgraph, i,
+                    { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY },
+                    { i + 1, i + 3 })) {
+                m.w            = w;
+                m.act          = act;
+                m.mm           = mm;
+                m.scale_node   = scale_node;
+                m.silu_node    = silu_node;
+                m.skip         = 3;
+                m.has_view     = true;
+                m.view_col_off = col_off;
+                m.view_ne0     = (int) view_node->ne[0];
+                m.scale        = sc;
+                return true;
+            }
+        }
+    }
+
+    // Case B: MUL_MAT -> SCALE -> SILU (no intermediate scale output needed)
+    if (cgraph->nodes[i + 2]->op == GGML_OP_UNARY &&
+        ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU) {
+        ggml_tensor * silu_node = cgraph->nodes[i + 2];
+        if (silu_node->src[0] == scale_node && silu_node->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(silu_node) && ggml_are_same_shape(silu_node, scale_node) &&
+            ggml_can_fuse_subgraph(cgraph, i,
+                { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY },
+                { i + 2 })) {
+            m.w            = w;
+            m.act          = act;
+            m.mm           = mm;
+            m.scale_node   = scale_node;
+            m.silu_node    = silu_node;
+            m.skip         = 2;
+            m.has_view     = false;
+            m.view_col_off = 0;
+            m.view_ne0     = (int) scale_node->ne[0];
+            m.scale        = sc;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int ggml_sycl_try_fuse_q8_0_hc_scale_silu(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_sycl_q8_hc_silu_match m;
+    if (!ggml_sycl_match_q8_0_hc_scale_silu(cgraph, i, m)) {
+        return 0;
+    }
+    if (ggml_backend_buffer_is_sycl_split(m.w->buffer)) {
+        return 0;
+    }
+    if (m.has_view &&
+        (ggml_sycl_ranges_overlap(m.scale_node->data, ggml_nbytes(m.scale_node), m.silu_node->data, ggml_nbytes(m.silu_node)) ||
+         ggml_sycl_ranges_overlap(m.scale_node->data, ggml_nbytes(m.scale_node), m.act->data, ggml_nbytes(m.act)))) {
+        return 0;
+    }
+    if (ggml_sycl_ranges_overlap(m.silu_node->data, ggml_nbytes(m.silu_node), m.act->data, ggml_nbytes(m.act))) {
+        return 0;
+    }
+
+    const int64_t ne00 = m.w->ne[0];
+    const int64_t ne01 = m.w->ne[1];
+    const int64_t ne11 = m.act->ne[1];
+
+    if (ne11 == 1) {
+        opt_for_reorder(&ctx, m.w, m.act, m.mm, mul_mat_algo::DMMV);
+        const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(m.w->extra);
+        if (!extra || !extra->optimized_feature.reorder) {
+            return 0;
+        }
+        scope_op_debug_print scope_dbg_print(__func__, m.silu_node, /*num_src=*/2, " : fused q8_0_hc_scale_silu (ESIMD)");
+        SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+        if (!ggml_sycl_dequantize_mul_mat_vec_q8_0_hc_scale_silu_reorder_esimd(
+                m.w->data, (const float *) m.act->data,
+                m.has_view ? (float *) m.scale_node->data : nullptr,
+                (float *) m.silu_node->data,
+                (int) ne00, (int) ne01, m.view_col_off, m.view_ne0, m.scale, m.has_view, ctx.stream())) {
+            return 0;
+        }
+        return m.skip;
+    }
+
+    // Multi-column T=2..XMX_MAX_COLS via Q8_0 XMX DPAS + fused scale/SiLU epilogue
+    if (ne00 < 4 * QK_K || (ne00 % QK_K) != 0) {
+        return 0;
+    }
+    opt_for_reorder(&ctx, m.w, m.act, m.mm, mul_mat_algo::MMVQ);
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(m.w->extra);
+    if (!extra || !extra->optimized_feature.reorder) {
+        return 0;
+    }
+    const queue_ptr stream           = ctx.stream();
+    const int       src1_padded_cols = GGML_PAD((int) ne00, MATRIX_ROW_PADDING);
+    const int       stride_y_bytes   = src1_padded_cols * (int) sizeof(block_q8_1) / QK8_1;
+    ggml_sycl_pool_alloc<char> src1_q8_alloc;
+    char * src1_ddq = ggml_sycl_get_or_quantize_q8_1<quantize_and_reorder_q8_1_soa>(
+        ctx, (const float *) m.act->data, ggml_nbytes(m.act), ne00, ne11, src1_padded_cols,
+        src1_q8_alloc, stream, m.mm);
+    scope_op_debug_print scope_dbg_print(__func__, m.silu_node, /*num_src=*/2, " : fused q8_0_hc_scale_silu (XMX)");
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    if (!ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_xmx(
+            ctx.device, m.w->data, src1_ddq,
+            m.has_view ? (float *) m.scale_node->data : nullptr,
+            (float *) m.silu_node->data,
+            (int) ne00, (int) ne01, (int) ne11, stride_y_bytes,
+            (int) m.scale_node->ne[0], (int) m.silu_node->ne[0],
+            m.scale, m.view_col_off, m.view_ne0, m.has_view, stream)) {
+        return 0;
+    }
+    return m.skip;
+}
+
 struct ggml_sycl_gated_shexp_match {
     const ggml_tensor * w     = nullptr;
     const ggml_tensor * cur   = nullptr;
@@ -9865,6 +10120,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
 
         if (node->op == GGML_OP_MUL_MAT) {
+            const int q8_hc_skip = ggml_sycl_try_fuse_q8_0_hc_scale_silu(*sycl_ctx, cgraph, i);
+            if (q8_hc_skip > 0) {
+                i += q8_hc_skip;
+                continue;
+            }
             const int shexp_skip = ggml_sycl_try_fuse_gated_shexp_add(*sycl_ctx, cgraph, i);
             if (shexp_skip > 0) {
                 i += shexp_skip;
@@ -9887,6 +10147,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
 
         if (node->op == GGML_OP_MUL_MAT_ID) {
+            const int wsum_skip = ggml_sycl_try_fuse_mul_mat_id_wsum(*sycl_ctx, cgraph, i);
+            if (wsum_skip > 0) {
+                i += wsum_skip;
+                continue;
+            }
             if (ggml_sycl_mul_mat_id_split_glu_fused(*sycl_ctx, cgraph, i)) {
                 i += 3;
                 continue;
@@ -10424,7 +10689,28 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 continue;
             }
         }
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
+            ggml_sycl_mmid_wsum_match wm2;
+            if (ggml_sycl_match_mul_mat_id_wsum(cgraph, i, wm2)) {
+                add_compute_dep(wm2.mmid->src[0], wm2.wm.dst);
+                add_compute_dep(wm2.mmid->src[1], wm2.wm.dst);
+                add_compute_dep(wm2.mmid->src[2], wm2.wm.dst);
+                add_compute_dep(wm2.wm.weights, wm2.wm.dst);
+                i += wm2.skip;
+                continue;
+            }
+        }
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
+            ggml_sycl_q8_hc_silu_match qhm;
+            if (ggml_sycl_match_q8_0_hc_scale_silu(cgraph, i, qhm)) {
+                add_compute_dep(qhm.w, qhm.silu_node);
+                add_compute_dep(qhm.act, qhm.silu_node);
+                if (qhm.has_view) {
+                    add_compute_dep(qhm.scale_node, qhm.silu_node);
+                }
+                i += qhm.skip;
+                continue;
+            }
             ggml_sycl_gated_shexp_match sm;
             if (ggml_sycl_match_gated_shexp_add(cgraph, i, sm)) {
                 add_compute_dep(sm.w, sm.out);

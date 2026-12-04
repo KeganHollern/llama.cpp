@@ -24,6 +24,20 @@ bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_reorder_esimd(
     size_t src1_row_stride, size_t src1_token_stride,
     dpct::queue_ptr stream, ggml_sycl_scale_args scale = {});
 
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_wsum_reorder_esimd(
+    const void * vx_base, const float * y_base, const int32_t * ids_dev,
+    const float * weights_base, float * dst_base,
+    int ncols, int nrows, int n_experts_used, int n_tokens,
+    size_t expert_weight_stride, size_t ids_token_stride,
+    size_t weights_row_stride, size_t weights_token_stride,
+    size_t dst_token_stride, size_t src1_row_stride, size_t src1_token_stride,
+    dpct::queue_ptr stream, ggml_sycl_scale_args scale = {});
+
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_hc_scale_silu_reorder_esimd(
+    const void * vx, const float * y, float * scale_dst, float * silu_dst,
+    int ncols, int nrows, int view_col_off, int view_ne0, float scale, bool write_scale,
+    dpct::queue_ptr stream);
+
 bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_glu_reorder_esimd(
     enum ggml_glu_op glu_op, const void * vgate_base, const void * vup_base,
     const float * y_base, const int32_t * ids_dev, float * dst_base,
