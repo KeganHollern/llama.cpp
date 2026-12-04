@@ -154,6 +154,14 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // checked iteration), so n_kv no longer needs to be a multiple of FATTN_KQ_STRIDE.
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f;
 
+    // For quantized KV caches (Q8_0/Q4_0) on Xe2, prefer direct DPAS ahead of oneDNN/MKL so
+    // prefill skips the full-KV F16 dequantization copy (2 GiB/context at 1M) and keeps exact
+    // mask-tile skipping on sparse attention.
+    if ((K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) && V->type == K->type &&
+        ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
+        return BEST_FATTN_KERNEL_DPAS;
+    }
+
     // XMX-accelerated path: oneDNN SDPA (native F16 and dequant+non-F16).
     // ONEDNN requires min 32 query tokens — short-circuit decode to avoid
     // calling _supported() on every decode FA call.
@@ -505,7 +513,11 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
     return extra;
 }
 
-size_t ggml_sycl_flash_attn_ext_get_alloc_size(const ggml_tensor * dst) {
+size_t ggml_sycl_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
+    // DPAS reads F16/Q8_0/Q4_0 KV caches directly without F16 staging copies in dst's extra tail.
+    if (device >= 0 && ggml_sycl_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_DPAS) {
+        return ggml_nbytes(dst);
+    }
     const ggml_sycl_fattn_extra extra = ggml_sycl_fattn_get_extra(dst);
     return (size_t) (extra.end - (uintptr_t) dst->data);
 }
