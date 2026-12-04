@@ -264,6 +264,7 @@ static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ3_XXS:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
             return true;
@@ -280,7 +281,7 @@ static inline bool ggml_sycl_xmx_supports_arch(gpu_arch arch) {
 
 // fewest columns for which the XMX kernel is faster than the other kernels
 static inline int ggml_sycl_xmx_min_cols(ggml_type type) {
-    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 1 : 2;
+    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 1 : 2;
 }
 
 static int g_all_sycl_device_count = -1;
