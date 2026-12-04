@@ -1,10 +1,40 @@
 #include "ggml-impl.h"
 #include "dsv4-hc.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <type_traits>
 
 static constexpr int DSV4_HC = 4;
+
+static int hc_fusion_mask() {
+    static const int fuse_hc = ggml_sycl_get_env("GGML_SYCL_FUSE_HC", 7);
+    if (!g_ggml_sycl_enable_fusion) return 0;
+    return fuse_hc;
+}
+static bool hc_fusion_enabled() { return hc_fusion_mask() != 0; }
+
+static size_t hc_tensor_span_bytes(const ggml_tensor * t) {
+    size_t max_off = 0;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (t->ne[d] > 1) {
+            max_off += (size_t) (t->ne[d] - 1) * t->nb[d];
+        }
+    }
+    return max_off + ggml_type_size(t->type);
+}
+
+static bool hc_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b) {
+    if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + hc_tensor_span_bytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + hc_tensor_span_bytes(b);
+    return a0 < b1 && b0 < a1;
+}
 
 // tunable: one work-item per (embedding element, token)
 static constexpr int dsv4_hc_pre_block_size = 256;
@@ -20,6 +50,59 @@ static void dsv4_hc_pre_f32_sycl(
         int64_t sd0, int64_t sd1,
         float scale,
         queue_ptr stream) {
+    const bool vec4_ok =
+        (n_embd % 4 == 0) &&
+        (sx0 == 1) && (sd0 == 1) &&
+        (sx1 % 4 == 0) && (sx2 % 4 == 0) && (sd1 % 4 == 0) &&
+        ((uintptr_t) x % 16 == 0) && ((uintptr_t) dst % 16 == 0) &&
+        (!gated || ((sw0 == 1) && (sw1 % 4 == 0) && (sw2 % 4 == 0) && ((uintptr_t) weights % 16 == 0)));
+
+    if (vec4_ok) {
+        const int64_t n4    = n_embd / 4;
+        const int64_t nr4   = n4 * n_tokens;
+        const int64_t sx1_4 = sx1 / 4;
+        const int64_t sx2_4 = sx2 / 4;
+        const int64_t sw1_4 = sw1 / 4;
+        const int64_t sw2_4 = sw2 / 4;
+        const int64_t sd1_4 = sd1 / 4;
+        const int64_t num_blocks = (nr4 + dsv4_hc_pre_block_size - 1) / dsv4_hc_pre_block_size;
+
+        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+        const sycl::float4 * w4 = reinterpret_cast<const sycl::float4 *>(weights);
+        sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
+
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(num_blocks * dsv4_hc_pre_block_size),
+                              sycl::range<1>(dsv4_hc_pre_block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t ir = item.get_global_id(0);
+                if (ir >= nr4) {
+                    return;
+                }
+                const int64_t i4 = ir % n4;
+                const int64_t it = ir / n4;
+
+                sycl::float4 sum(0.0f);
+                for (int64_t ih = 0; ih < hc; ++ih) {
+                    const sycl::float4 xv = x4[i4 + ih * sx1_4 + it * sx2_4];
+                    if constexpr (gated) {
+                        const sycl::float4 gv = w4[i4 + ih * sw1_4 + it * sw2_4];
+                        const sycl::float4 wv(
+                            1.0f / (1.0f + sycl::exp(-gv.x())),
+                            1.0f / (1.0f + sycl::exp(-gv.y())),
+                            1.0f / (1.0f + sycl::exp(-gv.z())),
+                            1.0f / (1.0f + sycl::exp(-gv.w())));
+                        sum += xv * wv;
+                    } else {
+                        const float wv = weights[ih * sw0 + it * sw1];
+                        sum += xv * wv;
+                    }
+                }
+                d4[i4 + it * sd1_4] = sum * scale;
+            });
+        return;
+    }
+
     const int64_t nr = n_embd * n_tokens;
     const int64_t num_blocks = (nr + dsv4_hc_pre_block_size - 1) / dsv4_hc_pre_block_size;
 
@@ -157,7 +240,8 @@ static constexpr int dsv4_hc_post_block_size = 256;
 
 // comb == nullptr is identity mixing: each destination stream keeps its own residual
 // instead of summing across the streams.
-template <bool has_comb>
+// gated_post == true applies scale_out * sigmoid(scale_in * post) on the fly.
+template <bool has_comb, bool gated_post>
 static void dsv4_hc_post_f32_sycl(
         const float * x, const float * residual, const float * post, const float * comb, float * dst,
         int64_t n_embd, int64_t hc, int64_t n_tokens,
@@ -166,7 +250,72 @@ static void dsv4_hc_post_f32_sycl(
         int64_t sp0, int64_t sp1,
         int64_t sc0, int64_t sc1, int64_t sc2,
         int64_t sd0, int64_t sd1, int64_t sd2,
+        float scale_in, float scale_out,
         queue_ptr stream) {
+    const bool vec4_ok =
+        (n_embd % 4 == 0) && (hc <= 8) &&
+        (sx0 == 1) && (sr0 == 1) && (sd0 == 1) &&
+        (sx1 % 4 == 0) && (sr1 % 4 == 0) && (sr2 % 4 == 0) &&
+        (sd1 % 4 == 0) && (sd2 % 4 == 0) &&
+        ((uintptr_t) x % 16 == 0) && ((uintptr_t) residual % 16 == 0) && ((uintptr_t) dst % 16 == 0);
+
+    if (vec4_ok) {
+        const int64_t n4    = n_embd / 4;
+        const int64_t nr4   = n4 * n_tokens;
+        const int64_t sx1_4 = sx1 / 4;
+        const int64_t sr1_4 = sr1 / 4;
+        const int64_t sr2_4 = sr2 / 4;
+        const int64_t sd1_4 = sd1 / 4;
+        const int64_t sd2_4 = sd2 / 4;
+        const int64_t num_blocks = (nr4 + dsv4_hc_post_block_size - 1) / dsv4_hc_post_block_size;
+
+        const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+        const sycl::float4 * r4 = reinterpret_cast<const sycl::float4 *>(residual);
+        sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
+
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(num_blocks * dsv4_hc_post_block_size),
+                              sycl::range<1>(dsv4_hc_post_block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t ir = item.get_global_id(0);
+                if (ir >= nr4) {
+                    return;
+                }
+                const int64_t i4 = ir % n4;
+                const int64_t it = ir / n4;
+
+                // Read x once and reuse across all hc destination streams.
+                const sycl::float4 xv = x4[i4 + it * sx1_4];
+                if constexpr (has_comb) {
+                    sycl::float4 rv[8];
+                    for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                        rv[isrc] = r4[i4 + isrc * sr1_4 + it * sr2_4];
+                    }
+                    for (int64_t idst = 0; idst < hc; ++idst) {
+                        float pv = post[idst * sp0 + it * sp1];
+                        if constexpr (gated_post) {
+                            pv = scale_out / (1.0f + sycl::exp(-(pv * scale_in)));
+                        }
+                        sycl::float4 sum = xv * pv;
+                        for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                            sum += rv[isrc] * comb[idst * sc0 + isrc * sc1 + it * sc2];
+                        }
+                        d4[i4 + idst * sd1_4 + it * sd2_4] = sum;
+                    }
+                } else {
+                    for (int64_t idst = 0; idst < hc; ++idst) {
+                        float pv = post[idst * sp0 + it * sp1];
+                        if constexpr (gated_post) {
+                            pv = scale_out / (1.0f + sycl::exp(-(pv * scale_in)));
+                        }
+                        const sycl::float4 rv = r4[i4 + idst * sr1_4 + it * sr2_4];
+                        d4[i4 + idst * sd1_4 + it * sd2_4] = xv * pv + rv;
+                    }
+                }
+            });
+        return;
+    }
+
     const int64_t nr = n_embd * hc * n_tokens;
     const int64_t block_size = dsv4_hc_post_block_size;
     const int64_t num_blocks = (nr + block_size - 1) / block_size;
@@ -183,7 +332,11 @@ static void dsv4_hc_post_f32_sycl(
             const int64_t idst = (ir / n_embd) % hc;
             const int64_t it   = ir / (n_embd * hc);
 
-            float sum = x[i0*sx0 + it*sx1] * post[idst*sp0 + it*sp1];
+            float pv = post[idst*sp0 + it*sp1];
+            if constexpr (gated_post) {
+                pv = scale_out / (1.0f + sycl::exp(-(pv * scale_in)));
+            }
+            float sum = x[i0*sx0 + it*sx1] * pv;
             if constexpr (has_comb) {
                 for (int64_t isrc = 0; isrc < hc; ++isrc) {
                     sum += residual[i0*sr0 + isrc*sr1 + it*sr2] * comb[idst*sc0 + isrc*sc1 + it*sc2];
@@ -193,6 +346,129 @@ static void dsv4_hc_post_f32_sycl(
             }
 
             dst[i0*sd0 + idst*sd1 + it*sd2] = sum;
+        });
+}
+
+// Fused [SCALE(scale_in) ->] SIGMOID -> SCALE(scale_out) -> DSV4_HC_POST(identity) -> RMS_NORM -> MUL(w_norm).
+// One work-group per (ih, it) row of n_embd elements; holds at most 2 float4s per work-item in registers
+// and writes both hc_dst (residual stream) and norm_dst (normed * w_norm) without re-reading hc_dst.
+static void dsv4_hc_post_gate_rms_norm_mul_f32_sycl(
+        const float * x, const float * residual, const float * post, const float * w_norm,
+        float * hc_dst, float * norm_dst,
+        int n_embd, int hc, int n_tokens, int w_nrows,
+        int64_t sx1, int64_t sr1, int64_t sr2,
+        int64_t sp0, int64_t sp1,
+        int64_t sw1,
+        int64_t sh1, int64_t sh2,
+        int64_t sd1, int64_t sd2,
+        float scale_in, float scale_out, float eps,
+        int wg, queue_ptr stream) {
+    const int n4 = n_embd / 4;
+    const int nwarps = wg / WARP_SIZE;
+    const sycl::range<3> global_dims(1, (size_t) n_tokens, (size_t) hc);
+    const sycl::range<3> block_dims(1, 1, (size_t) wg);
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(nwarps), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<3>(global_dims * block_dims, block_dims),
+            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const int it  = (int) item_ct1.get_group(1);
+                const int ih  = (int) item_ct1.get_group(2);
+                const int tid = (int) item_ct1.get_local_id(2);
+
+                const float p_raw = post[(size_t) ih * sp0 + (size_t) it * sp1];
+                const float pw    = scale_out / (1.0f + sycl::exp(-(p_raw * scale_in)));
+
+                const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x + (size_t) it * sx1);
+                const sycl::float4 * r4 = reinterpret_cast<const sycl::float4 *>(residual + (size_t) ih * sr1 + (size_t) it * sr2);
+
+                sycl::float4 v[2];
+                float tmp = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int i = tid + k * wg;
+                    if (i < n4) {
+                        const sycl::float4 r = x4[i] * pw + r4[i];
+                        v[k] = r;
+                        tmp += sycl::dot(r, r);
+                    }
+                }
+
+                tmp = warp_reduce_sum(tmp, item_ct1);
+                if (wg > WARP_SIZE) {
+                    const auto sub_group = item_ct1.get_sub_group();
+                    if (sub_group.get_local_linear_id() == 0) {
+                        s_sum[sub_group.get_group_linear_id()] = tmp;
+                    }
+                    item_ct1.barrier(sycl::access::fence_space::local_space);
+                    const size_t nreduce = ceil_div((size_t) nwarps, (size_t) WARP_SIZE);
+                    tmp = 0.0f;
+                    for (size_t i = 0; i < nreduce; ++i) {
+                        const size_t idx = sub_group.get_local_linear_id() + i * WARP_SIZE;
+                        if (idx < (size_t) nwarps) {
+                            tmp += s_sum[idx];
+                        }
+                    }
+                    tmp = warp_reduce_sum(tmp, item_ct1);
+                }
+
+                const float inv_rms = sycl::rsqrt(tmp / (float) n_embd + eps);
+
+                sycl::float4 *       h4 = reinterpret_cast<sycl::float4 *>(hc_dst   + (size_t) ih * sh1 + (size_t) it * sh2);
+                sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(norm_dst + (size_t) ih * sd1 + (size_t) it * sd2);
+                const sycl::float4 * w4 = reinterpret_cast<const sycl::float4 *>(w_norm + (size_t) (ih % w_nrows) * sw1);
+
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    const int i = tid + k * wg;
+                    if (i < n4) {
+                        h4[i] = v[k];
+                        d4[i] = (inv_rms * v[k]) * w4[i];
+                    }
+                }
+            });
+    });
+}
+
+// Fused SCALE(scale) [+ VIEW(col_off, view_ne0)] + SILU.
+static void hc_scale_view_silu_f32_sycl(
+        const float * src, float * scale_dst, float * silu_dst,
+        int64_t ne0, int64_t ne1, int64_t view_col_off, int64_t view_ne0,
+        float scale, bool write_scale, queue_ptr stream) {
+    const int64_t total = ne0 * ne1;
+    constexpr int64_t block_size = 256;
+    const int64_t num_blocks = (total + block_size - 1) / block_size;
+
+    if (!write_scale) {
+        // Direct SCALE -> SILU (no intermediate write needed)
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(num_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t idx = item.get_global_id(0);
+                if (idx >= total) {
+                    return;
+                }
+                const float v = src[idx] * scale;
+                silu_dst[idx] = v / (1.0f + sycl::exp(-v));
+            });
+        return;
+    }
+
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(num_blocks * block_size), sycl::range<1>(block_size)),
+        [=](sycl::nd_item<1> item) {
+            const int64_t idx = item.get_global_id(0);
+            if (idx >= total) {
+                return;
+            }
+            const int64_t col = idx % ne0;
+            const int64_t row = idx / ne0;
+            const float v = src[idx] * scale;
+            scale_dst[idx] = v;
+            if (col >= view_col_off && col < view_col_off + view_ne0) {
+                silu_dst[(col - view_col_off) + row * view_ne0] = v / (1.0f + sycl::exp(-v));
+            }
         });
 }
 
@@ -318,7 +594,7 @@ void ggml_sycl_op_dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * ds
     queue_ptr stream = ctx.stream();
 
     const auto launch = [&](auto has_comb) {
-        dsv4_hc_post_f32_sycl<decltype(has_comb)::value>(
+        dsv4_hc_post_f32_sycl<decltype(has_comb)::value, false>(
             (const float *) x->data, (const float *) residual->data,
             (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float *) dst->data,
             n_embd, hc, n_tokens,
@@ -327,12 +603,453 @@ void ggml_sycl_op_dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * ds
             nbp0 / sizeof(float), nbp1 / sizeof(float),
             nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
-            stream);
+            1.0f, 1.0f, stream);
     };
 
     if (comb) {
         launch(std::true_type{});
     } else {
         launch(std::false_type{});
+    }
+}
+
+struct hc_post_match {
+    int                 skip      = 0;
+    bool                with_norm = false;
+    const ggml_tensor * post_in   = nullptr;
+    ggml_tensor *       hc_post   = nullptr;
+    ggml_tensor *       rms_norm  = nullptr;
+    ggml_tensor *       mul       = nullptr;
+    const ggml_tensor * w_norm    = nullptr;
+    float               scale_in  = 1.0f;
+    float               scale_out = 1.0f;
+    float               eps       = 0.0f;
+};
+
+static bool match_hc_post_shape(const ggml_cgraph * cgraph, int node_idx, hc_post_match & m) {
+    m = {};
+    if ((hc_fusion_mask() & 3) == 0) {
+        return false;
+    }
+
+    const ggml_tensor * n0 = cgraph->nodes[node_idx];
+    const bool has_scale_in = (n0->op == GGML_OP_SCALE);
+    const int  off          = has_scale_in ? 1 : 0;
+
+    if (node_idx + off + 2 >= cgraph->n_nodes) {
+        return false;
+    }
+
+    const ggml_tensor * scale_in_node  = has_scale_in ? cgraph->nodes[node_idx] : nullptr;
+    const ggml_tensor * sigmoid_node   = cgraph->nodes[node_idx + off];
+    const ggml_tensor * scale_out_node = cgraph->nodes[node_idx + off + 1];
+    ggml_tensor *       hc_post_node   = cgraph->nodes[node_idx + off + 2];
+
+    if (sigmoid_node->op != GGML_OP_UNARY || ggml_get_unary_op(sigmoid_node) != GGML_UNARY_OP_SIGMOID ||
+        scale_out_node->op != GGML_OP_SCALE || hc_post_node->op != GGML_OP_DSV4_HC_POST) {
+        return false;
+    }
+
+    if (has_scale_in) {
+        if (ggml_get_op_params_f32(scale_in_node, 1) != 0.0f ||
+            scale_in_node->src[0]->type != GGML_TYPE_F32 ||
+            scale_in_node->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(scale_in_node->src[0], scale_out_node)) {
+            return false;
+        }
+        if (sigmoid_node->src[0] != scale_in_node) {
+            return false;
+        }
+    }
+
+    if (ggml_get_op_params_f32(scale_out_node, 1) != 0.0f ||
+        sigmoid_node->src[0]->type != GGML_TYPE_F32 ||
+        scale_out_node->type != GGML_TYPE_F32 ||
+        scale_out_node->src[0] != sigmoid_node ||
+        hc_post_node->src[2] != scale_out_node ||
+        !ggml_are_same_shape(sigmoid_node->src[0], scale_out_node)) {
+        return false;
+    }
+
+    const ggml_tensor * post_in  = has_scale_in ? scale_in_node->src[0] : sigmoid_node->src[0];
+    const ggml_tensor * x        = hc_post_node->src[0];
+    const ggml_tensor * residual = hc_post_node->src[1];
+    const ggml_tensor * comb     = hc_post_node->src[3];
+
+    if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 ||
+        post_in->type != GGML_TYPE_F32 || hc_post_node->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (comb != nullptr && comb->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (post_in->nb[0] % sizeof(float) != 0 || post_in->nb[1] % sizeof(float) != 0) {
+        return false;
+    }
+
+    const float scale_in  = has_scale_in ? ggml_get_op_params_f32(scale_in_node, 0) : 1.0f;
+    const float scale_out = ggml_get_op_params_f32(scale_out_node, 0);
+
+    // Try extended fusion with trailing RMS_NORM + MUL (identity comb only)
+    if ((hc_fusion_mask() & 2) && comb == nullptr && node_idx + off + 4 < cgraph->n_nodes) {
+        ggml_tensor * rms_node = cgraph->nodes[node_idx + off + 3];
+        ggml_tensor * mul_node = cgraph->nodes[node_idx + off + 4];
+        if (rms_node->op == GGML_OP_RMS_NORM && mul_node->op == GGML_OP_MUL &&
+            rms_node->src[0] == hc_post_node &&
+            (mul_node->src[0] == rms_node || mul_node->src[1] == rms_node)) {
+            const ggml_tensor * w_norm = (mul_node->src[0] == rms_node) ? mul_node->src[1] : mul_node->src[0];
+            float eps = 0.0f;
+            std::memcpy(&eps, rms_node->op_params, sizeof(float));
+
+            const int64_t n_embd   = x->ne[0];
+            const int64_t hc       = residual->ne[1];
+            const int64_t n_tokens = x->ne[1];
+
+            const bool shapes_ok =
+                (eps >= 0.0f) &&
+                (rms_node->type == GGML_TYPE_F32) &&
+                (mul_node->type == GGML_TYPE_F32) &&
+                (w_norm->type == GGML_TYPE_F32) &&
+                (hc_post_node->ne[0] == n_embd && hc_post_node->ne[1] == hc &&
+                 hc_post_node->ne[2] == n_tokens && hc_post_node->ne[3] == 1) &&
+                ggml_are_same_shape(hc_post_node, mul_node) &&
+                (w_norm->ne[0] == n_embd && (w_norm->ne[1] == hc || w_norm->ne[1] == 1) &&
+                 w_norm->ne[2] == 1 && w_norm->ne[3] == 1) &&
+                (n_embd % 4 == 0 && n_embd >= 4 * WARP_SIZE) &&
+                ggml_is_contiguous(x) && ggml_is_contiguous(residual) &&
+                ggml_is_contiguous(hc_post_node) && ggml_is_contiguous(mul_node) &&
+                ggml_is_contiguous(w_norm);
+
+            if (shapes_ok) {
+                const bool sub_ok = has_scale_in
+                    ? ggml_can_fuse_subgraph(cgraph, node_idx,
+                          { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL },
+                          { node_idx + 3, node_idx + 5 })
+                    : ggml_can_fuse_subgraph(cgraph, node_idx,
+                          { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL },
+                          { node_idx + 2, node_idx + 4 });
+                if (sub_ok) {
+                    m.skip      = off + 4;
+                    m.with_norm = true;
+                    m.post_in   = post_in;
+                    m.hc_post   = hc_post_node;
+                    m.rms_norm  = rms_node;
+                    m.mul       = mul_node;
+                    m.w_norm    = w_norm;
+                    m.scale_in  = scale_in;
+                    m.scale_out = scale_out;
+                    m.eps       = eps;
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Fallback: [SCALE] -> SIGMOID -> SCALE -> DSV4_HC_POST
+    const bool sub_ok = has_scale_in
+        ? ggml_can_fuse_subgraph(cgraph, node_idx,
+              { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST },
+              { node_idx + 3 })
+        : ggml_can_fuse_subgraph(cgraph, node_idx,
+              { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST },
+              { node_idx + 2 });
+    if (!sub_ok) {
+        return false;
+    }
+
+    m.skip      = off + 2;
+    m.with_norm = false;
+    m.post_in   = post_in;
+    m.hc_post   = hc_post_node;
+    m.scale_in  = scale_in;
+    m.scale_out = scale_out;
+    return true;
+}
+
+int ggml_sycl_try_fuse_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+    hc_post_match m;
+    if (!match_hc_post_shape(cgraph, node_idx, m)) {
+        return 0;
+    }
+
+    const ggml_tensor * x        = m.hc_post->src[0];
+    const ggml_tensor * residual = m.hc_post->src[1];
+    const ggml_tensor * comb     = m.hc_post->src[3];
+    const ggml_tensor * post_in  = m.post_in;
+
+    // Runtime aliasing safety for the 5/6-op path (cross-WG reads of x/post_in must not be clobbered)
+    if (m.with_norm) {
+        const int64_t n4     = x->ne[0] / 4;
+        const int     dev_wg = ggml_sycl_info().max_work_group_sizes[ctx.device];
+        const int     max_wg = (n4 <= 1024) ? std::min(512, dev_wg) : dev_wg;
+        int wg = WARP_SIZE;
+        while (wg * 2 <= max_wg && 2 * wg < n4) {
+            wg *= 2;
+        }
+
+        const bool ptrs_ok =
+            (n4 <= 2 * wg) &&
+            ((uintptr_t) x->data % 16 == 0) &&
+            ((uintptr_t) residual->data % 16 == 0) &&
+            ((uintptr_t) m.w_norm->data % 16 == 0) &&
+            ((uintptr_t) m.hc_post->data % 16 == 0) &&
+            ((uintptr_t) m.mul->data % 16 == 0);
+
+        const bool alias_bad =
+            hc_tensors_overlap(m.hc_post, x) ||
+            hc_tensors_overlap(m.hc_post, post_in) ||
+            hc_tensors_overlap(m.hc_post, m.w_norm) ||
+            hc_tensors_overlap(m.hc_post, m.mul) ||
+            (hc_tensors_overlap(m.hc_post, residual) && m.hc_post->data != residual->data) ||
+            hc_tensors_overlap(m.mul, x) ||
+            hc_tensors_overlap(m.mul, post_in) ||
+            hc_tensors_overlap(m.mul, m.w_norm) ||
+            (hc_tensors_overlap(m.mul, residual) && m.mul->data != residual->data);
+
+        if (ptrs_ok && !alias_bad) {
+            scope_op_debug_print scope_dbg_print(__func__, m.mul, /*num_src=*/2, " : fused hc_post_gate + rms_norm + mul");
+            SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+            dsv4_hc_post_gate_rms_norm_mul_f32_sycl(
+                (const float *) x->data,
+                (const float *) residual->data,
+                (const float *) post_in->data,
+                (const float *) m.w_norm->data,
+                (float *) m.hc_post->data,
+                (float *) m.mul->data,
+                (int) x->ne[0], (int) residual->ne[1], (int) x->ne[1], (int) m.w_norm->ne[1],
+                x->nb[1] / sizeof(float),
+                residual->nb[1] / sizeof(float), residual->nb[2] / sizeof(float),
+                post_in->nb[0] / sizeof(float), post_in->nb[1] / sizeof(float),
+                m.w_norm->nb[1] / sizeof(float),
+                m.hc_post->nb[1] / sizeof(float), m.hc_post->nb[2] / sizeof(float),
+                m.mul->nb[1] / sizeof(float), m.mul->nb[2] / sizeof(float),
+                m.scale_in, m.scale_out, m.eps,
+                wg, ctx.stream());
+            return m.skip;
+        }
+        // Downgrade cleanly to the 3/4-op hc_post_gate path (skip drops by 2)
+        m.with_norm = false;
+        m.skip -= 2;
+    }
+
+    // Aliasing check for 3/4-op hc_post_gate: hc_post must not clobber post_in or x
+    if (hc_tensors_overlap(m.hc_post, post_in) || hc_tensors_overlap(m.hc_post, x) ||
+        (comb != nullptr && hc_tensors_overlap(m.hc_post, comb)) ||
+        (hc_tensors_overlap(m.hc_post, residual) && (comb != nullptr || m.hc_post->data != residual->data))) {
+        return 0;
+    }
+
+    scope_op_debug_print scope_dbg_print(__func__, m.hc_post, /*num_src=*/4, " : fused hc_post_gate");
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    GGML_TENSOR_LOCALS(size_t, nbx, x,         nb);
+    GGML_TENSOR_LOCALS(size_t, nbr, residual,  nb);
+    GGML_TENSOR_LOCALS(size_t, nbp, post_in,   nb);
+    GGML_TENSOR_LOCALS(size_t, nbd, m.hc_post, nb);
+
+    size_t nbc0 = 0, nbc1 = 0, nbc2 = 0;
+    if (comb) {
+        nbc0 = comb->nb[0];
+        nbc1 = comb->nb[1];
+        nbc2 = comb->nb[2];
+    }
+
+    const auto launch = [&](auto has_comb_t) {
+        dsv4_hc_post_f32_sycl<decltype(has_comb_t)::value, true>(
+            (const float *) x->data, (const float *) residual->data,
+            (const float *) post_in->data, comb ? (const float *) comb->data : nullptr,
+            (float *) m.hc_post->data,
+            x->ne[0], residual->ne[1], x->ne[1],
+            nbx0 / sizeof(float), nbx1 / sizeof(float),
+            nbr0 / sizeof(float), nbr1 / sizeof(float), nbr2 / sizeof(float),
+            nbp0 / sizeof(float), nbp1 / sizeof(float),
+            nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),
+            nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
+            m.scale_in, m.scale_out, ctx.stream());
+    };
+    if (comb) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
+    return m.skip;
+}
+
+struct hc_scale_silu_match {
+    int           skip         = 0;
+    bool          has_view     = false;
+    ggml_tensor * scale_node   = nullptr;
+    ggml_tensor * silu_node    = nullptr;
+    int64_t       view_col_off = 0;
+    int64_t       view_ne0     = 0;
+    float         scale        = 1.0f;
+};
+
+static bool match_hc_scale_silu_shape(const ggml_cgraph * cgraph, int node_idx, hc_scale_silu_match & m) {
+    m = {};
+    if ((hc_fusion_mask() & 4) == 0) {
+        return false;
+    }
+
+    ggml_tensor * scale_node = cgraph->nodes[node_idx];
+    if (scale_node->op != GGML_OP_SCALE ||
+        scale_node->type != GGML_TYPE_F32 ||
+        scale_node->src[0]->type != GGML_TYPE_F32 ||
+        ggml_get_op_params_f32(scale_node, 1) != 0.0f ||
+        !ggml_is_contiguous(scale_node->src[0]) ||
+        !ggml_is_contiguous(scale_node)) {
+        return false;
+    }
+
+    const float scale = ggml_get_op_params_f32(scale_node, 0);
+
+    // Case A: SCALE -> VIEW -> SILU (Qwen4 build_hc_mix lo_inject split)
+    if (node_idx + 2 < cgraph->n_nodes &&
+        cgraph->nodes[node_idx + 1]->op == GGML_OP_VIEW &&
+        cgraph->nodes[node_idx + 2]->op == GGML_OP_UNARY &&
+        ggml_get_unary_op(cgraph->nodes[node_idx + 2]) == GGML_UNARY_OP_SILU) {
+        const ggml_tensor * view_node = cgraph->nodes[node_idx + 1];
+        ggml_tensor *       silu_node = cgraph->nodes[node_idx + 2];
+
+        if (view_node->view_src == scale_node &&
+            silu_node->src[0] == view_node &&
+            silu_node->type == GGML_TYPE_F32 &&
+            scale_node->ne[2] == 1 && scale_node->ne[3] == 1 &&
+            view_node->ne[2] == 1 && view_node->ne[3] == 1 &&
+            view_node->ne[1] == scale_node->ne[1] &&
+            view_node->nb[0] == sizeof(float) &&
+            view_node->nb[1] == scale_node->nb[1] &&
+            view_node->view_offs % sizeof(float) == 0 &&
+            ggml_is_contiguous(silu_node) &&
+            silu_node->ne[0] == view_node->ne[0] &&
+            silu_node->ne[1] == view_node->ne[1] &&
+            silu_node->ne[2] == 1 && silu_node->ne[3] == 1) {
+            const int64_t col_off = (int64_t) (view_node->view_offs / sizeof(float));
+            if (col_off >= 0 && col_off + view_node->ne[0] <= scale_node->ne[0] &&
+                ggml_can_fuse_subgraph(cgraph, node_idx,
+                    { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY },
+                    { node_idx, node_idx + 2 })) {
+                m.skip         = 2;
+                m.has_view     = true;
+                m.scale_node   = scale_node;
+                m.silu_node    = silu_node;
+                m.view_col_off = col_off;
+                m.view_ne0     = view_node->ne[0];
+                m.scale        = scale;
+                return true;
+            }
+        }
+    }
+
+    // Case B: direct SCALE -> SILU (head_mix or standalone scale+silu)
+    if (node_idx + 1 < cgraph->n_nodes &&
+        cgraph->nodes[node_idx + 1]->op == GGML_OP_UNARY &&
+        ggml_get_unary_op(cgraph->nodes[node_idx + 1]) == GGML_UNARY_OP_SILU) {
+        ggml_tensor * silu_node = cgraph->nodes[node_idx + 1];
+        if (silu_node->src[0] == scale_node &&
+            silu_node->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(silu_node) &&
+            ggml_nelements(silu_node) == ggml_nelements(scale_node) &&
+            ggml_can_fuse_subgraph(cgraph, node_idx,
+                { GGML_OP_SCALE, GGML_OP_UNARY },
+                { node_idx + 1 })) {
+            m.skip       = 1;
+            m.has_view   = false;
+            m.scale_node = scale_node;
+            m.silu_node  = silu_node;
+            m.scale      = scale;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+int ggml_sycl_try_fuse_hc_scale_silu(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+    hc_scale_silu_match m;
+    if (!match_hc_scale_silu_shape(cgraph, node_idx, m)) {
+        return 0;
+    }
+
+    const ggml_tensor * src = m.scale_node->src[0];
+    if (m.has_view) {
+        if (hc_tensors_overlap(m.scale_node, m.silu_node) ||
+            hc_tensors_overlap(m.silu_node, src) ||
+            (hc_tensors_overlap(m.scale_node, src) && m.scale_node->data != src->data)) {
+            return 0;
+        }
+        scope_op_debug_print scope_dbg_print(__func__, m.silu_node, /*num_src=*/1, " : fused scale + view + silu");
+        SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+        hc_scale_view_silu_f32_sycl(
+            (const float *) src->data,
+            (float *) m.scale_node->data,
+            (float *) m.silu_node->data,
+            m.scale_node->ne[0], m.scale_node->ne[1],
+            m.view_col_off, m.view_ne0,
+            m.scale, /*write_scale=*/ true, ctx.stream());
+        return m.skip;
+    }
+
+    if (hc_tensors_overlap(m.silu_node, src) && m.silu_node->data != src->data) {
+        return 0;
+    }
+    scope_op_debug_print scope_dbg_print(__func__, m.silu_node, /*num_src=*/1, " : fused scale + silu");
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    hc_scale_view_silu_f32_sycl(
+        (const float *) src->data,
+        nullptr,
+        (float *) m.silu_node->data,
+        ggml_nelements(m.silu_node), 1,
+        0, ggml_nelements(m.silu_node),
+        m.scale, /*write_scale=*/ false, ctx.stream());
+    return m.skip;
+}
+
+void ggml_sycl_hc_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    if (!hc_fusion_enabled()) {
+        return;
+    }
+    auto add_dep = [&](const ggml_tensor * t, ggml_tensor * until) {
+        if (t == nullptr || until == nullptr) {
+            return;
+        }
+        ggml_tensor * base = const_cast<ggml_tensor *>(t);
+        while (base->view_src != nullptr) {
+            base = base->view_src;
+        }
+        if (base->buffer != nullptr) {
+            return;
+        }
+        params->add_alloc_dep(params->user_data, base, until);
+    };
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_op op = cgraph->nodes[i]->op;
+        if (op == GGML_OP_UNARY || op == GGML_OP_SCALE) {
+            hc_post_match pm;
+            if (match_hc_post_shape(cgraph, i, pm)) {
+                ggml_tensor * last = pm.with_norm ? pm.mul : pm.hc_post;
+                add_dep(pm.post_in, last);
+                add_dep(pm.hc_post->src[0], last);
+                add_dep(pm.hc_post->src[1], last);
+                add_dep(pm.hc_post->src[3], last);
+                if (pm.with_norm) {
+                    add_dep(pm.hc_post, last);
+                }
+                i += pm.skip;
+                continue;
+            }
+        }
+        if (op == GGML_OP_SCALE) {
+            hc_scale_silu_match sm;
+            if (match_hc_scale_silu_shape(cgraph, i, sm)) {
+                add_dep(sm.scale_node->src[0], sm.silu_node);
+                if (sm.has_view) {
+                    add_dep(sm.scale_node, sm.silu_node);
+                }
+                i += sm.skip;
+                continue;
+            }
+        }
     }
 }

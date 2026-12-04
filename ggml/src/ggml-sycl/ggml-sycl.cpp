@@ -9601,6 +9601,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
         if (node->op == GGML_OP_UNARY) {
+            const int hc_post_skip = ggml_sycl_try_fuse_hc_post(*sycl_ctx, cgraph, i);
+            if (hc_post_skip > 0) {
+                i += hc_post_skip;
+                continue;
+            }
             if (ggml_sycl_try_fuse_unary_mul_bin(*sycl_ctx, cgraph, i)) {
                 i += 2;
                 continue;
@@ -9677,6 +9682,16 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
 
         if (node->op == GGML_OP_SCALE) {
+            const int hc_post_skip = ggml_sycl_try_fuse_hc_post(*sycl_ctx, cgraph, i);
+            if (hc_post_skip > 0) {
+                i += hc_post_skip;
+                continue;
+            }
+            const int hc_ss_skip = ggml_sycl_try_fuse_hc_scale_silu(*sycl_ctx, cgraph, i);
+            if (hc_ss_skip > 0) {
+                i += hc_ss_skip;
+                continue;
+            }
             const int situ_skip = ggml_sycl_try_fuse_situ(*sycl_ctx, cgraph, i);
             if (situ_skip > 0) {
                 i += situ_skip;
@@ -10290,6 +10305,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
     ggml_sycl_topk_moe_add_alloc_deps(cgraph, params);
+    ggml_sycl_hc_add_alloc_deps(cgraph, params);
 }
 
 static ggml_backend_i ggml_backend_sycl_interface = {
