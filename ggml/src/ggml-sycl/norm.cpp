@@ -784,6 +784,89 @@ void ggml_sycl_op_rms_norm(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 // Fused rms_norm + scale (the qwen35 GDN l2-norm pair build_gdn_l2_norm emits):
 // the scale factor is a host scalar in the GGML_OP_SCALE node's op_params, so
 // unlike the mul variants there is no second device tensor to wire up.
+static void rms_norm_scale_pair_f32_sycl(
+    const float * __restrict__ x0, float * __restrict__ dst0,
+    const float * __restrict__ x1, float * __restrict__ dst1,
+    const int ncols, const int nrows, const int nchannels, const int nsamples,
+    const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
+    const int64_t ds0, const int64_t ds1, const int64_t ds2, const int64_t ds3,
+    const float eps, const float scale_mul, queue_ptr stream) {
+    GGML_ASSERT(ncols < 1024);
+    const sycl::range<3> global_dims((size_t) (2 * nsamples), (size_t) nchannels, (size_t) nrows);
+    const sycl::range<3> block_dims(1, 1, WARP_SIZE);
+    stream->parallel_for(
+        sycl::nd_range<3>(global_dims * block_dims, block_dims),
+        [=](sycl::nd_item<3> item_ct1)
+        [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+            const int g0      = (int) item_ct1.get_group(0);
+            const int pair    = (g0 >= nsamples) ? 1 : 0;
+            const int sample  = pair ? (g0 - nsamples) : g0;
+            const int channel = (int) item_ct1.get_group(1);
+            const int row     = (int) item_ct1.get_group(2);
+            const int tid     = (int) item_ct1.get_local_id(2);
+
+            const int64_t src_off = (int64_t) sample * ss3 + (int64_t) channel * ss2 + (int64_t) row * ss1;
+            const int64_t dst_off = (int64_t) sample * ds3 + (int64_t) channel * ds2 + (int64_t) row * ds1;
+            const float * x   = (pair ? x1 : x0) + src_off;
+            float *       dst = (pair ? dst1 : dst0) + dst_off;
+
+            float tmp = 0.0f;
+            const bool contig = ss0 == 1 && ds0 == 1 && (ncols % 4 == 0) &&
+                                (((uintptr_t) x | (uintptr_t) dst) & 15) == 0;
+            const int n4 = ncols / 4;
+            if (contig) {
+                const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+                for (int i = tid; i < n4; i += WARP_SIZE) {
+                    const sycl::float4 v = x4[i];
+                    tmp += sycl::dot(v, v);
+                }
+            } else {
+                for (int col = tid; col < ncols; col += WARP_SIZE) {
+                    const float xi = x[col * ss0];
+                    tmp += xi * xi;
+                }
+            }
+            tmp = warp_reduce_sum(tmp, item_ct1);
+            const float scale = sycl::rsqrt(tmp / (float) ncols + eps);
+            if (contig) {
+                const sycl::float4 * x4 = reinterpret_cast<const sycl::float4 *>(x);
+                sycl::float4 *       d4 = reinterpret_cast<sycl::float4 *>(dst);
+                for (int i = tid; i < n4; i += WARP_SIZE) {
+                    d4[i] = scale * x4[i] * scale_mul;
+                }
+            } else {
+                for (int col = tid; col < ncols; col += WARP_SIZE) {
+                    const float v = scale * x[col * ss0];
+                    dst[col * ds0] = v * scale_mul;
+                }
+            }
+        });
+}
+
+void ggml_sycl_op_rms_norm_scale_pair_fused(ggml_backend_sycl_context & ctx,
+                                            ggml_tensor * rms0, ggml_tensor * scale0,
+                                            ggml_tensor * rms1, ggml_tensor * scale1) {
+    scope_op_debug_print scope_dbg_print(__func__, scale1, /*num_src=*/2, " : fused rms_norm_scale_pair");
+    const ggml_tensor * x0 = rms0->src[0];
+    const ggml_tensor * x1 = rms1->src[0];
+    GGML_ASSERT(x0->type == GGML_TYPE_F32 && x1->type == GGML_TYPE_F32 &&
+                scale0->type == GGML_TYPE_F32 && scale1->type == GGML_TYPE_F32);
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    float eps = 0.0f, scale_mul = 1.0f;
+    memcpy(&eps, rms0->op_params, sizeof(float));
+    memcpy(&scale_mul, scale0->op_params, sizeof(float));
+
+    constexpr size_t fs = sizeof(float);
+    rms_norm_scale_pair_f32_sycl(
+        static_cast<const float *>(x0->data), static_cast<float *>(scale0->data),
+        static_cast<const float *>(x1->data), static_cast<float *>(scale1->data),
+        (int) x0->ne[0], (int) x0->ne[1], (int) x0->ne[2], (int) x0->ne[3],
+        (int64_t) (x0->nb[0] / fs), (int64_t) (x0->nb[1] / fs), (int64_t) (x0->nb[2] / fs), (int64_t) (x0->nb[3] / fs),
+        (int64_t) (scale0->nb[0] / fs), (int64_t) (scale0->nb[1] / fs), (int64_t) (scale0->nb[2] / fs), (int64_t) (scale0->nb[3] / fs),
+        eps, scale_mul, ctx.stream());
+}
+
 void ggml_sycl_op_rms_norm_scale_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
                                        ggml_tensor * scale_tensor) {
     const ggml_tensor * src0 = dst->src[0];

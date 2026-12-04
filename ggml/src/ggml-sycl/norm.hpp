@@ -26,6 +26,8 @@ void ggml_sycl_op_rms_norm_mul_silu_fused(ggml_backend_sycl_context & ctx, ggml_
 
 void ggml_sycl_op_rms_norm_scale_fused(ggml_backend_sycl_context& ctx, ggml_tensor* dst, ggml_tensor* scale_tensor);
 
+void ggml_sycl_op_rms_norm_scale_pair_fused(ggml_backend_sycl_context & ctx, ggml_tensor * rms0, ggml_tensor * scale0, ggml_tensor * rms1, ggml_tensor * scale1);
+
 void ggml_sycl_op_rms_norm_scale_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * dst, ggml_tensor * scale_tensor, ggml_tensor * mul_tensor);
 
 void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context& ctx, ggml_tensor* dst, ggml_tensor* mul_tensor, ggml_tensor* add_tensor, ggml_tensor* out_scale_mul = nullptr);

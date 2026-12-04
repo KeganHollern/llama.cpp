@@ -25,4 +25,9 @@ void ggml_sycl_op_rms_norm_mul_rope_fused(ggml_backend_sycl_context & ctx,
                                           ggml_tensor * rms_norm, ggml_tensor * mul,
                                           ggml_tensor * rope, ggml_tensor * set_rows = nullptr);
 
+void ggml_sycl_op_qsa_kpool_fuse(ggml_backend_sycl_context & ctx,
+                                 const ggml_tensor * rows_src, int kpool, float scale,
+                                 const ggml_tensor * rms_norm, const ggml_tensor * mul_w,
+                                 ggml_tensor * rope, ggml_tensor * set_rows);
+
 #endif // GGML_SYCL_ROPE_HPP
