@@ -1597,6 +1597,7 @@ void llm_graph_result::reset() {
     t_sampled_logits.clear();
     t_candidates.clear();
     t_sampling_all.clear();
+    t_mtp_draft.clear();
     t_moe_ids.clear();
 
     params = {};
@@ -1653,6 +1654,11 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     // the chains are read on the host after compute, so keep every one alive
     for (auto * tensor : t_sampling_all) {
+        if (tensor != nullptr) {
+            ggml_set_output(tensor);
+        }
+    }
+    for (auto * tensor : t_mtp_draft) {
         if (tensor != nullptr) {
             ggml_set_output(tensor);
         }

@@ -973,6 +973,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.mtp_draft_steps != other.cparams.mtp_draft_steps) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1057,6 +1061,9 @@ public:
     std::vector<ggml_tensor *> t_candidates;
 
     std::vector<ggml_tensor *> t_sampling_all;
+
+    // unrolled greedy MTP draft token outputs (1 int32 per step)
+    std::vector<ggml_tensor *> t_mtp_draft;
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;

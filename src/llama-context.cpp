@@ -214,6 +214,9 @@ llama_context::llama_context(
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
     cparams.embeddings_layer_inp_dev = false;
     cparams.embeddings_nextn_dev     = false;
+    cparams.skip_h_nextn_extract     = false;
+    cparams.mtp_draft_steps          = 1;
+    cparams.mtp_draft_steps_max      = 1;
     cparams.ctx_state_src            = nullptr;
     embd_layer_inp.resize(hparams.n_layer() + 1);
 
@@ -1640,6 +1643,30 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     return true;
 }
 
+void llama_context::set_skip_h_nextn_extract(bool value) {
+    cparams.skip_h_nextn_extract = value;
+}
+
+void llama_context::set_mtp_draft_steps(int32_t n_steps) {
+    const int32_t clamped = std::max<int32_t>(1, n_steps);
+    if (cparams.mtp_draft_steps != clamped) {
+        cparams.mtp_draft_steps = clamped;
+        gf_res_prev_active = nullptr;
+    }
+    if (clamped > cparams.mtp_draft_steps_max) {
+        cparams.mtp_draft_steps_max = clamped;
+        sched_need_reserve = true;
+    }
+}
+
+const llama_token * llama_context::get_mtp_draft_tokens(int32_t * n_out) {
+    synchronize();
+    if (n_out) {
+        *n_out = (int32_t) mtp_draft_tokens.size();
+    }
+    return mtp_draft_tokens.empty() ? nullptr : mtp_draft_tokens.data();
+}
+
 bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
     if (cparams.ctx_state_src != ctx_src) {
         sched_need_reserve = true;
@@ -2535,7 +2562,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
 
             // the device buffer replaces the host extraction, see build_h_nextn_dev()
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
+            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn && !cparams.skip_h_nextn_extract) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
@@ -2563,6 +2590,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+        }
+
+        mtp_draft_tokens.clear();
+        if (!res->t_mtp_draft.empty()) {
+            mtp_draft_tokens.resize(res->t_mtp_draft.size(), LLAMA_TOKEN_NULL);
+            for (size_t s = 0; s < res->t_mtp_draft.size(); ++s) {
+                ggml_tensor * t = res->t_mtp_draft[s];
+                ggml_backend_t backend_t = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                GGML_ASSERT(backend_t != nullptr);
+                ggml_backend_tensor_get_async(backend_t, t, &mtp_draft_tokens[s], 0, sizeof(llama_token));
+            }
         }
 
         n_outputs_prev += n_outputs;
@@ -2938,6 +2976,9 @@ void llama_context::output_reorder() {
 
 uint32_t llama_context::graph_max_nodes() const {
     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
+    if (cparams.mtp_draft_steps_max > 1) {
+        res *= (uint32_t) cparams.mtp_draft_steps_max;
+    }
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }
@@ -4767,6 +4808,18 @@ bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t 
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
     return ctx->set_h_nextn_rows(row0, n_rows, data);
+}
+
+void llama_set_skip_h_nextn_extract(llama_context * ctx, bool value) {
+    ctx->set_skip_h_nextn_extract(value);
+}
+
+void llama_set_mtp_draft_steps(llama_context * ctx, int32_t n_steps) {
+    ctx->set_mtp_draft_steps(n_steps);
+}
+
+const llama_token * llama_get_mtp_draft_tokens(llama_context * ctx, int32_t * n_out) {
+    return ctx->get_mtp_draft_tokens(n_out);
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
