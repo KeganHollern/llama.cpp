@@ -3581,3 +3581,96 @@ void ggml_sycl_op_dequantize_mul_mat_vec(
     GGML_UNUSED(src1_padded_row_size);
     GGML_UNUSED(ctx);
 }
+
+
+template <bool REORDERED>
+static void q8_0_mm_gdn_beta_alpha_sycl(
+        const void * __restrict__ w_data,
+        const float * __restrict__ x_data,
+        const float * __restrict__ dt_data,
+        const float * __restrict__ ssm_a_data,
+        float * __restrict__ gate_out,
+        float * __restrict__ beta_out,
+        const int K, const int H, const int T,
+        const int alpha_row_off, const int beta_row_off,
+        dpct::queue_ptr stream) {
+    const int M  = 2 * H;
+    const int nb = K / QK8_0;
+    const size_t total_blks = (size_t) M * nb;
+    constexpr int WG = 256; // 4 threads per Q8_0 block (8 elements per thread), 64 blocks per step
+
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) M * WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> it) {
+            const int r   = (int) it.get_group(0);
+            const int tid = (int) it.get_local_id(0);
+            const int b_tid = tid >> 2;          // 0..63 block index within step
+            const int q_off = (tid & 3) * 8;     // 0, 8, 16, 24 within 32-elem block
+
+            const bool is_alpha = (r >= alpha_row_off && r < alpha_row_off + H);
+            const int  h        = is_alpha ? (r - alpha_row_off) : (r - beta_row_off);
+
+            const int8_t *     qs_all = REORDERED ? reinterpret_cast<const int8_t *>(w_data) : nullptr;
+            const sycl::half * d_all  = REORDERED ? reinterpret_cast<const sycl::half *>(qs_all + total_blks * QK8_0) : nullptr;
+            const block_q8_0 * blks   = REORDERED ? nullptr : (reinterpret_cast<const block_q8_0 *>(w_data) + (size_t) r * nb);
+
+            for (int t0 = 0; t0 < T; t0 += 4) {
+                const int tc = (T - t0 < 4) ? (T - t0) : 4;
+                float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                for (int b = b_tid; b < nb; b += (WG >> 2)) {
+                    float d;
+                    const int8_t * qp;
+                    if constexpr (REORDERED) {
+                        const size_t ib = (size_t) r * nb + b;
+                        d  = static_cast<float>(d_all[ib]);
+                        qp = qs_all + ib * QK8_0 + q_off;
+                    } else {
+                        d  = static_cast<float>(blks[b].d);
+                        qp = blks[b].qs + q_off;
+                    }
+                    float qf[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        qf[j] = static_cast<float>(qp[j]);
+                    }
+                    const int k_base = b * QK8_0 + q_off;
+                    for (int t = 0; t < tc; ++t) {
+                        const float * xt = x_data + (size_t) (t0 + t) * K + k_base;
+                        float p = 0.0f;
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            p = sycl::fma(qf[j], xt[j], p);
+                        }
+                        acc[t] = sycl::fma(d, p, acc[t]);
+                    }
+                }
+                for (int t = 0; t < tc; ++t) {
+                    const float v = sycl::reduce_over_group(it.get_group(), acc[t], sycl::plus<float>());
+                    if (tid == 0) {
+                        const size_t idx = (size_t) (t0 + t) * H + h;
+                        if (is_alpha) {
+                            const float av = v + dt_data[h];
+                            const float sp = (av > 20.0f) ? av : sycl::log(1.0f + sycl::exp(av));
+                            gate_out[idx] = sp * ssm_a_data[h];
+                        } else {
+                            beta_out[idx] = 1.0f / (1.0f + sycl::exp(-v));
+                        }
+                    }
+                }
+            }
+        });
+}
+
+void ggml_sycl_op_q8_0_mm_gdn_beta_alpha_fused(
+        const void * w_data, bool reordered, const float * x_data,
+        const float * dt_data, const float * ssm_a_data,
+        float * gate_out, float * beta_out,
+        int K, int H, int T, int alpha_row_off, int beta_row_off,
+        int device, dpct::queue_ptr stream) {
+    SYCL_CHECK(ggml_sycl_set_device(device));
+    if (reordered) {
+        q8_0_mm_gdn_beta_alpha_sycl<true>(w_data, x_data, dt_data, ssm_a_data, gate_out, beta_out, K, H, T, alpha_row_off, beta_row_off, stream);
+    } else {
+        q8_0_mm_gdn_beta_alpha_sycl<false>(w_data, x_data, dt_data, ssm_a_data, gate_out, beta_out, K, H, T, alpha_row_off, beta_row_off, stream);
+    }
+}

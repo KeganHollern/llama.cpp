@@ -1005,6 +1005,341 @@ int ggml_sycl_try_fuse_hc_scale_silu(ggml_backend_sycl_context & ctx, ggml_cgrap
     return m.skip;
 }
 
+
+// Fused BF16 MUL_MAT(hc_*_up [K, D*hc]) + [0..2 VIEW/RESHAPE] + DSV4_HC_PRE(gated, xn [D, hc, T]) -> dst [D, T]
+struct hc_up_pre_match {
+    const ggml_tensor * w_up = nullptr;
+    const ggml_tensor * lo   = nullptr;
+    const ggml_tensor * xn   = nullptr;
+    ggml_tensor *       pre  = nullptr;
+    float               scale = 1.0f;
+    int                 skip  = 0;
+};
+
+static bool match_hc_up_pre_shape(const ggml_cgraph * cgraph, int i, hc_up_pre_match & m) {
+    static const int fuse_up_pre = ggml_sycl_get_env("GGML_SYCL_FUSE_HC_UP_PRE", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_up_pre || i + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+        ggml_node_get_use_count(cgraph, i) != 1 || mm->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * w_up = mm->src[0];
+    const ggml_tensor * lo   = mm->src[1];
+    if (!w_up || !lo || w_up->type != GGML_TYPE_BF16 || lo->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(w_up) || !ggml_is_contiguous(lo) ||
+        w_up->ne[2] != 1 || w_up->ne[3] != 1 || lo->ne[2] != 1 || lo->ne[3] != 1) {
+        return false;
+    }
+    const int64_t K = w_up->ne[0];
+    const int64_t M = w_up->ne[1];
+    const int64_t T = lo->ne[1];
+    if (K < 16 || K > 512 || (K % 16) != 0 || lo->ne[0] != K || T < 1 || T > 4) {
+        return false;
+    }
+
+    int j = i + 1;
+    const ggml_tensor * gate_t = mm;
+    for (int nv = 0; nv < 3 && j < cgraph->n_nodes &&
+         (cgraph->nodes[j]->op == GGML_OP_VIEW || cgraph->nodes[j]->op == GGML_OP_RESHAPE); ++nv, ++j) {
+        const ggml_tensor * v = cgraph->nodes[j];
+        if (v->src[0] == gate_t || v->view_src == gate_t) {
+            if ((v->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, j) != 1 || v->view_offs != 0) {
+                return false;
+            }
+            gate_t = v;
+        }
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_DSV4_HC_PRE) {
+        return false;
+    }
+    ggml_tensor * pre = cgraph->nodes[j];
+    const bool gated = ggml_get_op_params_i32(pre, 1) != 0;
+    if (!gated || pre->src[1] != gate_t || pre->type != GGML_TYPE_F32 || !ggml_is_contiguous(pre)) {
+        return false;
+    }
+    const ggml_tensor * xn = pre->src[0];
+    if (!xn || xn->type != GGML_TYPE_F32 || !ggml_is_contiguous(xn) || xn->ne[3] != 1) {
+        return false;
+    }
+    const int64_t D  = xn->ne[0];
+    const int64_t hc = xn->ne[1];
+    if (hc < 1 || hc > 8 || M != D * hc || xn->ne[2] != T ||
+        pre->ne[0] != D || pre->ne[1] != T || pre->ne[2] != 1 || pre->ne[3] != 1 ||
+        gate_t->ne[0] != D || gate_t->ne[1] != hc || gate_t->ne[2] != T || !ggml_is_contiguous(gate_t)) {
+        return false;
+    }
+
+    m.w_up  = w_up;
+    m.lo    = lo;
+    m.xn    = xn;
+    m.pre   = pre;
+    m.scale = ggml_get_op_params_f32(pre, 0);
+    m.skip  = j - i;
+    return true;
+}
+
+static inline float bf16_lo_to_f32(uint32_t u) {
+    return sycl::bit_cast<float>(u << 16);
+}
+static inline float bf16_hi_to_f32(uint32_t u) {
+    return sycl::bit_cast<float>(u & 0xFFFF0000u);
+}
+
+static void bf16_mm_hc_pre_t1_sycl(
+        const uint16_t * __restrict__ w_up,
+        const float * __restrict__ lo,
+        const float * __restrict__ xn,
+        float * __restrict__ dst,
+        const int D, const int hc, const int K, const float scale,
+        queue_ptr stream) {
+    constexpr int SG = 16;
+    constexpr int SG_PER_WG = 8;
+    constexpr int WG = SG * SG_PER_WG;
+    const int n_wg = (D + SG_PER_WG - 1) / SG_PER_WG;
+
+    const bool vec4_k256 = (K == 256) && (((uintptr_t) w_up | (uintptr_t) lo) & 15) == 0;
+    if (vec4_k256) {
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_wg * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = item.get_sub_group();
+                const int lid = (int) sg.get_local_linear_id();
+                const int c   = (int) item.get_group(0) * SG_PER_WG + (int) sg.get_group_linear_id();
+                if (c >= D) {
+                    return;
+                }
+                const sycl::float4 * lo4 = reinterpret_cast<const sycl::float4 *>(lo);
+                sycl::float4 xv[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    xv[j] = lo4[j * SG + lid];
+                }
+                float sum = 0.0f;
+                for (int ih = 0; ih < hc; ++ih) {
+                    const sycl::uint2 * wr = reinterpret_cast<const sycl::uint2 *>(w_up + (size_t) (c + ih * D) * 256);
+                    float dot = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const sycl::uint2 p = wr[j * SG + lid];
+                        dot = sycl::fma(bf16_lo_to_f32(p.x()), xv[j].x(), dot);
+                        dot = sycl::fma(bf16_hi_to_f32(p.x()), xv[j].y(), dot);
+                        dot = sycl::fma(bf16_lo_to_f32(p.y()), xv[j].z(), dot);
+                        dot = sycl::fma(bf16_hi_to_f32(p.y()), xv[j].w(), dot);
+                    }
+                    dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                    if (lid == 0) {
+                        sum += xn[c + ih * D] * (1.0f / (1.0f + sycl::exp(-dot)));
+                    }
+                }
+                if (lid == 0) {
+                    dst[c] = sum * scale;
+                }
+            });
+        return;
+    }
+
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) n_wg * WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+            auto sg = item.get_sub_group();
+            const int lid = (int) sg.get_local_linear_id();
+            const int c   = (int) item.get_group(0) * SG_PER_WG + (int) sg.get_group_linear_id();
+            if (c >= D) {
+                return;
+            }
+            float sum = 0.0f;
+            for (int ih = 0; ih < hc; ++ih) {
+                const uint16_t * wr = w_up + (size_t) (c + ih * D) * K;
+                float dot = 0.0f;
+                for (int k = lid; k < K; k += SG) {
+                    const float wv = sycl::bit_cast<float>((uint32_t) wr[k] << 16);
+                    dot = sycl::fma(wv, lo[k], dot);
+                }
+                dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                if (lid == 0) {
+                    sum += xn[c + ih * D] * (1.0f / (1.0f + sycl::exp(-dot)));
+                }
+            }
+            if (lid == 0) {
+                dst[c] = sum * scale;
+            }
+        });
+}
+
+template <int NT>
+static void bf16_mm_hc_pre_multi_sycl(
+        const uint16_t * __restrict__ w_up,
+        const float * __restrict__ lo,
+        const float * __restrict__ xn,
+        float * __restrict__ dst,
+        const int D, const int hc, const int K, const int T, const float scale,
+        queue_ptr stream) {
+    constexpr int SG = 16;
+    constexpr int SG_PER_WG = 8;
+    constexpr int WG = SG * SG_PER_WG;
+    const int n_wg = (D + SG_PER_WG - 1) / SG_PER_WG;
+    const bool vec4_ok = ((K % 64) == 0) && (((uintptr_t) w_up | (uintptr_t) lo) & 15) == 0;
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> smem(sycl::range<1>((size_t) T * K), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_wg * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG)]] {
+                const int tid = (int) item.get_local_id(0);
+                const int total_lo = T * K;
+                for (int idx = tid; idx < total_lo; idx += WG) {
+                    smem[idx] = lo[idx];
+                }
+                sycl::group_barrier(item.get_group());
+
+                auto sg = item.get_sub_group();
+                const int lid = (int) sg.get_local_linear_id();
+                const int c   = (int) item.get_group(0) * SG_PER_WG + (int) sg.get_group_linear_id();
+                if (c >= D) {
+                    return;
+                }
+
+                const int t_cnt = (NT > 0) ? NT : T;
+                if constexpr (NT > 0) {
+                    float sum[NT];
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) sum[t] = 0.0f;
+
+                    for (int ih = 0; ih < hc; ++ih) {
+                        float dot[NT];
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) dot[t] = 0.0f;
+
+                        if (vec4_ok) {
+                            const sycl::uint2 * wr = reinterpret_cast<const sycl::uint2 *>(w_up + (size_t) (c + ih * D) * K);
+                            const int n_iter = K / (SG * 4);
+                            for (int j = 0; j < n_iter; ++j) {
+                                const sycl::uint2 p = wr[j * SG + lid];
+                                const float w0 = bf16_lo_to_f32(p.x());
+                                const float w1 = bf16_hi_to_f32(p.x());
+                                const float w2 = bf16_lo_to_f32(p.y());
+                                const float w3 = bf16_hi_to_f32(p.y());
+                                const int base_k = (j * SG + lid) * 4;
+#pragma unroll
+                                for (int t = 0; t < NT; ++t) {
+                                    const int off = t * K + base_k;
+                                    dot[t] = sycl::fma(w0, smem[off + 0], dot[t]);
+                                    dot[t] = sycl::fma(w1, smem[off + 1], dot[t]);
+                                    dot[t] = sycl::fma(w2, smem[off + 2], dot[t]);
+                                    dot[t] = sycl::fma(w3, smem[off + 3], dot[t]);
+                                }
+                            }
+                        } else {
+                            const uint16_t * wr = w_up + (size_t) (c + ih * D) * K;
+                            for (int k = lid; k < K; k += SG) {
+                                const float wv = sycl::bit_cast<float>((uint32_t) wr[k] << 16);
+#pragma unroll
+                                for (int t = 0; t < NT; ++t) {
+                                    dot[t] = sycl::fma(wv, smem[t * K + k], dot[t]);
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            const float d = sycl::reduce_over_group(sg, dot[t], sycl::plus<float>());
+                            if (lid == 0) {
+                                sum[t] += xn[c + ih * D + t * D * hc] * (1.0f / (1.0f + sycl::exp(-d)));
+                            }
+                        }
+                    }
+                    if (lid == 0) {
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            dst[c + t * D] = sum[t] * scale;
+                        }
+                    }
+                } else {
+                    for (int t0 = 0; t0 < t_cnt; t0 += 4) {
+                        const int tc = (t_cnt - t0 < 4) ? (t_cnt - t0) : 4;
+                        float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                        for (int ih = 0; ih < hc; ++ih) {
+                            float dot[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                            if (vec4_ok) {
+                                const sycl::uint2 * wr = reinterpret_cast<const sycl::uint2 *>(w_up + (size_t) (c + ih * D) * K);
+                                const int n_iter = K / (SG * 4);
+                                for (int j = 0; j < n_iter; ++j) {
+                                    const sycl::uint2 p = wr[j * SG + lid];
+                                    const float w0 = bf16_lo_to_f32(p.x());
+                                    const float w1 = bf16_hi_to_f32(p.x());
+                                    const float w2 = bf16_lo_to_f32(p.y());
+                                    const float w3 = bf16_hi_to_f32(p.y());
+                                    const int base_k = (j * SG + lid) * 4;
+                                    for (int t = 0; t < tc; ++t) {
+                                        const int off = (t0 + t) * K + base_k;
+                                        dot[t] = sycl::fma(w0, smem[off + 0], dot[t]);
+                                        dot[t] = sycl::fma(w1, smem[off + 1], dot[t]);
+                                        dot[t] = sycl::fma(w2, smem[off + 2], dot[t]);
+                                        dot[t] = sycl::fma(w3, smem[off + 3], dot[t]);
+                                    }
+                                }
+                            } else {
+                                const uint16_t * wr = w_up + (size_t) (c + ih * D) * K;
+                                for (int k = lid; k < K; k += SG) {
+                                    const float wv = sycl::bit_cast<float>((uint32_t) wr[k] << 16);
+                                    for (int t = 0; t < tc; ++t) {
+                                        dot[t] = sycl::fma(wv, smem[(t0 + t) * K + k], dot[t]);
+                                    }
+                                }
+                            }
+                            for (int t = 0; t < tc; ++t) {
+                                const float d = sycl::reduce_over_group(sg, dot[t], sycl::plus<float>());
+                                if (lid == 0) {
+                                    sum[t] += xn[c + ih * D + (t0 + t) * D * hc] * (1.0f / (1.0f + sycl::exp(-d)));
+                                }
+                            }
+                        }
+                        if (lid == 0) {
+                            for (int t = 0; t < tc; ++t) {
+                                dst[c + (t0 + t) * D] = sum[t] * scale;
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
+int ggml_sycl_try_fuse_hc_up_pre(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+    hc_up_pre_match m;
+    if (!match_hc_up_pre_shape(cgraph, node_idx, m)) {
+        return 0;
+    }
+    if (!m.w_up->buffer || m.w_up->buffer->buft != ggml_backend_sycl_buffer_type(ctx.device)) {
+        return 0;
+    }
+    if (hc_tensors_overlap(m.pre, m.w_up) || hc_tensors_overlap(m.pre, m.lo) || hc_tensors_overlap(m.pre, m.xn)) {
+        return 0;
+    }
+    scope_op_debug_print scope_dbg_print(__func__, m.pre, /*num_src=*/3, " : fused bf16_hc_up_pre");
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    const int D  = (int) m.xn->ne[0];
+    const int hc = (int) m.xn->ne[1];
+    const int K  = (int) m.w_up->ne[0];
+    const int T  = (int) m.lo->ne[1];
+    const uint16_t * wp = (const uint16_t *) m.w_up->data;
+    const float *    lp = (const float *) m.lo->data;
+    const float *    xp = (const float *) m.xn->data;
+    float *          dp = (float *) m.pre->data;
+
+    switch (T) {
+        case 1: bf16_mm_hc_pre_t1_sycl(wp, lp, xp, dp, D, hc, K, m.scale, ctx.stream()); break;
+        case 2: bf16_mm_hc_pre_multi_sycl<2>(wp, lp, xp, dp, D, hc, K, T, m.scale, ctx.stream()); break;
+        case 3: bf16_mm_hc_pre_multi_sycl<3>(wp, lp, xp, dp, D, hc, K, T, m.scale, ctx.stream()); break;
+        case 4: bf16_mm_hc_pre_multi_sycl<4>(wp, lp, xp, dp, D, hc, K, T, m.scale, ctx.stream()); break;
+        default: GGML_ABORT("bf16_mm_hc_pre: unexpected T=%d", T);
+    }
+    return m.skip;
+}
+
 void ggml_sycl_hc_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     if (!hc_fusion_enabled()) {
         return;
@@ -1048,6 +1383,16 @@ void ggml_sycl_hc_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimi
                     add_dep(sm.scale_node, sm.silu_node);
                 }
                 i += sm.skip;
+                continue;
+            }
+        }
+        if (op == GGML_OP_MUL_MAT) {
+            hc_up_pre_match um;
+            if (match_hc_up_pre_shape(cgraph, i, um)) {
+                add_dep(um.w_up, um.pre);
+                add_dep(um.lo, um.pre);
+                add_dep(um.xn, um.pre);
+                i += um.skip;
                 continue;
             }
         }

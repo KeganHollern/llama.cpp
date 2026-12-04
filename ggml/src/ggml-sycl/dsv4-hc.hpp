@@ -12,6 +12,7 @@ void ggml_sycl_op_dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * ds
 // Returns the number of extra cgraph nodes consumed (> 0) on match, or 0 if declined.
 int ggml_sycl_try_fuse_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx);
 int ggml_sycl_try_fuse_hc_scale_silu(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx);
+int ggml_sycl_try_fuse_hc_up_pre(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx);
 
 // Register allocator dependencies so intermediate buffers do not alias fused inputs/outputs.
 void ggml_sycl_hc_add_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params);
