@@ -13,7 +13,8 @@ static inline bool is_dead_score(const float s) {
 
 template <typename T>
 static inline void scatter_row_picks(
-        const T * mask_row, const int32_t * top_k_row,
+        const T * mask_row, const T const_mask_bits, const bool use_const_mask,
+        const int32_t * top_k_row,
         const float * score, const int32_t * blocks, const int32_t * extra,
         T * dst_row,
         const int64_t n_kv, const int64_t i1, const int64_t i2, const int64_t i3,
@@ -27,7 +28,7 @@ static inline void scatter_row_picks(
         if (i >= n_top) {
             const int32_t c = extra[(i - n_top) * se0 + i1 * se1 + i2 * se2 + i3 * se3];
             if (c >= 0 && c < n_kv) {
-                dst_row[c] = mask_row[c];
+                dst_row[c] = use_const_mask ? const_mask_bits : mask_row[c];
             }
             continue;
         }
@@ -41,21 +42,22 @@ static inline void scatter_row_picks(
         }
         if (!blocks) {
             if (p < n_kv) {
-                dst_row[p] = mask_row[p];
+                dst_row[p] = use_const_mask ? const_mask_bits : mask_row[p];
             }
             continue;
         }
         for (int64_t k = 0; k < n_blk; ++k) {
             const int32_t c = blocks[k * sb0 + p * sb1];
             if (c >= 0 && c < n_kv) {
-                dst_row[c] = mask_row[c];
+                dst_row[c] = use_const_mask ? const_mask_bits : mask_row[c];
             }
         }
     }
 }
 
 template <typename T, T ninf_bits, uint32_t ninf_u32>
-static void top_k_mask_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+static void top_k_mask_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
+                            const bool use_const_mask, const T const_mask_bits) {
     const ggml_tensor * mask   = dst->src[0];
     const ggml_tensor * top_k  = dst->src[1];
     const ggml_tensor * score  = dst->src[2];
@@ -173,7 +175,7 @@ static void top_k_mask_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
                     const int32_t * top_k_row = top_k_ptr + i1 * sk1 + i2 * sk2 + i3 * sk3;
 
                     scatter_row_picks<T>(
-                        mask_row, top_k_row, score_ptr, blocks_ptr, extra_ptr, dst_row,
+                        mask_row, const_mask_bits, use_const_mask, top_k_row, score_ptr, blocks_ptr, extra_ptr, dst_row,
                         n_kv, i1, i2, i3, n_top, n_pick, n_blk, n_extra,
                         sk0, ss0, ss1, ss2, ss3, sb0, sb1, se0, se1, se2, se3,
                         tid, sycl_top_k_mask_block_size);
@@ -211,20 +213,23 @@ static void top_k_mask_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
             sycl::group_barrier(item.get_group());
 
             scatter_row_picks<T>(
-                mask_row, top_k_row, score_ptr, blocks_ptr, extra_ptr, dst_row,
+                mask_row, const_mask_bits, use_const_mask, top_k_row, score_ptr, blocks_ptr, extra_ptr, dst_row,
                 n_kv, i1, i2, i3, n_top, n_pick, n_blk, n_extra,
                 sk0, ss0, ss1, ss2, ss3, sb0, sb1, se0, se1, se2, se3,
                 tid, sycl_top_k_mask_block_size);
         });
 }
 
-void ggml_sycl_op_top_k_mask(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+void ggml_sycl_op_top_k_mask(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
+                             bool use_const_mask, float const_mask_val) {
     switch (dst->type) {
-        case GGML_TYPE_F16:
-            top_k_mask_sycl<uint16_t, uint16_t(0xFC00u), 0xFC00FC00u>(ctx, dst);
+        case GGML_TYPE_F16: {
+            const sycl::half hv = sycl::vec<float, 1>(const_mask_val).convert<sycl::half, sycl::rounding_mode::automatic>()[0];
+            top_k_mask_sycl<uint16_t, uint16_t(0xFC00u), 0xFC00FC00u>(ctx, dst, use_const_mask, sycl::bit_cast<uint16_t>(hv));
             break;
+        }
         case GGML_TYPE_F32:
-            top_k_mask_sycl<uint32_t, 0xFF800000u, 0xFF800000u>(ctx, dst);
+            top_k_mask_sycl<uint32_t, 0xFF800000u, 0xFF800000u>(ctx, dst, use_const_mask, sycl::bit_cast<uint32_t>(const_mask_val));
             break;
         default:
             GGML_ABORT("unsupported type");

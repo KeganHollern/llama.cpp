@@ -594,3 +594,94 @@ void ggml_sycl_op_set_rows(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
         }
     }
 }
+
+void ggml_sycl_op_set_rows_zero_pad(ggml_backend_sycl_context & ctx,
+                                    const ggml_tensor * src_lo, const ggml_tensor * row_idxs,
+                                    ggml_tensor * dst, int64_t pad_ne0, float pad_val) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2, " : fused fill_concat_set_rows");
+    GGML_ASSERT(src_lo->type == GGML_TYPE_F32 && ggml_is_contiguous(src_lo));
+    GGML_ASSERT(row_idxs->type == GGML_TYPE_I64 && ggml_is_contiguous(row_idxs));
+    const int64_t d_lo   = src_lo->ne[0];
+    const int64_t d_tot  = d_lo + pad_ne0;
+    const int64_t n_rows = src_lo->ne[1];
+    GGML_ASSERT(dst->ne[0] == d_tot && row_idxs->ne[0] == n_rows);
+    if (n_rows == 0 || d_tot == 0) {
+        return;
+    }
+
+    const float *   sp   = (const float *) src_lo->data;
+    const int64_t * idxs = (const int64_t *) row_idxs->data;
+    char *          dp   = (char *) dst->data;
+    const size_t    nb1  = dst->nb[1];
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    queue_ptr stream = ctx.stream();
+    constexpr int WG = 256;
+
+    if (dst->type == GGML_TYPE_Q8_0) {
+        GGML_ASSERT((d_lo % QK8_0) == 0 && (pad_ne0 % QK8_0) == 0);
+        const int64_t b_lo  = d_lo / QK8_0;
+        const int64_t b_tot = d_tot / QK8_0;
+        const int64_t total = n_rows * b_tot;
+        const size_t  nwg   = (size_t) ((total + WG - 1) / WG);
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nwg * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) {
+                const int64_t gi = (int64_t) it.get_global_id(0);
+                if (gi >= total) {
+                    return;
+                }
+                const int64_t r  = gi / b_tot;
+                const int64_t b  = gi % b_tot;
+                const int64_t dr = idxs[r];
+                char * dst_blk   = dp + (size_t) dr * nb1 + (size_t) b * sizeof(block_q8_0);
+                if (b < b_lo) {
+                    cpy_blck_f32_q8_0((const char *) (sp + r * d_lo + b * QK8_0), dst_blk);
+                } else {
+                    float tmp[QK8_0];
+#pragma unroll
+                    for (int j = 0; j < QK8_0; ++j) {
+                        tmp[j] = pad_val;
+                    }
+                    cpy_blck_f32_q8_0((const char *) tmp, dst_blk);
+                }
+            });
+    } else if (dst->type == GGML_TYPE_F16) {
+        const int64_t total = n_rows * d_tot;
+        const size_t  nwg   = (size_t) ((total + WG - 1) / WG);
+        const sycl::half pad_h = sycl::vec<float, 1>(pad_val).convert<sycl::half, sycl::rounding_mode::automatic>()[0];
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nwg * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) {
+                const int64_t gi = (int64_t) it.get_global_id(0);
+                if (gi >= total) {
+                    return;
+                }
+                const int64_t r  = gi / d_tot;
+                const int64_t c  = gi % d_tot;
+                const int64_t dr = idxs[r];
+                sycl::half * dst_row = (sycl::half *) (dp + (size_t) dr * nb1);
+                dst_row[c] = (c < d_lo)
+                    ? sycl::vec<float, 1>(sp[r * d_lo + c]).convert<sycl::half, sycl::rounding_mode::automatic>()[0]
+                    : pad_h;
+            });
+    } else if (dst->type == GGML_TYPE_F32) {
+        const int64_t total = n_rows * d_tot;
+        const size_t  nwg   = (size_t) ((total + WG - 1) / WG);
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nwg * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) {
+                const int64_t gi = (int64_t) it.get_global_id(0);
+                if (gi >= total) {
+                    return;
+                }
+                const int64_t r  = gi / d_tot;
+                const int64_t c  = gi % d_tot;
+                const int64_t dr = idxs[r];
+                float * dst_row  = (float *) (dp + (size_t) dr * nb1);
+                dst_row[c] = (c < d_lo) ? sp[r * d_lo + c] : pad_val;
+            });
+    } else {
+        GGML_ABORT("ggml_sycl_op_set_rows_zero_pad: unsupported dst type %s", ggml_type_name(dst->type));
+    }
+}

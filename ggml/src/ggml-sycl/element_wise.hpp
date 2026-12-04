@@ -207,4 +207,13 @@ bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
                                    const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                    int64_t pad_rows = 0, const ggml_tensor * sub_src = nullptr);
 
+void ggml_sycl_op_gdn_beta_alpha_fused(ggml_backend_sycl_context & ctx,
+                                       const ggml_tensor * alpha, const ggml_tensor * dt,
+                                       const ggml_tensor * ssm_a, ggml_tensor * gate_out,
+                                       const ggml_tensor * beta, ggml_tensor * beta_out);
+
+void ggml_sycl_op_strided_unary_mul_fused(ggml_backend_sycl_context & ctx,
+                                          const ggml_tensor * strided_src, const ggml_tensor * other_src,
+                                          ggml_tensor * dst, ggml_unary_op uop);
+
 #endif // GGML_SYCL_ELEMENTWISE_HPP

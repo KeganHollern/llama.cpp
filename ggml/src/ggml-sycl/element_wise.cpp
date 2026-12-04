@@ -2406,3 +2406,143 @@ bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
     });
     return true;
 }
+
+void ggml_sycl_op_gdn_beta_alpha_fused(ggml_backend_sycl_context & ctx,
+                                       const ggml_tensor * alpha, const ggml_tensor * dt,
+                                       const ggml_tensor * ssm_a, ggml_tensor * gate_out,
+                                       const ggml_tensor * beta, ggml_tensor * beta_out) {
+    scope_op_debug_print scope_dbg_print(__func__, gate_out, /*num_src=*/beta_out ? 4 : 3,
+                                         beta_out ? " : fused gdn_beta_alpha" : " : fused gdn_alpha_strided");
+    GGML_ASSERT(alpha->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32 &&
+                ssm_a->type == GGML_TYPE_F32 && gate_out->type == GGML_TYPE_F32);
+    GGML_ASSERT(alpha->nb[0] == sizeof(float) && ggml_is_contiguous(gate_out));
+    const int64_t H = alpha->ne[0];
+    const int64_t T = alpha->ne[1];
+    const int64_t S = alpha->ne[2];
+    const int64_t total = H * T * S;
+    if (total == 0) {
+        return;
+    }
+
+    const float * ap = (const float *) alpha->data;
+    const float * dp = (const float *) dt->data;
+    const float * sp = (const float *) ssm_a->data;
+    float *       gp = (float *) gate_out->data;
+    const int64_t a_s1 = (int64_t) (alpha->nb[1] / sizeof(float));
+    const int64_t a_s2 = (int64_t) (alpha->nb[2] / sizeof(float));
+
+    const bool has_beta = (beta != nullptr && beta_out != nullptr);
+    const float * bp = has_beta ? (const float *) beta->data : nullptr;
+    float *       bo = has_beta ? (float *) beta_out->data : nullptr;
+    const int64_t b_s1 = has_beta ? (int64_t) (beta->nb[1] / sizeof(float)) : 0;
+    const int64_t b_s2 = has_beta ? (int64_t) (beta->nb[2] / sizeof(float)) : 0;
+    const int64_t b_s3 = has_beta ? (int64_t) (beta->nb[3] / sizeof(float)) : 0;
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    constexpr int WG = 256;
+    const size_t nwg = (size_t) ((total + WG - 1) / WG);
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(nwg * WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> it) {
+            const int64_t idx = (int64_t) it.get_global_id(0);
+            if (idx >= total) {
+                return;
+            }
+            const int64_t h  = idx % H;
+            const int64_t ts = idx / H;
+            const int64_t t  = ts % T;
+            const int64_t s  = ts / T;
+
+            const float av = ap[h + t * a_s1 + s * a_s2] + dp[h];
+            gp[idx] = op_softplus(av) * sp[h];
+
+            if (has_beta) {
+                const float bv = bp[h * b_s1 + t * b_s2 + s * b_s3];
+                bo[idx] = op_sigmoid(bv);
+            }
+        });
+}
+
+void ggml_sycl_op_strided_unary_mul_fused(ggml_backend_sycl_context & ctx,
+                                          const ggml_tensor * strided_src, const ggml_tensor * other_src,
+                                          ggml_tensor * dst, ggml_unary_op uop) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2, " : fused cont_unary_mul");
+    GGML_ASSERT(strided_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(strided_src->nb[0] == sizeof(float) && ggml_is_contiguous(other_src) && ggml_is_contiguous(dst));
+
+    const int64_t d0 = strided_src->ne[0];
+    const int64_t d1 = strided_src->ne[1];
+    const int64_t d2 = strided_src->ne[2];
+    const int64_t d3 = strided_src->ne[3];
+    const int64_t total = d0 * d1 * d2 * d3;
+    if (total == 0) {
+        return;
+    }
+
+    const float * xp = (const float *) strided_src->data;
+    const float * gp = (const float *) other_src->data;
+    float *       dp = (float *) dst->data;
+
+    const int64_t s1 = (int64_t) (strided_src->nb[1] / sizeof(float));
+    const int64_t s2 = (int64_t) (strided_src->nb[2] / sizeof(float));
+    const int64_t s3 = (int64_t) (strided_src->nb[3] / sizeof(float));
+    const bool is_silu = (uop == GGML_UNARY_OP_SILU);
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    constexpr int WG = 256;
+    const bool vec4 = (d0 % 4 == 0) && (s1 % 4 == 0) && (s2 % 4 == 0) && (s3 % 4 == 0) &&
+                      (((uintptr_t) xp | (uintptr_t) gp | (uintptr_t) dp) & 15) == 0;
+    if (vec4) {
+        const int64_t d0_4 = d0 / 4;
+        const int64_t s1_4 = s1 / 4;
+        const int64_t s2_4 = s2 / 4;
+        const int64_t s3_4 = s3 / 4;
+        const int64_t tot4 = total / 4;
+        const size_t  nwg  = (size_t) ((tot4 + WG - 1) / WG);
+        const sycl::float4 * xv = (const sycl::float4 *) xp;
+        const sycl::float4 * gv = (const sycl::float4 *) gp;
+        sycl::float4 *       dv = (sycl::float4 *) dp;
+        ctx.stream()->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nwg * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) {
+                const int64_t idx = (int64_t) it.get_global_id(0);
+                if (idx >= tot4) {
+                    return;
+                }
+                const int64_t i0 = idx % d0_4;
+                const int64_t r1 = idx / d0_4;
+                const int64_t i1 = r1 % d1;
+                const int64_t r2 = r1 / d1;
+                const int64_t i2 = r2 % d2;
+                const int64_t i3 = r2 / d2;
+                const sycl::float4 x = xv[i0 + i1 * s1_4 + i2 * s2_4 + i3 * s3_4];
+                const sycl::float4 g = gv[idx];
+                sycl::float4 u;
+                if (is_silu) {
+                    u = sycl::float4(op_silu(x.x()), op_silu(x.y()), op_silu(x.z()), op_silu(x.w()));
+                } else {
+                    u = sycl::float4(op_sigmoid(x.x()), op_sigmoid(x.y()), op_sigmoid(x.z()), op_sigmoid(x.w()));
+                }
+                dv[idx] = u * g;
+            });
+    } else {
+        const size_t nwg = (size_t) ((total + WG - 1) / WG);
+        ctx.stream()->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nwg * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) {
+                const int64_t idx = (int64_t) it.get_global_id(0);
+                if (idx >= total) {
+                    return;
+                }
+                const int64_t i0 = idx % d0;
+                const int64_t r1 = idx / d0;
+                const int64_t i1 = r1 % d1;
+                const int64_t r2 = r1 / d1;
+                const int64_t i2 = r2 % d2;
+                const int64_t i3 = r2 / d2;
+                const float x = xp[i0 + i1 * s1 + i2 * s2 + i3 * s3];
+                const float u = is_silu ? op_silu(x) : op_sigmoid(x);
+                dp[idx] = u * gp[idx];
+            });
+    }
+}

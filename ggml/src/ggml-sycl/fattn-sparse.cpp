@@ -31,7 +31,9 @@ static void sparse_fa_compact_mask(sycl::queue * stream,
                                    int32_t * __restrict__ indices,
                                    int32_t * __restrict__ count,
                                    const int64_t n_kv,
-                                   const int64_t n_kv_g) {
+                                   const int64_t n_kv_g,
+                                   const int64_t n_rows_m,
+                                   const size_t mask_s1) {
     constexpr size_t WG = 256;
     const size_t global = (size_t) GGML_PAD(n_kv, (int64_t) WG);
 
@@ -39,7 +41,17 @@ static void sparse_fa_compact_mask(sycl::queue * stream,
         sycl::nd_range<1>(sycl::range<1>(global), sycl::range<1>(WG)),
         [=](sycl::nd_item<1> item) {
             const int64_t i = (int64_t) item.get_global_id(0);
-            if (i >= n_kv || !sycl::isfinite((float) mask[i])) {
+            if (i >= n_kv) {
+                return;
+            }
+            bool keep = false;
+            for (int64_t r = 0; r < n_rows_m; ++r) {
+                if (sycl::isfinite((float) mask[(size_t) r * mask_s1 + (size_t) i])) {
+                    keep = true;
+                    break;
+                }
+            }
+            if (!keep) {
                 return;
             }
 
@@ -98,16 +110,17 @@ static void sparse_fa_gather_mask(sycl::queue * stream,
                                   const int32_t * __restrict__ indices,
                                   const int32_t * __restrict__ count,
                                   const int64_t n_kv_g,
-                                  const int64_t n_rows,
+                                  const int64_t n_rows_m,
+                                  const int64_t n_rows_q,
                                   const size_t mask_s1) {
     stream->parallel_for(
-        sycl::range<2>((size_t) n_rows, (size_t) n_kv_g),
+        sycl::range<2>((size_t) n_rows_m, (size_t) n_kv_g),
         [=](sycl::id<2> id) {
             const int64_t r    = (int64_t) id[0];
             const int64_t slot = (int64_t) id[1];
 
             sycl::half v = sycl::half(-INFINITY);
-            if (slot < (int64_t) *count) {
+            if (r < n_rows_q && slot < (int64_t) *count) {
                 v = mask[(size_t) r * mask_s1 + (size_t) indices[slot]];
             }
             mask_g[(size_t) r * n_kv_g + slot] = v;
@@ -137,14 +150,15 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
         return false;
     }
 
-    // single-token decode only; prefill amortises the scan already
-    if (Q->ne[1] != 1) {
+    // decode and small speculative verify batches (<= 8 tokens); large prefills amortise the scan already
+    if (Q->ne[1] < 1 || Q->ne[1] > 8) {
         return false;
     }
     if (K->ne[3] != 1 || V->ne[3] != 1 || mask->ne[2] != 1 || mask->ne[3] != 1) {
         return false;
     }
-    if (mask->type != GGML_TYPE_F16 || mask->ne[0] < K->ne[1]) {
+    if (mask->type != GGML_TYPE_F16 || mask->ne[0] < K->ne[1] ||
+        mask->nb[0] != sizeof(sycl::half) || (mask->nb[1] % sizeof(sycl::half)) != 0) {
         return false;
     }
     if (K->ne[2] != V->ne[2]) {
@@ -162,7 +176,8 @@ static bool sparse_fa_applicable(const ggml_tensor * dst, int64_t & n_kv_g_out) 
         return false;
     }
 
-    const int64_t n_kv_g = GGML_PAD((int64_t) n_kv_max + sparse_fa_margin(), SPARSE_FA_PAD);
+    const int64_t n_rows_q = std::min<int64_t>(Q->ne[1], mask->ne[1]);
+    const int64_t n_kv_g = GGML_PAD(n_rows_q * ((int64_t) n_kv_max + sparse_fa_margin()), SPARSE_FA_PAD);
     if (n_kv_g * SPARSE_FA_MIN_RATIO > K->ne[1]) {
         return false;
     }
@@ -177,6 +192,7 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
         return false;
     }
 
+    ggml_tensor * Q    = dst->src[0];
     ggml_tensor * K    = dst->src[1];
     ggml_tensor * V    = dst->src[2];
     ggml_tensor * mask = dst->src[3];
@@ -184,6 +200,7 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
     const int64_t n_kv     = K->ne[1];
     const int64_t n_head_k = K->ne[2];
     const int64_t n_rows_m = mask->ne[1];
+    const int64_t n_rows_q = std::min<int64_t>(Q->ne[1], mask->ne[1]);
 
     const size_t k_row = ggml_row_size(K->type, K->ne[0]);
     const size_t v_row = ggml_row_size(V->type, V->ne[0]);
@@ -206,7 +223,8 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
     stream->single_task([=]() { *d_cnt = 0; });
 
     sparse_fa_compact_mask(stream, (const sycl::half *) mask->data,
-                           d_idx, d_cnt, n_kv, n_kv_g);
+                           d_idx, d_cnt, n_kv, n_kv_g, n_rows_q,
+                           mask->nb[1] / sizeof(sycl::half));
 
     sparse_fa_gather_rows(stream, (const uint8_t *) K->data, d_K, d_idx, d_cnt,
                           k_row, K->nb[1], K->nb[2], n_kv_g, n_head_k);
@@ -215,7 +233,7 @@ bool ggml_sycl_flash_attn_ext_sparse(ggml_backend_sycl_context & ctx, ggml_tenso
                           v_row, V->nb[1], V->nb[2], n_kv_g, n_head_k);
 
     sparse_fa_gather_mask(stream, (const sycl::half *) mask->data, d_mask,
-                          d_idx, d_cnt, n_kv_g, n_rows_m,
+                          d_idx, d_cnt, n_kv_g, n_rows_m, n_rows_q,
                           mask->nb[1] / sizeof(sycl::half));
 
     if (sparse_fa_debug() && stream->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording) {
