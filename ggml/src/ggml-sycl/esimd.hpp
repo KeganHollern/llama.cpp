@@ -980,11 +980,43 @@ template <bool SR> struct xmx_traits_q2_k : xmx_traits_base<SR, 16, xmx_scale_ki
 
 // Q8_0 reorder layout: [qs: nrows*K bytes] [d: one half per 32 weights]
 // the int8 weights feed DPAS as they are, a group is one block with one scale
+// Load 8 fp16 scales per super-block (16 bytes/SB) for 16 rows via 1 transposed 2D block load (when bpr >= 4)
+// or 4 packed uint32 gathers (fallback when pitch < 64 bytes).
+template <typename HW, bool SR>
+ESIMD_INLINE void xmx_load_8_half_scales(const sycl::half *         dh,
+                                         unsigned                   pd,
+                                         unsigned                   h,
+                                         int                        bpr,
+                                         int                        row0,
+                                         int                        sb,
+                                         const simd<uint32_t, 16> & rows,
+                                         xmx_row_scales<8> &        out) {
+    using namespace sycl::ext::intel::esimd;
+    if (!SR && bpr >= 4) {
+        simd<uint32_t, 64>    raw = xmx_load_t<HW, 4, false>(dh, pd, h, sb * 4, row0);
+        simd<sycl::half, 128> rh  = raw.template bit_cast_view<sycl::half>();
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out.v[2 * j + 0] = convert<float>(simd<sycl::half, 16>(rh.template select<16, 2>(j * 32 + 0)));
+            out.v[2 * j + 1] = convert<float>(simd<sycl::half, 16>(rh.template select<16, 2>(j * 32 + 1)));
+        }
+    } else {
+        simd<uint32_t, 16> blk = (rows * bpr + sb) * 4u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            simd<uint32_t, 16>   w  = gather<uint32_t, 16>((const uint32_t *) dh, (blk + j) * 4u);
+            simd<sycl::half, 32> h2 = w.template bit_cast_view<sycl::half>();
+            out.v[2 * j + 0] = convert<float>(simd<sycl::half, 16>(h2.template select<16, 2>(0)));
+            out.v[2 * j + 1] = convert<float>(simd<sycl::half, 16>(h2.template select<16, 2>(1)));
+        }
+    }
+}
+
 template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_kind::plain> {
     struct ctx : xmx_ctx_base {
         const uint8_t *    qs;
         const sycl::half * dh;
-        unsigned           pq;
+        unsigned           pq, pd;
     };
 
     static ESIMD_INLINE ctx make(const void * vx, int nrows, int bpr, int row0) {
@@ -993,6 +1025,7 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
         c.qs = (const uint8_t *) vx;
         c.dh = (const sycl::half *) (c.qs + (size_t) nrows * bpr * QK_K);
         c.pq = xmx_pitch(bpr, QK_K);
+        c.pd = xmx_pitch(bpr, 16);
         return c;
     }
 
@@ -1002,13 +1035,8 @@ template <bool SR> struct xmx_traits_q8_0 : xmx_traits_base<SR, 16, xmx_scale_ki
 
     template <typename HW>
     static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
-        using namespace sycl::ext::intel::esimd;
-        scales_t           s;
-        simd<uint32_t, 16> blk = (rows * c.bpr + sb) * (QK_K / QK8_0);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            s.d.v[j] = convert<float>(gather<sycl::half, 16>(c.dh, (blk + j) * (uint32_t) sizeof(sycl::half)));
-        }
+        scales_t s;
+        xmx_load_8_half_scales<HW, SR>(c.dh, c.pd, c.h, c.bpr, c.row0, sb, rows, s.d);
         return s;
     }
 
@@ -1051,8 +1079,9 @@ ESIMD_INLINE simd<uint32_t, 128> xmx_iq4_unpack_slm(simd<uint32_t, 64> q, uint32
     for (int i = 0; i < 256; i += 32) {
         simd<uint32_t, 32> off  = simd<uint32_t, 32>(qb.template select<32, 1>(i)) * 4u + slm_off;
         simd<uint32_t, 32> pair = slm_gather<uint32_t, 32>(off);
-        lo8.template select<32, 1>(i) = pair & 0xFFu;
-        hi8.template select<32, 1>(i) = (pair >> 8) & 0xFFu;
+        simd<uint8_t, 128> pb = pair.template bit_cast_view<uint8_t>();
+        lo8.template select<32, 1>(i) = pb.template select<32, 4>(0);
+        hi8.template select<32, 1>(i) = pb.template select<32, 4>(1);
     }
     simd<uint32_t, 128> out;
     out.template select<64, 1>(0)  = lo8.template bit_cast_view<uint32_t>();
@@ -1067,7 +1096,7 @@ template <bool SR> struct xmx_traits_iq4_xs : xmx_traits_base<SR, 16, xmx_scale_
     struct ctx : xmx_ctx_base {
         const uint8_t * qs;
         const uint8_t * meta;
-        unsigned        pq;
+        unsigned        pq, pm;
     };
 
     static ESIMD_INLINE ctx make(const void * vx, int nrows, int bpr, int row0) {
@@ -1077,6 +1106,7 @@ template <bool SR> struct xmx_traits_iq4_xs : xmx_traits_base<SR, 16, xmx_scale_
         c.qs   = (const uint8_t *) vx;
         c.meta = c.qs + nb * (QK_K / 2);
         c.pq   = xmx_pitch(bpr, QK_K / 2);
+        c.pm   = xmx_pitch(bpr, 8);
         return c;
     }
 
@@ -1084,12 +1114,20 @@ template <bool SR> struct xmx_traits_iq4_xs : xmx_traits_base<SR, 16, xmx_scale_
         xmx_row_scales<8> d;
     };
 
+    template <typename HW>
     static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
         using namespace sycl::ext::intel::esimd;
         scales_t           s;
-        simd<uint32_t, 16> bi = rows * c.bpr + sb;
-        simd<uint32_t, 16> w0 = gather<uint32_t, 16>((const uint32_t *) c.meta, bi * 8u);
-        simd<uint32_t, 16> sl = gather<uint32_t, 16>((const uint32_t *) c.meta, bi * 8u + 4u);
+        simd<uint32_t, 16> w0, sl;
+        if (!SR && c.bpr >= 8 && (c.bpr & 1) == 0) {
+            simd<uint32_t, 32> raw = xmx_load_t<HW, 2, false>(c.meta, c.pm, c.h, sb * 2, c.row0);
+            w0 = raw.template select<16, 1>(0);
+            sl = raw.template select<16, 1>(16);
+        } else {
+            simd<uint32_t, 16> bi = rows * c.bpr + sb;
+            w0 = gather<uint32_t, 16>((const uint32_t *) c.meta, bi * 8u);
+            sl = gather<uint32_t, 16>((const uint32_t *) c.meta, bi * 8u + 4u);
+        }
         simd<uint16_t, 16> du = w0 & 0xFFFFu;
         simd<sycl::half, 16> dh = du.template bit_cast_view<sycl::half>();
         simd<float, 16>    d  = convert<float>(dh);
@@ -1106,10 +1144,11 @@ template <bool SR> struct xmx_traits_iq4_xs : xmx_traits_base<SR, 16, xmx_scale_
         simd<uint32_t, 128> a, b;
     };
 
+    template <typename HW>
     static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
         part_t p;
-        p.a = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
-        p.b = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
+        p.a = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
+        p.b = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
         return p;
     }
 
@@ -1126,7 +1165,7 @@ template <bool SR> struct xmx_traits_iq4_nl : xmx_traits_base<SR, 16, xmx_scale_
     struct ctx : xmx_ctx_base {
         const uint8_t *    qs;
         const sycl::half * dh;
-        unsigned           pq;
+        unsigned           pq, pd;
     };
 
     static ESIMD_INLINE ctx make(const void * vx, int nrows, int bpr, int row0) {
@@ -1136,6 +1175,7 @@ template <bool SR> struct xmx_traits_iq4_nl : xmx_traits_base<SR, 16, xmx_scale_
         c.qs = (const uint8_t *) vx;
         c.dh = (const sycl::half *) (c.qs + nb * (QK_K / 2));
         c.pq = xmx_pitch(bpr, QK_K / 2);
+        c.pd = xmx_pitch(bpr, 16);
         return c;
     }
 
@@ -1143,23 +1183,20 @@ template <bool SR> struct xmx_traits_iq4_nl : xmx_traits_base<SR, 16, xmx_scale_
         xmx_row_scales<8> d;
     };
 
+    template <typename HW>
     static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
-        using namespace sycl::ext::intel::esimd;
-        scales_t           s;
-        simd<uint32_t, 16> blk = (rows * c.bpr + sb) * (QK_K / QK4_NL);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            s.d.v[j] = convert<float>(gather<sycl::half, 16>(c.dh, (blk + j) * (uint32_t) sizeof(sycl::half)));
-        }
+        scales_t s;
+        xmx_load_8_half_scales<HW, SR>(c.dh, c.pd, c.h, c.bpr, c.row0, sb, rows, s.d);
         return s;
     }
 
     using part_t = typename xmx_traits_iq4_xs<SR>::part_t;
 
+    template <typename HW>
     static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
         part_t p;
-        p.a = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
-        p.b = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
+        p.a = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
+        p.b = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
         return p;
     }
 
@@ -1201,11 +1238,12 @@ template <bool SR> struct xmx_traits_iq3_xxs : xmx_traits_base<SR, 16, xmx_scale
         simd<uint32_t, 16> aux[8];
     };
 
+    template <typename HW>
     static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
         using namespace sycl::ext::intel::esimd;
         scales_t           s;
         simd<float, 16>    d   = convert<float>(gather<sycl::half, 16>(c.dh, (rows * c.bpr + sb) * (uint32_t) sizeof(sycl::half)));
-        simd<uint32_t, 128> aw = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 24 + 16, c.row0);
+        simd<uint32_t, 128> aw = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 24 + 16, c.row0);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             simd<uint32_t, 16> ax = aw.template select<16, 1>(j * 16);
@@ -1219,9 +1257,10 @@ template <bool SR> struct xmx_traits_iq3_xxs : xmx_traits_base<SR, 16, xmx_scale
         simd<uint32_t, 128> q;
     };
 
+    template <typename HW>
     static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
         part_t p;
-        p.q = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 24 + part * 8, c.row0);
+        p.q = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 24 + part * 8, c.row0);
         return p;
     }
 
@@ -1267,7 +1306,7 @@ template <bool SR> struct xmx_traits_q4_0 : xmx_traits_base<SR, 16, xmx_scale_ki
     struct ctx : xmx_ctx_base {
         const uint8_t *    qs;
         const sycl::half * dh;
-        unsigned           pq;
+        unsigned           pq, pd;
     };
 
     static ESIMD_INLINE ctx make(const void * vx, int nrows, int bpr, int row0) {
@@ -1277,6 +1316,7 @@ template <bool SR> struct xmx_traits_q4_0 : xmx_traits_base<SR, 16, xmx_scale_ki
         c.qs = (const uint8_t *) vx;
         c.dh = (const sycl::half *) (c.qs + nb * (QK_K / 2));
         c.pq = xmx_pitch(bpr, QK_K / 2);
+        c.pd = xmx_pitch(bpr, 16);
         return c;
     }
 
@@ -1284,23 +1324,20 @@ template <bool SR> struct xmx_traits_q4_0 : xmx_traits_base<SR, 16, xmx_scale_ki
         xmx_row_scales<8> d;
     };
 
+    template <typename HW>
     static ESIMD_INLINE scales_t load_scales(const ctx & c, int sb, const simd<uint32_t, 16> & rows) {
-        using namespace sycl::ext::intel::esimd;
-        scales_t           s;
-        simd<uint32_t, 16> blk = (rows * c.bpr + sb) * (QK_K / QK4_0);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            s.d.v[j] = convert<float>(gather<sycl::half, 16>(c.dh, (blk + j) * (uint32_t) sizeof(sycl::half)));
-        }
+        scales_t s;
+        xmx_load_8_half_scales<HW, SR>(c.dh, c.pd, c.h, c.bpr, c.row0, sb, rows, s.d);
         return s;
     }
 
     using part_t = typename xmx_traits_iq4_xs<SR>::part_t;
 
+    template <typename HW>
     static ESIMD_INLINE part_t load_part(const ctx & c, int sb, int part) {
         part_t p;
-        p.a = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
-        p.b = xmx_load_t<8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
+        p.a = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16, c.row0);
+        p.b = xmx_load_t<HW, 8, SR>(c.qs, c.pq, c.h, sb * 32 + part * 16 + 8, c.row0);
         return p;
     }
 
@@ -1763,7 +1800,7 @@ ESIMD_INLINE void xmx_mul_mat_id_body(const void *    vx_base,
     const void * vx_e = (const char *) vx_base + (size_t) i02 * expert_weight_stride;
     const void * vg_e = FUSED ? ((const char *) vg_base + (size_t) i02 * expert_weight_stride) : vx_e;
     const char * y_e  = vy_base + (size_t) tok * src1_token_stride + (size_t) slot * src1_row_stride;
-    xmx_mul_mat<T, 1, KS_MAX, FUSED>(vx_e, vg_e, y_e, dst_slot, ncols, nrows, 1,
+    xmx_mul_mat<ggml_sycl_xmx::xe2, T, 1, KS_MAX, FUSED>(vx_e, vg_e, y_e, dst_slot, ncols, nrows, 1,
                                      stride_y_bytes, nrows, glu_op, tile, lid, ks);
 }
 
@@ -1891,10 +1928,11 @@ ESIMD_INLINE void xmx_mul_mat_id_grouped_core(const void *          vx_e,
     }
 
     for (int sb = lid; sb < bpr; sb += ks) {
-        auto                 sc = T::load_scales(c, sb, rows_u);
+        using HW = ggml_sycl_xmx::xe2;
+        auto                 sc = T::template load_scales<HW>(c, sb, rows_u);
         typename T::scales_t scg;
         if constexpr (FUSED) {
-            scg = T::load_scales(cg, sb, rows_g);
+            scg = T::template load_scales<HW>(cg, sb, rows_g);
         }
 
         simd<float, 8 * RC> d8f[1];
@@ -1907,10 +1945,10 @@ ESIMD_INLINE void xmx_mul_mat_id_grouped_core(const void *          vx_e,
 
 #pragma unroll
         for (int part = 0; part < 2; ++part) {
-            const auto         pd = T::load_part(c, sb, part);
+            const auto         pd = T::template load_part<HW>(c, sb, part);
             typename T::part_t pdg;
             if constexpr (FUSED) {
-                pdg = T::load_part(cg, sb, part);
+                pdg = T::template load_part<HW>(cg, sb, part);
             }
 
             simd<uint32_t, 16 * RC> A2[1];
