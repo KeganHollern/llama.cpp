@@ -237,6 +237,7 @@ struct fa_dpas_params {
     int64_t        nb21, nb22, nb23;
     int64_t        nb31, nb33;
     fattn_bias_indexed bias;
+    bool               mask_skip;
 };
 
 // One work-group = one KV head x nq query tokens x one slice of the keys: S = Q K^T by s8 x s4 / s8 x s8 DPAS on the
@@ -448,6 +449,24 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 };
 
                 for (int t0 = k_begin; t0 < k_end; t0 += TK) {
+                    // Exact mask-driven tile skip (causal upper-triangle, SWA out-of-window, and padded KV slots).
+                    if (mrow && p.mask_skip) {
+                        const int c_end = sycl::min(c0 + p.nq, p.ne01);
+                        const int nc    = c_end - c0;
+                        const int nk    = sycl::min(t0 + TK, k_end) - t0;
+                        bool active = false;
+                        for (int e = tid; e < nc * nk; e += FA_DPAS_WG) {
+                            const int c = c0 + e / nk;
+                            const int j = t0 + e % nk;
+                            if (sycl::isfinite(static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]))) {
+                                active = true;
+                                break;
+                            }
+                        }
+                        if (!sycl::any_of_group(it.get_group(), active)) {
+                            continue;
+                        }
+                    }
                     if constexpr (ST) {
                         stage(Kh, p.nb11, t0);
                         it.barrier(sycl::access::fence_space::local_space);
@@ -674,6 +693,8 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.nb23 = V->nb[3];
     p.nb31 = mask ? mask->nb[1] : 0;
     p.nb33 = mask ? mask->nb[3] : 0;
+    static const int fa_mask_skip = ggml_sycl_get_env("GGML_SYCL_FA_MASK_SKIP", 1);
+    p.mask_skip = (fa_mask_skip != 0);
 
     // split the keys so that all work-groups run in one wave, bounded by actual SLM occupancy per Xe2 core
     constexpr int RMAX       = 16 * NR16;
@@ -749,7 +770,8 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
 
     // Single query-chunk launches (nrows <= 32) at D=256 stream K/V once from DRAM:
     // 16-byte coalesced SLM staging (ST=1) keeps all 16 sub-groups busy (KG=8 for NR16=1, KG=4 TC=1 for NR16=2).
-    if (D == 256 && aligned16 && nrows <= 32) {
+    // Single/small query-chunk launches (decode & speculative verify, nrows <= 128) at D=256 use 16-byte coalesced SLM staging (ST=1).
+    if (D == 256 && aligned16 && nrows <= 128) {
         if (rows16) {
             fattn_dpas_case<256, 1, 8, 1, 1, Q8>(ctx, dst);
         } else {
@@ -942,8 +964,8 @@ static void fattn_dpas_f16_kernel(const fa_dpas_params p, const int nkvh, const 
                 };
 
                 for (int t0 = k_begin; t0 < k_end; t0 += TK) {
-                    // Exact mask-driven tile skip for prompt prefill (causal upper-triangle and SWA out-of-window tiles).
-                    if (mrow && p.ne01 >= 16) {
+                    // Exact mask-driven tile skip (causal upper-triangle, SWA out-of-window, and padded KV slots).
+                    if (mrow && (p.mask_skip || p.ne01 >= 16)) {
                         const int c_end = sycl::min(c0 + p.nq, p.ne01);
                         const int nc    = c_end - c0;
                         const int nk    = sycl::min(t0 + TK, k_end) - t0;
@@ -1183,6 +1205,8 @@ static void fattn_dpas_f16_case(ggml_backend_sycl_context & ctx, ggml_tensor * d
     p.nb23  = V->nb[3];
     p.nb31  = mask ? mask->nb[1] : 0;
     p.nb33  = mask ? mask->nb[3] : 0;
+    static const int fa_mask_skip = ggml_sycl_get_env("GGML_SYCL_FA_MASK_SKIP", 1);
+    p.mask_skip = (fa_mask_skip != 0);
     if constexpr (BIAS) {
         const ggml_tensor * bias      = dst->src[6];
         const ggml_tensor * bias_idxs = dst->src[7];
@@ -1266,7 +1290,9 @@ template <bool BIAS> static void fattn_dpas_f16_dispatch(ggml_backend_sycl_conte
     // Single query-chunk launches (nrows <= 32) stream K/V once from DRAM: 16-byte coalesced SLM staging (ST=1)
     // reaches ~95-100% of GDDR6 bandwidth. Multi-chunk launches (nrows > 32) reuse K/V in L2 across chunks,
     // where direct global loads (ST=0) with wider KG=8 tiles halve barrier/softmax overhead.
-    if (aligned16 && nrows <= 32) {
+    // Decode and speculative verify (nrows <= 128 for D <= 256; nrows <= 32 for D == 512 where TK=32) use 16-byte coalesced SLM staging (ST=1).
+    const int st1_max_rows = (D <= 256) ? 128 : 32;
+    if (aligned16 && nrows <= st1_max_rows) {
         switch (D) {
             case 64:
                 if (rows16) {
