@@ -2251,12 +2251,12 @@ struct ggml_backend_meta_context {
                             break;
                         }
                         std::unique_lock<std::mutex> lk(mtx);
-                        sleeping.store(true, std::memory_order_release);
+                        sleeping.store(true, std::memory_order_seq_cst);
                         cv.wait(lk, [&]() {
-                            return job_seq.load(std::memory_order_acquire) != seen ||
-                                   stop.load(std::memory_order_acquire);
+                            return job_seq.load(std::memory_order_seq_cst) != seen ||
+                                   stop.load(std::memory_order_seq_cst);
                         });
-                        sleeping.store(false, std::memory_order_relaxed);
+                        sleeping.store(false, std::memory_order_release);
                         next = job_seq.load(std::memory_order_acquire);
                         if (next == seen && stop.load(std::memory_order_acquire)) {
                             break;
@@ -2272,8 +2272,8 @@ struct ggml_backend_meta_context {
         void dispatch(ggml_cgraph * g) {
             pending_graph = g;
             const uint64_t next = job_seq.load(std::memory_order_relaxed) + 1;
-            job_seq.store(next, std::memory_order_release);
-            if (sleeping.load(std::memory_order_acquire)) {
+            job_seq.store(next, std::memory_order_seq_cst);
+            if (sleeping.load(std::memory_order_seq_cst)) {
                 std::lock_guard<std::mutex> lk(mtx);
                 cv.notify_one();
             }
