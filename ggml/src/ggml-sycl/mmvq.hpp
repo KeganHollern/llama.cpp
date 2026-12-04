@@ -215,4 +215,22 @@ bool ggml_sycl_mul_mat_vec_q_id_glu_xmx(
     bool               split_gate_up = false,
     bool               swapped       = false);
 
+bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_xmx(
+    int                device,
+    const void *       vx,
+    const void *       vy,
+    float *            scale_dst,
+    float *            silu_dst,
+    int                ncols,
+    int                nrows,
+    int                ncols_dst,
+    int                stride_col_y_bytes,
+    int                ldd,
+    int                lds,
+    float              hc_scale,
+    int                view_col_off,
+    int                view_ne0,
+    bool               write_scale,
+    dpct::queue_ptr    stream);
+
 #endif // GGML_SYCL_MMVQ_HPP
