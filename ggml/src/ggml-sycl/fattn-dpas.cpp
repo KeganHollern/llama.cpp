@@ -87,7 +87,9 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
         return false;
     }
     static const int fa_dpas_f16_bias_pp = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_F16_BIAS_PP", 1);
-    const bool allow_large_q = is_f16_kv && bias_indexed && fa_dpas_f16_bias_pp != 0;
+    static const int fa_dpas_q_pp        = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_Q_PP", 1);
+    const bool allow_large_q = (is_f16_kv && bias_indexed && fa_dpas_f16_bias_pp != 0) ||
+                               (!is_f16_kv && fa_dpas_q_pp != 0);
     if (Q->ne[1] < 1 || (!allow_large_q && Q->ne[1] > FA_DPAS_MAX_Q) || K->ne[1] < 1) {
         return false;
     }
@@ -127,8 +129,9 @@ bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst
     // (head sizes with an odd block count, e.g. 96, put every other head 2 bytes into a dword)
     // so a row's first/last dword may hold 2 bytes outside it; aligned dwords never cross the 128-byte buffer alignment
     for (const ggml_tensor * t : { K, V }) {
+        const uintptr_t addr = t->data ? (uintptr_t) t->data : (uintptr_t) t->view_offs;
         if (t->nb[0] != ggml_type_size(t->type) || t->nb[1] % 2 != 0 || t->nb[2] % 2 != 0 || t->nb[3] % 2 != 0 ||
-            (uintptr_t) t->data % 2 != 0) {
+            addr % 2 != 0) {
             return false;
         }
     }
@@ -728,7 +731,7 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
 
     dpct::queue_ptr stream = ctx.stream();
     // the large register file pays off for 32-row launches from about 4K keys
-    if (NR16 == 2 && ne11 >= 4096) {
+    if (NR16 == 2 && (ne11 >= 4096 || ne01 >= 32)) {
         fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8>(p, nkvh, ne03, stream);
     } else {
         fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8>(p, nkvh, ne03, stream);
