@@ -464,9 +464,16 @@ private:
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    static constexpr int GF_CACHE_SIZE = 16;
+    std::array<llm_graph_result_ptr, GF_CACHE_SIZE> gf_cache;
+    std::array<uint64_t, GF_CACHE_SIZE>             gf_cache_lru = {};
+    uint64_t                                        gf_cache_tick = 0;
+    bool                                            gf_cache_enable = true;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    void reset_gf_cache();
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
