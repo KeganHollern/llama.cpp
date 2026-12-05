@@ -233,4 +233,21 @@ bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_xmx(
     bool               write_scale,
     dpct::queue_ptr    stream);
 
+bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_bf16_xmx(
+    int                device,
+    const void *       vx,
+    const float *      vy,
+    float *            scale_dst,
+    float *            silu_dst,
+    int                ncols,
+    int                nrows,
+    int                ncols_dst,
+    int                ldd,
+    int                lds,
+    float              hc_scale,
+    int                view_col_off,
+    int                view_ne0,
+    bool               write_scale,
+    dpct::queue_ptr    stream);
+
 #endif // GGML_SYCL_MMVQ_HPP

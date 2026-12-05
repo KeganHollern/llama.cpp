@@ -10453,6 +10453,20 @@ static int ggml_sycl_try_fuse_q8_0_hc_scale_silu(ggml_backend_sycl_context & ctx
         return 0;
     }
     const queue_ptr stream           = ctx.stream();
+    static const int q8_hc_bf16_xmx  = ggml_sycl_get_env("GGML_SYCL_Q8_HC_BF16_XMX", 1);
+    if (q8_hc_bf16_xmx && ne11 >= 2 && ne11 <= 8 && ne01 <= 512) {
+        scope_op_debug_print scope_dbg_print(__func__, m.silu_node, /*num_src=*/2, " : fused q8_0_hc_scale_silu (BF16-XMX direct)");
+        SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+        if (ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_bf16_xmx(
+                ctx.device, m.w->data, (const float *) m.act->data,
+                m.has_view ? (float *) m.scale_node->data : nullptr,
+                (float *) m.silu_node->data,
+                (int) ne00, (int) ne01, (int) ne11,
+                (int) m.scale_node->ne[0], (int) m.silu_node->ne[0],
+                m.scale, m.view_col_off, m.view_ne0, m.has_view, stream)) {
+            return m.skip;
+        }
+    }
     const int       src1_padded_cols = GGML_PAD((int) ne00, MATRIX_ROW_PADDING);
     const int       stride_y_bytes   = src1_padded_cols * (int) sizeof(block_q8_1) / QK8_1;
     ggml_sycl_pool_alloc<char> src1_q8_alloc;

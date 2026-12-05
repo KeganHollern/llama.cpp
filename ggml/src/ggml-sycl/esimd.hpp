@@ -8,6 +8,9 @@
 
 #ifdef GGML_SYCL_MMVQ_HAS_XMX
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#ifdef GGML_SYCL_HAS_BF16
+#include <sycl/ext/oneapi/bfloat16.hpp>
+#endif
 #endif
 
 namespace ggml_sycl_esimd {
@@ -1843,6 +1846,186 @@ static void xmx_mul_mat_hc_silu_ncols(
         }
     }
 }
+
+#ifdef GGML_SYCL_HAS_BF16
+// Direct F32->BF16 Xe2 XMX DPAS for narrow-M Q8_0 hc_down_inject + scale + SiLU (zero quantize_row_q8_1 launch).
+template <int RC>
+static void xmx_mul_mat_q8_0_bf16_hc_silu_launch(
+        const void * vx, const float * vy, float * scale_dst, float * silu_dst,
+        const int ncols, const int nrows, const int ncv,
+        const int ldd, const int lds,
+        const float hc_scale, const int view_col_off, const int view_ne0, const bool write_scale,
+        dpct::queue_ptr stream) {
+    using namespace sycl::ext::intel::esimd;
+    namespace xmx = sycl::ext::intel::esimd::xmx;
+    using bf16 = sycl::ext::oneapi::bfloat16;
+
+    constexpr int NT     = XMX_ROWS; // 16
+    constexpr int KS_MAX = 32;
+    GGML_ASSERT(ncols % QK_K == 0);
+    const size_t   n_tiles = (nrows + NT - 1) / NT;
+    const int      bpr     = ncols / QK_K;
+    int ks = 1;
+    while (ks * 2 <= KS_MAX && ks * 2 <= bpr) {
+        ks *= 2;
+    }
+    const int8_t *     qs = (const int8_t *) vx;
+    const sycl::half * dh = (const sycl::half *) (qs + (size_t) nrows * ncols);
+    const unsigned     pq = (unsigned) ncols - 1u;
+    const unsigned     pd = (unsigned) ((ncols / 32) * 2) - 1u;
+    const unsigned     hm = (unsigned) nrows - 1u;
+
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_tiles * (size_t) ks), sycl::range<1>((size_t) ks)),
+            sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<128> },
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                constexpr uint32_t slm_bytes = (uint32_t) (KS_MAX * RC * NT * sizeof(float));
+                slm_init<slm_bytes>();
+
+                const int tile = (int) it.get_group(0);
+                const int lid  = (int) it.get_local_id(0);
+                const int row0 = tile * NT;
+
+                simd<float, RC * NT> Cf = 0.0f;
+                for (int sb = lid; sb < bpr; sb += ks) {
+                    simd<uint32_t, 64> du = load_2d<uint32_t, 4, NT, 1, true, false>(
+                        (const uint32_t *) dh, pd, hm, pd, sb * 4, row0);
+                    simd<sycl::half, 128> dhv = du.template bit_cast_view<sycl::half>();
+#pragma unroll
+                    for (int g = 0; g < 8; ++g) {
+                        const int blk = sb * 8 + g;
+                        simd<sycl::half, NT> sc_h = dhv.template select<NT, 2>((g >> 1) * 32 + (g & 1));
+                        simd<float, NT>      sc_f = convert<float>(sc_h);
+
+                        simd<uint32_t, 128> qu = load_2d<uint32_t, 8, NT, 1, true, false>(
+                            (const uint32_t *) qs, pq, hm, pq, blk * 8, row0);
+                        simd<int8_t, 512> qb = qu.template bit_cast_view<int8_t>();
+
+                        simd<float, RC * NT> Ctmp = 0.0f;
+#pragma unroll
+                        for (int half_k = 0; half_k < 2; ++half_k) {
+                            simd<bf16, 256> B;
+#pragma unroll
+                            for (int dw = 0; dw < 4; ++dw) {
+                                simd<int8_t, 64>   q64   = qb.template select<64, 1>((half_k * 4 + dw) * 64);
+                                simd<bf16, 64>     qbf   = convert<bf16>(convert<float>(q64));
+                                simd<uint32_t, 32> qbf32 = qbf.template bit_cast_view<uint32_t>();
+                                B.template bit_cast_view<uint32_t>().template select<16, 1>((2 * dw + 0) * 16) = qbf32.template select<16, 2>(0);
+                                B.template bit_cast_view<uint32_t>().template select<16, 1>((2 * dw + 1) * 16) = qbf32.template select<16, 2>(1);
+                            }
+                            simd<float, RC * 16> af;
+#pragma unroll
+                            for (int c = 0; c < RC; ++c) {
+                                const int col = (c < ncv) ? c : (ncv - 1);
+                                af.template select<16, 1>(c * 16) = block_load<float, 16>(vy + (size_t) col * ncols + (size_t) (blk * 32 + half_k * 16));
+                            }
+                            Ctmp = xmx::dpas<8, RC, float, float>(Ctmp, B, convert<bf16>(af));
+                        }
+#pragma unroll
+                        for (int c = 0; c < RC; ++c) {
+                            Cf.template select<NT, 1>(c * NT) += Ctmp.template select<NT, 1>(c * NT) * sc_f;
+                        }
+                    }
+                }
+
+                if (ks > 1) {
+                    const uint32_t stride_b = (uint32_t) (RC * NT * sizeof(float));
+                    const uint32_t base0    = (uint32_t) lid * stride_b;
+#pragma unroll
+                    for (int c = 0; c < RC; ++c) {
+                        slm_block_store<float, NT>(base0 + (uint32_t) (c * NT * sizeof(float)), Cf.template select<NT, 1>(c * NT));
+                    }
+                    barrier();
+                    for (int step = ks >> 1; step > 0; step >>= 1) {
+                        if (lid < step) {
+                            const uint32_t bp = (uint32_t) (lid + step) * stride_b;
+#pragma unroll
+                            for (int c = 0; c < RC; ++c) {
+                                Cf.template select<NT, 1>(c * NT) += slm_block_load<float, NT>(bp + (uint32_t) (c * NT * sizeof(float)));
+                            }
+                            if (step > 1) {
+#pragma unroll
+                                for (int c = 0; c < RC; ++c) {
+                                    slm_block_store<float, NT>(base0 + (uint32_t) (c * NT * sizeof(float)), Cf.template select<NT, 1>(c * NT));
+                                }
+                            }
+                        }
+                        if (step > 1) {
+                            barrier();
+                        }
+                    }
+                    if (lid != 0) {
+                        return;
+                    }
+                }
+
+                Cf *= hc_scale;
+                if (write_scale) {
+                    if (row0 + NT <= nrows && ldd % 4 == 0 && (uintptr_t) scale_dst % 16 == 0) {
+#pragma unroll
+                        for (int m = 0; m < RC; ++m) {
+                            if (m < ncv) {
+                                block_store<float, NT>(scale_dst + (size_t) m * ldd + row0, Cf.template select<NT, 1>(m * NT));
+                            }
+                        }
+                    } else {
+                        simd<uint32_t, NT> lane(0, 1);
+                        simd_mask<NT>      in_rows = (lane + row0) < (uint32_t) nrows;
+#pragma unroll
+                        for (int m = 0; m < RC; ++m) {
+                            if (m < ncv) {
+                                scatter<float, NT>(scale_dst + (size_t) m * ldd + row0, lane * (uint32_t) sizeof(float),
+                                                   Cf.template select<NT, 1>(m * NT), in_rows);
+                            }
+                        }
+                    }
+                }
+                const int v_end = view_col_off + view_ne0;
+                if (row0 < v_end && row0 + NT > view_col_off) {
+                    simd<float, RC * NT> Cs = Cf / (1.0f + exp(-Cf));
+                    if (row0 >= view_col_off && row0 + NT <= v_end && lds % 4 == 0 && (uintptr_t) silu_dst % 16 == 0) {
+                        const int s_off = row0 - view_col_off;
+#pragma unroll
+                        for (int m = 0; m < RC; ++m) {
+                            if (m < ncv) {
+                                block_store<float, NT>(silu_dst + (size_t) m * lds + s_off, Cs.template select<NT, 1>(m * NT));
+                            }
+                        }
+                    } else {
+                        simd<int, NT>      lane(0, 1);
+                        simd<int, NT>      r_idx     = lane + row0;
+                        simd_mask<NT>      mask      = (r_idx >= view_col_off) & (r_idx < v_end);
+                        simd<uint32_t, NT> byte_offs = convert<uint32_t>(r_idx - view_col_off) * (uint32_t) sizeof(float);
+#pragma unroll
+                        for (int m = 0; m < RC; ++m) {
+                            if (m < ncv) {
+                                scatter<float, NT>(silu_dst + (size_t) m * lds, byte_offs,
+                                                   Cs.template select<NT, 1>(m * NT), mask);
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
+static void xmx_mul_mat_q8_0_bf16_hc_silu_ncols(
+        const void * vx, const float * vy, float * scale_dst, float * silu_dst,
+        const int ncols, const int nrows, const int ncols_dst,
+        const int ldd, const int lds,
+        const float hc_scale, const int view_col_off, const int view_ne0, const bool write_scale,
+        dpct::queue_ptr stream) {
+    switch (ncols_dst) {
+        case 2: xmx_mul_mat_q8_0_bf16_hc_silu_launch<2>(vx, vy, scale_dst, silu_dst, ncols, nrows, ncols_dst, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream); break;
+        case 3: xmx_mul_mat_q8_0_bf16_hc_silu_launch<3>(vx, vy, scale_dst, silu_dst, ncols, nrows, ncols_dst, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream); break;
+        case 4: xmx_mul_mat_q8_0_bf16_hc_silu_launch<4>(vx, vy, scale_dst, silu_dst, ncols, nrows, ncols_dst, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream); break;
+        case 5:
+        case 6: xmx_mul_mat_q8_0_bf16_hc_silu_launch<6>(vx, vy, scale_dst, silu_dst, ncols, nrows, ncols_dst, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream); break;
+        default: xmx_mul_mat_q8_0_bf16_hc_silu_launch<8>(vx, vy, scale_dst, silu_dst, ncols, nrows, ncols_dst, ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream); break;
+    }
+}
+#endif
 
 // MoE (MUL_MAT_ID) XMX DPAS launcher: reuses xmx_mul_mat<T, 1, ks_max, FUSED> across (tile, slot, tok).
 // FUSED=true computes up (vx_base) * act(gate (vg_base)) with glu_op in a single pass.
