@@ -17,5 +17,6 @@
 
 void ggml_sycl_op_get_rows(ggml_backend_sycl_context & ctx, ggml_tensor *dst);
 void ggml_sycl_op_get_rows_back(ggml_backend_sycl_context & ctx, ggml_tensor *dst);
+void ggml_sycl_op_get_rows_f32_batch(ggml_backend_sycl_context & ctx, ggml_tensor * const * dsts, int count);
 
 #endif // GGML_SYCL_GETROWS_HPP

@@ -38,3 +38,31 @@ struct ggml_sycl_conv_window_match {
 bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_sycl_conv_window_match & m);
 void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_window_match & m,
                                bool use_direct_cache_state = false);
+
+// Match build_conv_state_replay() + SSM_CONV [+ ADD] [+ SILU]:
+//   [optional build_rs GET_ROWS(cache, s_copy)] -> GET_ROWS(hist, win_cols) ->
+//   CONCAT(win, x, dim=1) -> CPY(tail, hist_dst) & CONT(TRANSPOSE(cols)) -> SSM_CONV [+ ADD] [+ SILU]
+struct ggml_sycl_conv_replay_match {
+    const ggml_tensor * hist_get_rows = nullptr; // optional build_rs GET_ROWS(cache, s_copy) (elided when n_seqs==1)
+    int64_t             hist_blk_off  = 0;       // float offset inside cache row
+    const ggml_tensor * win_get_rows  = nullptr; // GET_ROWS(hist, win_cols)
+    const ggml_tensor * concat        = nullptr; // CONCAT(win, x, dim=1)
+    const ggml_tensor * cpy           = nullptr; // CPY(tail, hist_dst)
+    const ggml_tensor * cont          = nullptr; // CONT(TRANSPOSE(cols))
+    ggml_tensor *       conv          = nullptr; // SSM_CONV
+    ggml_tensor *       add           = nullptr; // optional channel bias ADD
+    ggml_tensor *       out           = nullptr; // final output (conv or silu)
+    int                 hist_idx      = -1;
+    int                 win_idx       = -1;
+    int                 concat_idx    = -1;
+    int                 conv_idx      = -1;
+    int                 last_idx      = -1;
+    int64_t             tail_col0     = 0;
+    int64_t             n_dst         = 0;
+    bool                apply_silu    = false;
+};
+
+bool ggml_sycl_match_conv_replay(const ggml_cgraph * cgraph, int concat_idx, ggml_sycl_conv_replay_match & m);
+void ggml_sycl_ssm_conv_replay(ggml_backend_sycl_context & ctx, const ggml_sycl_conv_replay_match & m,
+                               bool use_direct_cache_state = false);
+
