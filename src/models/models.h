@@ -3176,13 +3176,23 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        // Optional per-step view slices for unrolled greedy MTP drafting
+        struct step_slice {
+            int64_t       t0         = 0;
+            int64_t       nt         = 0;
+            int64_t       n_fut_zero = 0;
+            ggml_tensor * k_idxs     = nullptr;
+            ggml_tensor * v_idxs     = nullptr;
+        };
+
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+              const step_slice *  slice = nullptr);
 
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
@@ -3193,7 +3203,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * sel,
                         int64_t   n_sel,
                           float   kq_scale,
-                            int   il);
+                            int   il,
+              const step_slice *  slice = nullptr);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
@@ -3204,7 +3215,8 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+              const step_slice *  slice = nullptr);
 
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,

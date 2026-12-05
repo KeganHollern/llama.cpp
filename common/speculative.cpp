@@ -2002,6 +2002,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    dev_rows       = false;
     bool    defer_catchup  = false;
     bool    unroll_greedy  = false;
+    bool    unroll_kv      = false;
     int32_t n_batch_tgt    = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
@@ -2117,13 +2118,22 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const char * env_defer  = getenv("GGML_MTP_DEFER_CATCHUP");
         const char * env_unroll = getenv("GGML_MTP_UNROLL");
         defer_catchup = !is_mem_shared && !chain_heads && (env_defer == nullptr || atoi(env_defer) != 0);
-        unroll_greedy = is_mem_shared && this->params.backend_sampling && this->params.n_max > 1 &&
-                        (env_unroll == nullptr || atoi(env_unroll) != 0);
+        char dft_arch[64] = {0};
+        const bool is_qwen4exp = llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", dft_arch, sizeof(dft_arch)) > 0 &&
+                                 std::strcmp(dft_arch, "qwen4exp") == 0;
+        const bool env_unroll_on = (env_unroll == nullptr || atoi(env_unroll) != 0);
+        unroll_greedy = is_mem_shared && this->params.backend_sampling && this->params.n_max > 1 && env_unroll_on;
+        unroll_kv     = !is_mem_shared && !chain_heads && is_qwen4exp &&
+                        this->params.backend_sampling && this->params.n_max > 1 && env_unroll_on;
         if (unroll_greedy) {
             llama_set_mtp_draft_steps(ctx_dft, this->params.n_max);
+        } else if (unroll_kv) {
+            // Reserve graph node budget for n_max unrolled steps, then start at 1 for prefill
+            llama_set_mtp_draft_steps(ctx_dft, this->params.n_max);
+            llama_set_mtp_draft_steps(ctx_dft, 1);
         }
-        SPC_TRC("- target h rows on the device: %s, defer_catchup: %s, unroll_greedy: %s\n",
-                dev_rows ? "yes" : "no", defer_catchup ? "yes" : "no", unroll_greedy ? "yes" : "no");
+        SPC_TRC("- target h rows on the device: %s, defer_catchup: %s, unroll_greedy: %s, unroll_kv: %s\n",
+                dev_rows ? "yes" : "no", defer_catchup ? "yes" : "no", unroll_greedy ? "yes" : "no", unroll_kv ? "yes" : "no");
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2170,6 +2180,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         for (int32_t k = 0; k < def.n_keep; ++k) {
             const int32_t idx = batch.add(def.toks[k].id, def.toks[k].pos, seq_id, false);
             batch.set_embd_state(idx, { def.h_rows.data() + (size_t) k * n_embd, 1, (size_t) n_embd });
+        }
+        if (unroll_kv) {
+            llama_set_mtp_draft_steps(ctx_dft, 1);
         }
         llama_set_skip_h_nextn_extract(ctx_dft, true);
         const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
@@ -2354,6 +2367,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             auto * mem_dft = llama_get_memory(ctx_dft);
 
+            if (unroll_kv) {
+                llama_set_mtp_draft_steps(ctx_dft, 1);
+            }
             bool ok = true;
             for (int head = 0; head < n_mtp_layers; ++head) {
                 if (chain_heads) {
@@ -2496,8 +2512,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
-        // Fast path: unroll all greedy steps in a single graph for shared-KV assistants (e.g. Gemma-4)
-        if (unroll_greedy && is_mem_shared && n_drafting == 1 && params.p_min <= 0.0f && batch.size() == 1) {
+        // Fast path: unroll all greedy steps in a single graph (shared-KV assistants or KV-backed qwen4exp MTP)
+        if (((unroll_greedy && is_mem_shared && batch.size() == 1) ||
+             (unroll_kv && !is_mem_shared && batch.size() + (params.n_max - 1) <= (int) llama_n_ubatch(ctx_dft))) &&
+            n_drafting == 1 && params.p_min <= 0.0f) {
             llama_seq_id active_seq = -1;
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (drafting[seq_id]) {
@@ -2506,6 +2524,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
             if (active_seq >= 0 && backend_chain_mode[active_seq] == 1 && dparams[active_seq].result_q == nullptr) {
+                if (unroll_kv) {
+                    // Append placeholder slots at pos0+1..pos0+n_max-1 so KV/kpool allocate their exact cells;
+                    // graph_mtp feeds step s-1 argmax token and residual h directly into step s on-device.
+                    const auto & dp = dparams[active_seq];
+                    for (int32_t s = 1; s < params.n_max; ++s) {
+                        const int32_t pidx = batch.add(dp.id_last, dp.pos0 + s, active_seq, false);
+                        batch.set_embd_state(pidx, { pending_h[active_seq].data(), 1, (size_t) n_embd });
+                    }
+                }
                 llama_set_mtp_draft_steps(ctx_dft, params.n_max);
                 llama_set_skip_h_nextn_extract(ctx_dft, true);
                 const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
@@ -2526,7 +2553,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 return;
             }
         }
-        if (unroll_greedy) {
+        if (unroll_greedy || unroll_kv) {
             llama_set_mtp_draft_steps(ctx_dft, 1);
         }
 
