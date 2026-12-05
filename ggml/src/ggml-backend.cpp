@@ -10,6 +10,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -1269,6 +1270,35 @@ struct ggml_backend_sched {
     int n_prefetched;
     int prefetch_split;     // the split that reads the prefetched inputs
     int prefetch_backend_id; // the backend that copies them
+
+    // multi-shape plan cache (CPU metadata only; shares galloc->buffers[] VRAM)
+    struct sched_plan {
+        struct ggml_cgraph *              orig_graph;
+        uint64_t                          buf_gen;
+        int                               n_copies;
+        int                               cur_copy;
+        int                               graph_size;
+        struct ggml_hash_set              hash_set;
+        int *                             hv_tensor_backend_ids;
+        struct ggml_tensor **             hv_tensor_copies;
+        bool *                            hv_tensor_requires_copy;
+        struct ggml_cgraph                graph;
+        struct ggml_backend_sched_split * splits;
+        int                               n_splits;
+        int                               splits_capacity;
+        struct ggml_tensor **             graph_inputs;
+        int                               n_graph_inputs;
+        int                               graph_inputs_capacity;
+        struct ggml_context *             ctx;
+        char *                            context_buffer;
+        size_t                            context_buffer_size;
+    };
+    struct ggml_cgraph * active_orig_graph;
+    uint64_t             active_buf_gen;
+    bool                 has_in_flight;
+    size_t               init_graph_size;
+    std::vector<sched_plan *> plan_cache;
+    int                  plan_cache_max;
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -2371,6 +2401,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         prev_backend_id = split_backend_id;
     }
 
+    sched->has_in_flight = true;
+
     return GGML_STATUS_SUCCESS;
 }
 
@@ -2386,6 +2418,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
 
     struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
+    new (&sched->plan_cache) std::vector<ggml_backend_sched::sched_plan *>();
+    const char * env_pc = getenv("GGML_SCHED_PLAN_CACHE");
+    sched->plan_cache_max = env_pc ? atoi(env_pc) : 16;
+    sched->init_graph_size = graph_size;
 
     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
@@ -2461,6 +2497,8 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
     }
+    ggml_backend_sched_plan_evict(sched, NULL);
+    sched->plan_cache.~vector();
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
     ggml_hash_set_free(&sched->hash_set);
@@ -2482,8 +2520,23 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched);
 }
 
+static void ggml_backend_sched_evict_splits_meta(ggml_backend_sched_t sched, struct ggml_backend_sched_split * splits, int n_splits) {
+    if (!sched || !splits) {
+        return;
+    }
+    for (int i = 0; i < n_splits; ++i) {
+        const int bid = splits[i].backend_id;
+        if (bid >= 0 && bid < sched->n_backends && splits[i].graph.uid != 0) {
+            ggml_backend_meta_plan_evict(sched->backends[bid], splits[i].graph.uid);
+        }
+    }
+}
+
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    if (sched->is_alloc) {
+        ggml_backend_sched_evict_splits_meta(sched, sched->splits, sched->n_splits);
+    }
     // reset state for the next run
     if (!sched->is_reset) {
         ggml_hash_set_reset(&sched->hash_set);
@@ -2493,6 +2546,8 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
         sched->is_reset = true;
     }
     sched->is_alloc = false;
+    sched->active_orig_graph = NULL;
+    sched->active_buf_gen = 0;
 }
 
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
@@ -2500,6 +2555,7 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
     GGML_ASSERT(sizes);
 
+    ggml_backend_sched_plan_evict(sched, NULL);
     ggml_backend_sched_reset(sched);
 
     ggml_backend_sched_synchronize(sched);
@@ -2513,6 +2569,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
 
+    ggml_backend_sched_plan_evict(sched, NULL);
     ggml_backend_sched_synchronize(sched);
 
     ggml_backend_sched_split_graph(sched, measure_graph);
@@ -2541,8 +2598,160 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 
     sched->is_alloc = true;
+    sched->active_orig_graph = graph;
+    sched->active_buf_gen = ggml_gallocr_get_buf_gen(sched->galloc);
 
     return true;
+}
+
+static void ggml_backend_sched_plan_free_struct(ggml_backend_sched_t sched, ggml_backend_sched::sched_plan * p) {
+    if (!p) return;
+    ggml_backend_sched_evict_splits_meta(sched, p->splits, p->n_splits);
+    ggml_free(p->ctx);
+    ggml_hash_set_free(&p->hash_set);
+    for (int i = 0; i < p->splits_capacity; i++) {
+        free(p->splits[i].inputs);
+    }
+    free(p->splits);
+    free(p->graph_inputs);
+    free(p->hv_tensor_backend_ids);
+    free(p->hv_tensor_copies);
+    free(p->hv_tensor_requires_copy);
+    free(p->context_buffer);
+    free(p->graph.nodes);
+    free(p->graph.leafs);
+    free(p);
+}
+
+static void ggml_backend_sched_swap_active_with_plan(ggml_backend_sched_t sched, ggml_backend_sched::sched_plan * p) {
+    std::swap(sched->active_orig_graph,       p->orig_graph);
+    std::swap(sched->active_buf_gen,          p->buf_gen);
+    std::swap(sched->cur_copy,                p->cur_copy);
+    std::swap(sched->graph_size,              p->graph_size);
+    std::swap(sched->hash_set,                p->hash_set);
+    std::swap(sched->hv_tensor_backend_ids,   p->hv_tensor_backend_ids);
+    std::swap(sched->hv_tensor_copies,        p->hv_tensor_copies);
+    std::swap(sched->hv_tensor_requires_copy, p->hv_tensor_requires_copy);
+    std::swap(sched->graph,                   p->graph);
+    std::swap(sched->splits,                  p->splits);
+    std::swap(sched->n_splits,                p->n_splits);
+    std::swap(sched->splits_capacity,         p->splits_capacity);
+    std::swap(sched->graph_inputs,            p->graph_inputs);
+    std::swap(sched->n_graph_inputs,          p->n_graph_inputs);
+    std::swap(sched->graph_inputs_capacity,   p->graph_inputs_capacity);
+    std::swap(sched->ctx,                     p->ctx);
+    std::swap(sched->context_buffer,          p->context_buffer);
+    std::swap(sched->context_buffer_size,     p->context_buffer_size);
+}
+
+static ggml_backend_sched::sched_plan * ggml_backend_sched_plan_alloc_empty(ggml_backend_sched_t sched) {
+    auto * p = (ggml_backend_sched::sched_plan *) calloc(1, sizeof(ggml_backend_sched::sched_plan));
+    const size_t graph_size = sched->init_graph_size;
+    p->n_copies = sched->n_copies;
+    p->hash_set = ggml_hash_set_new(graph_size);
+    p->hv_tensor_backend_ids   = (int *) malloc(p->hash_set.size * sizeof(p->hv_tensor_backend_ids[0]));
+    p->hv_tensor_copies        = (ggml_tensor **) malloc(p->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+    p->hv_tensor_requires_copy = (bool *) malloc(p->hash_set.size * sizeof(p->hv_tensor_requires_copy[0]));
+    memset(p->hv_tensor_backend_ids,  -1, p->hash_set.size * sizeof(p->hv_tensor_backend_ids[0]));
+    memset(p->hv_tensor_copies,        0, p->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
+    memset(p->hv_tensor_requires_copy, 0, p->hash_set.size * sizeof(p->hv_tensor_requires_copy[0]));
+    p->context_buffer_size = sched->context_buffer_size;
+    p->context_buffer = (char *) malloc(p->context_buffer_size);
+    const int initial_splits_capacity = 16;
+    p->splits = (ggml_backend_sched_split *) calloc(initial_splits_capacity, sizeof(p->splits[0]));
+    p->splits_capacity = initial_splits_capacity;
+    p->graph_inputs_capacity = GGML_SCHED_MAX_SPLIT_INPUTS;
+    p->graph_inputs = (struct ggml_tensor **) calloc(p->graph_inputs_capacity, sizeof(struct ggml_tensor *));
+    return p;
+}
+
+void ggml_backend_sched_plan_stash(ggml_backend_sched_t sched) {
+    if (!sched || sched->plan_cache_max <= 0 || sched->n_copies != 1 || !sched->is_alloc || !sched->active_orig_graph) {
+        return;
+    }
+    if (sched->active_buf_gen != ggml_gallocr_get_buf_gen(sched->galloc)) {
+        return;
+    }
+    if (sched->has_in_flight) {
+        ggml_backend_sched_synchronize(sched);
+    }
+    // Remove any existing stale plan for the same orig_graph
+    ggml_backend_sched_plan_evict(sched, sched->active_orig_graph);
+    // Evict oldest if full
+    while ((int) sched->plan_cache.size() >= sched->plan_cache_max) {
+        ggml_backend_sched_plan_free_struct(sched, sched->plan_cache.front());
+        sched->plan_cache.erase(sched->plan_cache.begin());
+    }
+    auto * empty = ggml_backend_sched_plan_alloc_empty(sched);
+    empty->n_copies = sched->n_copies;
+    ggml_backend_sched_swap_active_with_plan(sched, empty);
+    empty->n_copies = sched->n_copies;
+    sched->plan_cache.push_back(empty);
+    sched->n_prefetched = 0;
+    sched->prefetch_split = -1;
+    sched->is_reset = true;
+    sched->is_alloc = false;
+    sched->active_orig_graph = NULL;
+    sched->active_buf_gen = 0;
+}
+
+bool ggml_backend_sched_plan_activate(ggml_backend_sched_t sched, struct ggml_cgraph * orig_graph) {
+    if (!sched || !orig_graph || sched->plan_cache_max <= 0 || sched->n_copies != 1) {
+        return false;
+    }
+    const uint64_t cur_gen = ggml_gallocr_get_buf_gen(sched->galloc);
+    if (sched->is_alloc && sched->active_orig_graph == orig_graph && sched->active_buf_gen == cur_gen) {
+        return true;
+    }
+    for (size_t i = 0; i < sched->plan_cache.size(); ++i) {
+        auto * p = sched->plan_cache[i];
+        if (p->orig_graph == orig_graph) {
+            if (p->buf_gen != cur_gen || p->n_copies != sched->n_copies) {
+                ggml_backend_sched_plan_free_struct(sched, p);
+                sched->plan_cache.erase(sched->plan_cache.begin() + i);
+                return false;
+            }
+            if (sched->has_in_flight) {
+                ggml_backend_sched_synchronize(sched);
+            }
+            sched->plan_cache.erase(sched->plan_cache.begin() + i);
+            const bool had_active = sched->is_alloc && sched->active_orig_graph != NULL && sched->active_buf_gen == cur_gen;
+            ggml_backend_sched_swap_active_with_plan(sched, p);
+            if (had_active) {
+                p->n_copies = sched->n_copies;
+                sched->plan_cache.push_back(p);
+            } else {
+                ggml_backend_sched_plan_free_struct(sched, p);
+            }
+            sched->n_prefetched = 0;
+            sched->prefetch_split = -1;
+            sched->is_alloc = true;
+            sched->is_reset = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+void ggml_backend_sched_plan_evict(ggml_backend_sched_t sched, struct ggml_cgraph * orig_graph) {
+    if (!sched) {
+        return;
+    }
+    if (orig_graph == NULL) {
+        for (auto * p : sched->plan_cache) {
+            ggml_backend_sched_plan_free_struct(sched, p);
+        }
+        sched->plan_cache.clear();
+        return;
+    }
+    for (size_t i = 0; i < sched->plan_cache.size(); ) {
+        if (sched->plan_cache[i]->orig_graph == orig_graph) {
+            ggml_backend_sched_plan_free_struct(sched, sched->plan_cache[i]);
+            sched->plan_cache.erase(sched->plan_cache.begin() + i);
+        } else {
+            ++i;
+        }
+    }
 }
 
 enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
@@ -2571,6 +2780,7 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }
+    sched->has_in_flight = false;
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization
         // this ensures that during generation the same copy is used every time,

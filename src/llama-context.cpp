@@ -445,6 +445,11 @@ llama_context::llama_context(
         for (auto & res : gf_res_prev) {
             res = std::make_unique<llm_graph_result>(max_nodes);
         }
+        const char * env_gc = getenv("LLAMA_GRAPH_CACHE");
+        gf_cache_enable = env_gc ? (atoi(env_gc) != 0) : true;
+        for (auto & res : gf_cache) {
+            res = std::make_unique<llm_graph_result>(max_nodes);
+        }
     }
 
     if (!hparams.vocab_only) {
@@ -797,6 +802,14 @@ void llama_context::sched_reserve() {
         res->set_max_nodes(max_nodes);
         res->reset();
     }
+    if (sched) {
+        ggml_backend_sched_plan_evict(sched.get(), nullptr);
+    }
+    for (int ci = 0; ci < GF_CACHE_SIZE; ++ci) {
+        gf_cache[ci]->set_max_nodes(max_nodes);
+        gf_cache[ci]->reset();
+        gf_cache_lru[ci] = 0;
+    }
 
     sched_new({
         /*.max_nodes  =*/ max_nodes,
@@ -1044,6 +1057,7 @@ bool llama_context::memory_update(bool optimize) {
         for (auto & res : gf_res_prev) {
             res->reset();
         }
+        reset_gf_cache();
         gf_res_prev_active = nullptr;
 
         if (!mctx->apply()) {
@@ -1676,6 +1690,7 @@ void llama_context::set_mtp_draft_steps(int32_t n_steps) {
     if (cparams.mtp_draft_steps != clamped) {
         cparams.mtp_draft_steps = clamped;
         gf_res_prev_active = nullptr;
+        reset_gf_cache();
     }
     if (clamped > cparams.mtp_draft_steps_max) {
         cparams.mtp_draft_steps_max = clamped;
@@ -1914,29 +1929,95 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
-    auto * gf  = res->get_gf();
+    const bool use_cache = !graph_reuse_disable && gf_cache_enable && ubatch.n_tokens <= 16;
+    llm_graph_result * res = nullptr;
+    ggml_cgraph *      gf  = nullptr;
+    bool               reused = false;
+    int                cache_slot = -1;
 
-    // the new graph parameters
-    // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
-
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
-        //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
-
-        n_reused++;
+    if (use_cache) {
+        // 1) Fast path: currently active slot matches
+        for (int ci = 0; ci < GF_CACHE_SIZE; ++ci) {
+            if (gf_cache[ci].get() == gf_res_prev_active) {
+                const auto gp = graph_params(gf_cache[ci].get(), ubatch, mctx, gtype);
+                if (gf_cache[ci]->can_reuse(gp)) {
+                    res = gf_cache[ci].get();
+                    gf  = res->get_gf();
+                    gf_cache_lru[ci] = ++gf_cache_tick;
+                    n_reused++;
+                    reused = true;
+                }
+                break;
+            }
+        }
+        // 2) Check other cached shape slots
+        if (!reused) {
+            for (int ci = 0; ci < GF_CACHE_SIZE; ++ci) {
+                if (gf_cache_lru[ci] == 0 || gf_cache[ci].get() == gf_res_prev_active) {
+                    continue;
+                }
+                const auto gp = graph_params(gf_cache[ci].get(), ubatch, mctx, gtype);
+                if (gf_cache[ci]->can_reuse(gp) &&
+                    ggml_backend_sched_plan_activate(sched.get(), gf_cache[ci]->get_gf())) {
+                    res = gf_cache[ci].get();
+                    gf  = res->get_gf();
+                    gf_res_prev_active = res;
+                    gf_cache_lru[ci] = ++gf_cache_tick;
+                    n_reused++;
+                    reused = true;
+                    break;
+                }
+            }
+        }
+        // 3) Miss: pick empty or LRU slot in gf_cache
+        if (!reused) {
+            cache_slot = 0;
+            uint64_t best_lru = gf_cache_lru[0];
+            for (int ci = 1; ci < GF_CACHE_SIZE; ++ci) {
+                if (gf_cache_lru[ci] < best_lru) {
+                    best_lru = gf_cache_lru[ci];
+                    cache_slot = ci;
+                }
+            }
+            bool active_is_cached = false;
+            for (int ci = 0; ci < GF_CACHE_SIZE; ++ci) {
+                if (gf_cache[ci].get() == gf_res_prev_active && ci != cache_slot) {
+                    active_is_cached = true;
+                    break;
+                }
+            }
+            if (active_is_cached) {
+                ggml_backend_sched_plan_stash(sched.get());
+            }
+            ggml_backend_sched_plan_evict(sched.get(), gf_cache[cache_slot]->get_gf());
+            res = gf_cache[cache_slot].get();
+        }
     } else {
+        res = get_gf_res_prev();
+        gf  = res->get_gf();
+        const auto gp = graph_params(res, ubatch, mctx, gtype);
+        if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gp)) {
+            n_reused++;
+            reused = true;
+        } else if (gf_cache_enable && gf_res_prev_active != nullptr) {
+            for (int ci = 0; ci < GF_CACHE_SIZE; ++ci) {
+                if (gf_cache[ci].get() == gf_res_prev_active) {
+                    ggml_backend_sched_plan_stash(sched.get());
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!reused) {
+        const auto gparams = graph_params(res, ubatch, mctx, gtype);
         gf_res_prev_active = nullptr;
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
-
         gf = model.build_graph(gparams);
-
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -1951,6 +2032,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        if (cache_slot >= 0) {
+            gf_cache_lru[cache_slot] = ++gf_cache_tick;
+        }
     }
 
     // set the input data for the input tensors
@@ -3067,6 +3151,18 @@ llm_graph_result * llama_context::get_gf_res_prev() {
     return gf_res_prev[n_outputs > 0].get();
 }
 
+void llama_context::reset_gf_cache() {
+    if (sched) {
+        ggml_backend_sched_plan_evict(sched.get(), nullptr);
+    }
+    for (int ci = 0; ci < GF_CACHE_SIZE; ++ci) {
+        if (gf_cache[ci]) {
+            gf_cache[ci]->reset();
+        }
+        gf_cache_lru[ci] = 0;
+    }
+}
+
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
 static void ubatch_prepare_reserve(
               llama_ubatch                            & ubatch,
@@ -3140,6 +3236,7 @@ ggml_cgraph * llama_context::graph_reserve(
     for (auto & res : gf_res_prev) {
         res->reset();
     }
+    reset_gf_cache();
     gf_res_prev_active = nullptr;
 
     // store the n_outputs as it is, and restore it afterwards
@@ -4455,6 +4552,7 @@ void llama_context::opt_epoch_iter(
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
+            reset_gf_cache();
             res->reset();
 
             auto * gf = model.build_graph(gparams);
