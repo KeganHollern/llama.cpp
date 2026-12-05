@@ -10813,6 +10813,28 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
     }
 
+    // Pre-scan build_conv_state_replay() + SSM_CONV [+ ADD] [+ SILU] matches
+    std::unordered_set<const ggml_tensor *>                     skip_conv_replay_nodes;
+    std::unordered_map<const ggml_tensor *, ggml_sycl_conv_replay_match> conv_replay_at_conv;
+    if (g_ggml_sycl_fuse_conv_window && g_ggml_sycl_enable_fusion) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * n = cgraph->nodes[i];
+            if (n->op != GGML_OP_CONCAT || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+            if (ggml_get_op_params_i32(n, 0) != 1) continue;
+            ggml_sycl_conv_replay_match crm;
+            if (!ggml_sycl_match_conv_replay(cgraph, i, crm)) continue;
+            if (crm.hist_get_rows != nullptr) {
+                skip_conv_replay_nodes.insert(crm.hist_get_rows);
+            }
+            skip_conv_replay_nodes.insert(crm.win_get_rows);
+            skip_conv_replay_nodes.insert(crm.concat);
+            skip_conv_replay_nodes.insert(crm.cpy);
+            skip_conv_replay_nodes.insert(crm.cont);
+            conv_replay_at_conv[crm.conv] = crm;
+            i = crm.last_idx;
+        }
+    }
+
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -10826,6 +10848,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
         if (node->op == GGML_OP_FILL && skip_const_fill.count(node)) {
+            continue;
+        }
+        if (!skip_conv_replay_nodes.empty() && skip_conv_replay_nodes.count(node)) {
             continue;
         }
         const int q8_op_start_i = i;
@@ -10875,6 +10900,78 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 i           = conv_window.last_idx;
                 conv_window = {};
                 continue;
+            }
+        }
+
+        if (!conv_replay_at_conv.empty() && node->op == GGML_OP_SSM_CONV) {
+            auto it_cr = conv_replay_at_conv.find(node);
+            if (it_cr != conv_replay_at_conv.end()) {
+                const auto & crm = it_cr->second;
+                SYCL_CHECK(ggml_sycl_set_device(sycl_ctx->device));
+                ggml_sycl_ssm_conv_replay(*sycl_ctx, crm, crm.hist_get_rows != nullptr);
+                i = crm.last_idx;
+                continue;
+            }
+        }
+
+        // Batch 2..4 consecutive F32->F32 2D GET_ROWS sharing the same src[1] index tensor (e.g. GDN replay spk/spv/spgb)
+        if (node->op == GGML_OP_GET_ROWS && g_ggml_sycl_enable_fusion) {
+            static const int batch_gr = ggml_sycl_get_env("GGML_SYCL_BATCH_GET_ROWS", 1);
+            if (batch_gr && node->type == GGML_TYPE_F32 && node->src[0] && node->src[1] &&
+                node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_I32 &&
+                node->ne[2] == 1 && node->ne[3] == 1 &&
+                node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 &&
+                node->src[1]->ne[1] == 1 && node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 &&
+                node->nb[0] == sizeof(float) && (node->nb[1] % sizeof(float)) == 0 &&
+                node->src[0]->nb[0] == sizeof(float) && (node->src[0]->nb[1] % sizeof(float)) == 0 &&
+                (node->src[1]->nb[0] % sizeof(int32_t)) == 0 &&
+                !ggml_backend_buffer_is_sycl_split(node->src[0]->buffer) &&
+                !ggml_sycl_ranges_overlap(node->data, ggml_nbytes(node), node->src[1]->data, ggml_nbytes(node->src[1]))) {
+                ggml_tensor * gr_batch[4] = { node, nullptr, nullptr, nullptr };
+                int gr_cnt = 1;
+                int last_gr_i = i;
+                for (int j = i + 1; j < cgraph->n_nodes && gr_cnt < 4; ++j) {
+                    ggml_tensor * nj = cgraph->nodes[j];
+                    if (ggml_sycl_is_view_or_noop(nj) || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                        continue;
+                    }
+                    if (!skip_conv_replay_nodes.empty() && skip_conv_replay_nodes.count(nj)) {
+                        continue;
+                    }
+                    if (nj->op == GGML_OP_GET_ROWS && skip_conv_get_rows.count(nj)) {
+                        continue;
+                    }
+                    if (nj->op != GGML_OP_GET_ROWS || nj->type != GGML_TYPE_F32 ||
+                        !nj->src[0] || nj->src[1] != node->src[1] ||
+                        nj->src[0]->type != GGML_TYPE_F32 ||
+                        nj->ne[2] != 1 || nj->ne[3] != 1 ||
+                        nj->src[0]->ne[2] != 1 || nj->src[0]->ne[3] != 1 ||
+                        nj->nb[0] != sizeof(float) || (nj->nb[1] % sizeof(float)) != 0 ||
+                        nj->src[0]->nb[0] != sizeof(float) || (nj->src[0]->nb[1] % sizeof(float)) != 0 ||
+                        ggml_backend_buffer_is_sycl_split(nj->src[0]->buffer)) {
+                        break;
+                    }
+                    bool ov = false;
+                    for (int k = 0; k < gr_cnt; ++k) {
+                        if (ggml_sycl_ranges_overlap(nj->data, ggml_nbytes(nj), gr_batch[k]->data, ggml_nbytes(gr_batch[k])) ||
+                            ggml_sycl_ranges_overlap(nj->data, ggml_nbytes(nj), gr_batch[k]->src[0]->data, ggml_nbytes(gr_batch[k]->src[0])) ||
+                            ggml_sycl_ranges_overlap(gr_batch[k]->data, ggml_nbytes(gr_batch[k]), nj->src[0]->data, ggml_nbytes(nj->src[0]))) {
+                            ov = true;
+                            break;
+                        }
+                    }
+                    if (ov || ggml_sycl_ranges_overlap(nj->data, ggml_nbytes(nj), nj->src[1]->data, ggml_nbytes(nj->src[1]))) {
+                        break;
+                    }
+                    gr_batch[gr_cnt++] = nj;
+                    last_gr_i = j;
+                }
+                if (gr_cnt >= 2) {
+                    SYCL_CHECK(ggml_sycl_set_device(sycl_ctx->device));
+                    ggml_sycl_op_get_rows_f32_batch(*sycl_ctx, gr_batch, gr_cnt);
+                    i = last_gr_i;
+                    continue;
+                }
             }
         }
 
@@ -11734,6 +11831,23 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     if (dm.out_state) add_compute_dep(t, dm.out_state);
                 }
                 i = dm.last_idx;
+                continue;
+            }
+        }
+        if (cgraph->nodes[i]->op == GGML_OP_CONCAT && ggml_get_op_params_i32(cgraph->nodes[i], 0) == 1) {
+            ggml_sycl_conv_replay_match crm;
+            if (ggml_sycl_match_conv_replay(cgraph, i, crm)) {
+                const ggml_tensor * hr_src = crm.hist_get_rows ? crm.hist_get_rows->src[0] : nullptr;
+                const ggml_tensor * hr_idx = crm.hist_get_rows ? crm.hist_get_rows->src[1] : nullptr;
+                const ggml_tensor * bias_t = crm.add ? ((crm.add->src[0] == crm.conv) ? crm.add->src[1] : crm.add->src[0]) : nullptr;
+                const ggml_tensor * cr_deps[] = {
+                    crm.win_get_rows->src[0], crm.win_get_rows->src[1], crm.concat->src[1],
+                    crm.cpy->src[1], crm.conv->src[1], bias_t, hr_src, hr_idx
+                };
+                for (const ggml_tensor * t : cr_deps) {
+                    add_compute_dep(t, crm.out);
+                }
+                i = crm.last_idx;
                 continue;
             }
         }

@@ -734,3 +734,77 @@ void ggml_sycl_op_get_rows_back(ggml_backend_sycl_context & ctx, ggml_tensor * d
             GGML_ABORT("%s: unsupported src0 type: %s\n", __func__, ggml_type_name(src0->type));
     }
 }
+
+
+struct get_rows_f32_batch_args {
+    const float * src0[4];
+    float *       dst[4];
+    int64_t       ne00[4];
+    int64_t       nb01_f[4];
+    int64_t       dst_st1_f[4];
+    int64_t       prefix[5]; // cumulative ne00
+    int           count;
+};
+
+void ggml_sycl_op_get_rows_f32_batch(ggml_backend_sycl_context & ctx, ggml_tensor * const * dsts, int count) {
+    GGML_ASSERT(count >= 2 && count <= 4);
+    get_rows_f32_batch_args args = {};
+    args.count = count;
+    args.prefix[0] = 0;
+    const ggml_tensor * idx_t = dsts[0]->src[1];
+    const int32_t *     idx_p = (const int32_t *) idx_t->data;
+    const int64_t       n_rows = idx_t->ne[0];
+    const int64_t       idx_st = idx_t->nb[0] / sizeof(int32_t);
+
+    bool vec4_ok = true;
+    for (int k = 0; k < count; ++k) {
+        const ggml_tensor * d  = dsts[k];
+        const ggml_tensor * s0 = d->src[0];
+        args.src0[k]      = (const float *) s0->data;
+        args.dst[k]       = (float *) d->data;
+        args.ne00[k]      = d->ne[0];
+        args.nb01_f[k]    = (int64_t) (s0->nb[1] / sizeof(float));
+        args.dst_st1_f[k] = (int64_t) (d->nb[1] / sizeof(float));
+        args.prefix[k + 1] = args.prefix[k] + d->ne[0];
+        if ((d->ne[0] % 4) != 0 || ((uintptr_t) s0->data % 16) != 0 || ((uintptr_t) d->data % 16) != 0 ||
+            (args.nb01_f[k] % 4) != 0 || (args.dst_st1_f[k] % 4) != 0) {
+            vec4_ok = false;
+        }
+    }
+
+    const int64_t total_per_row = args.prefix[count];
+    if (n_rows <= 0 || total_per_row <= 0) return;
+    if (vec4_ok) {
+        const size_t total_v4 = (size_t) (total_per_row / 4) * (size_t) n_rows;
+        const size_t wg       = 256;
+        const size_t gsz      = ((total_v4 + wg - 1) / wg) * wg;
+        ctx.stream()->parallel_for(sycl::nd_range<1>(sycl::range<1>(gsz), sycl::range<1>(wg)), [=](sycl::nd_item<1> it) {
+            const size_t gid = it.get_global_id(0);
+            if (gid >= total_v4) return;
+            const int64_t row_v4 = total_per_row / 4;
+            const int64_t r      = (int64_t) (gid / (size_t) row_v4);
+            const int64_t e4     = (int64_t) (gid % (size_t) row_v4) * 4;
+            const int32_t i01    = idx_p[r * idx_st];
+            int k = 0;
+            while (k + 1 < args.count && e4 >= args.prefix[k + 1]) ++k;
+            const int64_t off = e4 - args.prefix[k];
+            const sycl::float4 v = *reinterpret_cast<const sycl::float4 *>(args.src0[k] + (int64_t) i01 * args.nb01_f[k] + off);
+            *reinterpret_cast<sycl::float4 *>(args.dst[k] + r * args.dst_st1_f[k] + off) = v;
+        });
+    } else {
+        const size_t total = (size_t) total_per_row * (size_t) n_rows;
+        const size_t wg    = 256;
+        const size_t gsz   = ((total + wg - 1) / wg) * wg;
+        ctx.stream()->parallel_for(sycl::nd_range<1>(sycl::range<1>(gsz), sycl::range<1>(wg)), [=](sycl::nd_item<1> it) {
+            const size_t gid = it.get_global_id(0);
+            if (gid >= total) return;
+            const int64_t r   = (int64_t) (gid / (size_t) total_per_row);
+            const int64_t e   = (int64_t) (gid % (size_t) total_per_row);
+            const int32_t i01 = idx_p[r * idx_st];
+            int k = 0;
+            while (k + 1 < args.count && e >= args.prefix[k + 1]) ++k;
+            const int64_t off = e - args.prefix[k];
+            args.dst[k][r * args.dst_st1_f[k] + off] = args.src0[k][(int64_t) i01 * args.nb01_f[k] + off];
+        });
+    }
+}
