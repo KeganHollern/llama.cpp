@@ -3614,9 +3614,9 @@ static void q8_0_mm_gdn_beta_alpha_sycl(
             const sycl::half * d_all  = REORDERED ? reinterpret_cast<const sycl::half *>(qs_all + total_blks * QK8_0) : nullptr;
             const block_q8_0 * blks   = REORDERED ? nullptr : (reinterpret_cast<const block_q8_0 *>(w_data) + (size_t) r * nb);
 
-            for (int t0 = 0; t0 < T; t0 += 4) {
-                const int tc = (T - t0 < 4) ? (T - t0) : 4;
-                float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (int t0 = 0; t0 < T; t0 += 8) {
+                const int tc = (T - t0 < 8) ? (T - t0) : 8;
+                float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
                 for (int b = b_tid; b < nb; b += (WG >> 2)) {
                     float d;
                     const int8_t * qp;

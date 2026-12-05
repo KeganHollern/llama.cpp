@@ -2546,3 +2546,33 @@ void ggml_sycl_op_strided_unary_mul_fused(ggml_backend_sycl_context & ctx,
             });
     }
 }
+
+void ggml_sycl_op_dflash2_conv_fused(ggml_backend_sycl_context & ctx,
+                                     const float * hid_ptr, const float * dyn_ptr, const float * base_ptr,
+                                     const float * res_ptr, float * dst_ptr, int D, int group_size, int n_groups,
+                                     int n_taps, int block_size, int n_tokens, int dyn_tok_stride) {
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const int64_t total = (int64_t) n_tokens * D;
+    constexpr int WG = 256;
+    const int64_t n_wg = (total + WG - 1) / WG;
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) n_wg * WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> item) {
+            const int64_t idx = (int64_t) item.get_global_id(0);
+            if (idx >= total) {
+                return;
+            }
+            const int tok = (int) (idx / D);
+            const int c   = (int) (idx - (int64_t) tok * D);
+            const int g   = c / group_size;
+            const int pos_in_blk = tok % block_size;
+            const int max_tap = (pos_in_blk + 1 < n_taps) ? (pos_in_blk + 1) : n_taps;
+            const float * dyn_tok = dyn_ptr + (size_t) tok * dyn_tok_stride + g;
+            float acc = 0.0f;
+            for (int tap = 0; tap < max_tap; ++tap) {
+                const float w = dyn_tok[(size_t) tap * n_groups] + base_ptr[(size_t) tap * D + c];
+                acc = sycl::fma(w, hid_ptr[(size_t) (tok - tap) * D + c], acc);
+            }
+            dst_ptr[idx] = res_ptr ? (acc + res_ptr[idx]) : acc;
+        });
+}
