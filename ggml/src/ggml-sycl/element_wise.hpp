@@ -216,4 +216,9 @@ void ggml_sycl_op_strided_unary_mul_fused(ggml_backend_sycl_context & ctx,
                                           const ggml_tensor * strided_src, const ggml_tensor * other_src,
                                           ggml_tensor * dst, ggml_unary_op uop);
 
+void ggml_sycl_op_dflash2_conv_fused(ggml_backend_sycl_context & ctx,
+                                     const float * hid_ptr, const float * dyn_ptr, const float * base_ptr,
+                                     const float * res_ptr, float * dst_ptr, int D, int group_size, int n_groups,
+                                     int n_taps, int block_size, int n_tokens, int dyn_tok_stride);
+
 #endif // GGML_SYCL_ELEMENTWISE_HPP
