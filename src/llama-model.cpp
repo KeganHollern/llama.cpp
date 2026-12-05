@@ -2034,6 +2034,37 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
 
+    // For standalone single-GPU MTP draft models (blk.N without blk.0), placing token_embd on
+    // the draft GPU eliminates CPU<->GPU splits between unrolled draft steps and keeps the full
+    // draft graph device-local (when VRAM headroom permits).
+    const char * env_mtp_gpu_embd = getenv("GGML_MTP_GPU_EMBD");
+    if (hparams.n_layer_nextn > 0 && n_devices() == 1 &&
+        pimpl->dev_output.dev != nullptr &&
+        ggml_backend_dev_type(pimpl->dev_output.dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+        (env_mtp_gpu_embd == nullptr || atoi(env_mtp_gpu_embd) != 0)) {
+        const auto tn_check = LLM_TN(arch);
+        const bool is_mtp_only =
+            ml.get_weight(tn_check(LLM_TENSOR_ATTN_NORM, "weight", 0).str().c_str()) == nullptr &&
+            ml.get_weight(tn_check(LLM_TENSOR_HC_ATTN_NORM, "weight", 0).str().c_str()) == nullptr &&
+            ml.get_weight(tn_check(LLM_TENSOR_NEXTN_EH_PROJ, "weight", hparams.n_layer()).str().c_str()) != nullptr;
+        if (is_mtp_only) {
+            size_t dev_free = 0, dev_total = 0;
+            ggml_backend_dev_memory(pimpl->dev_output.dev, &dev_free, &dev_total);
+            size_t total_weights = 0;
+            for (const auto & kv : ml.weights_map) {
+                total_weights += ggml_nbytes(kv.second.tensor);
+            }
+            // Require >= 1600 MiB headroom beyond all file weights (1M q4_0 KV + ~696 MiB compute + margin)
+            const size_t min_needed = total_weights + (size_t) 1600 * 1024 * 1024;
+            if (total_weights > 0 && dev_free >= min_needed) {
+                pimpl->dev_input = pimpl->dev_output;
+                LLAMA_LOG_INFO("%s: placing standalone MTP token_embd on %s (weights=%.1f MiB, free=%.1f MiB)\n",
+                        __func__, ggml_backend_dev_name(pimpl->dev_output.dev),
+                        total_weights / (1024.0 * 1024.0), dev_free / (1024.0 * 1024.0));
+            }
+        }
+    }
+
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 
     // create tensors for the weights
