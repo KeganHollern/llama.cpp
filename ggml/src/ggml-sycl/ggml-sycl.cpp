@@ -10912,8 +10912,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     }
                     const ggml_tensor * k_base   = tensor_base(gr->src[0]);
                     const ggml_tensor * idx_base = tensor_base(gr->src[1]);
-                    bool safe = true;
-                    for (int j = itg->second + 1; j < k; ++j) {
+                    auto aliases = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+                        return a && b && (a == b || ggml_sycl_ranges_overlap(a->data, ggml_nbytes(a), b->data, ggml_nbytes(b)));
+                    };
+                    bool safe = !aliases(li, gr->src[0]) && !aliases(li, gr->src[1]);
+                    for (int j = itg->second + 1; j < k && safe; ++j) {
                         const ggml_tensor * nj = cgraph->nodes[j];
                         if (ggml_sycl_is_view_or_noop(nj) || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                             continue;
@@ -10921,8 +10924,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                         const ggml_tensor * w0 = tensor_base(nj);
                         const ggml_tensor * w1 = (nj->op == GGML_OP_CPY && nj->src[1]) ? tensor_base(nj->src[1]) : nullptr;
                         const ggml_tensor * w2 = (nj->op == GGML_OP_SET_ROWS && nj->src[2]) ? tensor_base(nj->src[2]) : nullptr;
-                        if (w0 == k_base || w1 == k_base || w2 == k_base ||
-                            w0 == idx_base || w1 == idx_base || w2 == idx_base) {
+                        if (aliases(w0, k_base) || aliases(w1, k_base) || aliases(w2, k_base) ||
+                            aliases(w0, idx_base) || aliases(w1, idx_base) || aliases(w2, idx_base)) {
                             safe = false;
                             break;
                         }
@@ -10982,14 +10985,18 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     if (!ggml_sycl_flash_attn_ext_qsa_direct_supported(sycl_ctx->device, fa, tkm)) {
                         continue;
                     }
-                    // Verify no compute node between tkm and fa overwrites top_k/score/blocks/extra.
+                    // Verify no compute node between tkm and fa (or fa itself) aliases/overwrites top_k/score/blocks/extra.
+                    auto aliases = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+                        return a && b && (a == b || ggml_sycl_ranges_overlap(a->data, ggml_nbytes(a), b->data, ggml_nbytes(b)));
+                    };
                     const ggml_tensor * deps[4] = {
                         tensor_base(tkm->src[1]),
                         tensor_base(tkm->src[2]),
                         tensor_base(tkm->src[3]),
                         tensor_base(tkm->src[4]),
                     };
-                    bool safe = true;
+                    bool safe = !aliases(fa, tkm->src[1]) && !aliases(fa, tkm->src[2]) &&
+                                !aliases(fa, tkm->src[3]) && !aliases(fa, tkm->src[4]);
                     for (int j = itt->second + 1; j < k && safe; ++j) {
                         const ggml_tensor * nj = cgraph->nodes[j];
                         if (ggml_sycl_is_view_or_noop(nj) || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -10999,7 +11006,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                         const ggml_tensor * w1 = (nj->op == GGML_OP_CPY && nj->src[1]) ? tensor_base(nj->src[1]) : nullptr;
                         const ggml_tensor * w2 = (nj->op == GGML_OP_SET_ROWS && nj->src[2]) ? tensor_base(nj->src[2]) : nullptr;
                         for (const ggml_tensor * d : deps) {
-                            if (d && (w0 == d || w1 == d || w2 == d)) {
+                            if (aliases(w0, d) || aliases(w1, d) || aliases(w2, d)) {
                                 safe = false;
                                 break;
                             }
@@ -11202,12 +11209,16 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                         !ggml_backend_buffer_is_sycl_split(gr_k->src[0]->buffer) &&
                         !ggml_backend_buffer_is_sycl_split(gr_v->src[0]->buffer) &&
                         !ggml_backend_buffer_is_sycl_split(gr_gb->src[0]->buffer)) {
+                        auto aliases = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+                            return a && b && (a == b || ggml_sycl_ranges_overlap(a->data, ggml_nbytes(a), b->data, ggml_nbytes(b)));
+                        };
                         const ggml_tensor * bases[4] = {
                             tensor_base(gr_k->src[0]), tensor_base(gr_v->src[0]),
                             tensor_base(gr_gb->src[0]), tensor_base(gr_k->src[1])
                         };
                         const int first_gr = std::min({ node_pos[gr_k], node_pos[gr_v], node_pos[gr_gb] });
-                        bool safe = true;
+                        bool safe = !aliases(gdn, gr_k->src[0]) && !aliases(gdn, gr_v->src[0]) &&
+                                    !aliases(gdn, gr_gb->src[0]) && !aliases(gdn, gr_k->src[1]);
                         for (int j = first_gr + 1; j < k && safe; ++j) {
                             const ggml_tensor * nj = cgraph->nodes[j];
                             if (ggml_sycl_is_view_or_noop(nj) || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -11218,7 +11229,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                             const ggml_tensor * w1 = (nj->op == GGML_OP_CPY && nj->src[1]) ? tensor_base(nj->src[1]) : nullptr;
                             const ggml_tensor * w2 = (nj->op == GGML_OP_SET_ROWS && nj->src[2]) ? tensor_base(nj->src[2]) : nullptr;
                             for (const ggml_tensor * b : bases) {
-                                if (b && (w0 == b || w1 == b || w2 == b)) {
+                                if (aliases(w0, b) || aliases(w1, b) || aliases(w2, b)) {
                                     safe = false;
                                     break;
                                 }
