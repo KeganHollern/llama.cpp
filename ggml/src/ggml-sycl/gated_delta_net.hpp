@@ -16,9 +16,35 @@ struct ggml_sycl_gated_delta_net_fused_cache {
     int64_t in_nb3[4] = {}; // seq stride in elements
 };
 
+// Optional fused prologue (in-register RMS_NORM + SCALE on raw q and k) and/or direct pending-cache
+// replay (bypassing GET_ROWS(cache_spk/spv/spgb, pend_rows) for single-sequence replay).
+struct ggml_sycl_gated_delta_net_prologue {
+    bool          use_qk_norm = false;
+    const float * raw_q       = nullptr;
+    const float * raw_k       = nullptr;
+    int64_t       sq1 = 0, sq2 = 0, sq3 = 0;
+    int64_t       sk1 = 0, sk2 = 0, sk3 = 0;
+    float         eps         = 0.0f;
+    float         qk_scale    = 1.0f;
+
+    bool            use_direct_pend = false;
+    const float *   pend_k          = nullptr;
+    const float *   pend_v          = nullptr;
+    const float *   pend_gb         = nullptr;
+    const int32_t * pend_rows       = nullptr;
+    int64_t         psk3 = 0, psv3 = 0, psg3 = 0; // row stride between sequence slots in cache (floats)
+};
+
 void ggml_sycl_op_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_gated_delta_net(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_sycl_try_gdn_cache_fusion)
 void ggml_sycl_op_gated_delta_net_fused_cache(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
                                               ggml_sycl_gated_delta_net_fused_cache cache);
+
+// same op with optional cache fusion and/or q/k rms_norm+scale prologue and/or direct pending cache replay
+bool ggml_sycl_gated_delta_net_esimd_prologue_supported(int device, const ggml_tensor * dst,
+                                                        bool need_qk_norm, bool need_direct_pend);
+void ggml_sycl_op_gated_delta_net_prologue(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
+                                           const ggml_sycl_gated_delta_net_fused_cache * cache,
+                                           const ggml_sycl_gated_delta_net_prologue & pro);

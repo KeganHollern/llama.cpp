@@ -50,7 +50,7 @@ static inline void softmax_warp_inplace(float (&vals)[experts_per_thread], const
         const int  idx    = lane + i * WARP_SIZE;
         const bool active = !use_limit || (idx < limit);
         if (active) {
-            const float val = sycl::exp(vals[i] - max_val);
+            const float val = sycl::native::exp(vals[i] - max_val);
             vals[i]         = val;
             sum += val;
         } else {
@@ -75,7 +75,7 @@ static inline void sigmoid_warp_inplace(float (&vals)[experts_per_thread], const
     for (int i = 0; i < experts_per_thread; i++) {
         const int  idx    = lane + i * WARP_SIZE;
         const bool active = !use_limit || (idx < limit);
-        vals[i]           = active ? 1.f / (1.f + sycl::exp(-vals[i])) : -INFINITY;
+        vals[i]           = active ? 1.f / (1.f + sycl::native::exp(-vals[i])) : -INFINITY;
     }
 }
 
