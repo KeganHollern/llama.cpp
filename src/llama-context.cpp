@@ -647,6 +647,9 @@ llama_context::~llama_context() {
         }
     }
     ggml_opt_free(opt_ctx);
+    // free graph cache and scheduler before backends (Meta/SYCL) are destroyed
+    reset_gf_cache();
+    sched.reset();
 }
 
 void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs) {
