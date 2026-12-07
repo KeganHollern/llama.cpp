@@ -11014,6 +11014,249 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
     }
 
+    // Pre-scan GDN prologue (q/k RMS_NORM+SCALE) and direct pending-cache replay (GET_ROWS spk/spv/spgb -> GDN)
+    std::unordered_set<const ggml_tensor *> skip_gdn_prologue_nodes;
+    std::unordered_set<const ggml_tensor *> skip_gdn_pend_get_rows;
+    std::unordered_map<const ggml_tensor *, ggml_sycl_gated_delta_net_prologue> gdn_prologue_map;
+    {
+        static const int fuse_gdn_pro  = ggml_sycl_get_env("GGML_SYCL_GDN_PROLOGUE", 1);
+        static const int fuse_gdn_pend = ggml_sycl_get_env("GGML_SYCL_GDN_DIRECT_PEND", 1);
+        if (g_ggml_sycl_enable_fusion && (fuse_gdn_pro || fuse_gdn_pend)) {
+            auto tensor_base = [](const ggml_tensor * t) -> const ggml_tensor * {
+                while (t && t->view_src) t = t->view_src;
+                return t;
+            };
+            std::unordered_map<const ggml_tensor *, int> node_pos;
+            for (int k = 0; k < cgraph->n_nodes; ++k) {
+                node_pos[cgraph->nodes[k]] = k;
+            }
+            for (int k = 0; k < cgraph->n_nodes; ++k) {
+                ggml_tensor * gdn = cgraph->nodes[k];
+                if (gdn->op != GGML_OP_GATED_DELTA_NET || (gdn->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    gdn->type != GGML_TYPE_F32) {
+                    continue;
+                }
+                ggml_sycl_gated_delta_net_fused_cache fcache;
+                const int cache_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, k, fcache);
+
+                ggml_sycl_gated_delta_net_prologue pro;
+                const ggml_tensor * pro_skip_nodes[4] = {};
+                const ggml_tensor * pend_gr_nodes[3]  = {};
+
+                // 1) Try q/k RMS_NORM + SCALE prologue fusion
+                if (fuse_gdn_pro && ggml_sycl_gated_delta_net_esimd_prologue_supported(sycl_ctx->device, gdn, true, false)) {
+                    const ggml_tensor * sc_q = gdn->src[0];
+                    const ggml_tensor * sc_k = gdn->src[1];
+                    if (sc_q && sc_k && sc_q->op == GGML_OP_SCALE && sc_k->op == GGML_OP_SCALE &&
+                        sc_q->src[0] && sc_k->src[0] &&
+                        sc_q->src[0]->op == GGML_OP_RMS_NORM && sc_k->src[0]->op == GGML_OP_RMS_NORM &&
+                        sc_q != sc_k) {
+                        const ggml_tensor * rms_q = sc_q->src[0];
+                        const ggml_tensor * rms_k = sc_k->src[0];
+                        const ggml_tensor * raw_q = rms_q->src[0];
+                        const ggml_tensor * raw_k = rms_k->src[0];
+                        auto it_rq = node_pos.find(rms_q);
+                        auto it_sq = node_pos.find(sc_q);
+                        auto it_rk = node_pos.find(rms_k);
+                        auto it_sk = node_pos.find(sc_k);
+                        if (raw_q && raw_k &&
+                            it_rq != node_pos.end() && it_sq != node_pos.end() &&
+                            it_rk != node_pos.end() && it_sk != node_pos.end() &&
+                            it_rq->second < it_sq->second && it_sq->second < k &&
+                            it_rk->second < it_sk->second && it_sk->second < k &&
+                            !(rms_q->flags & GGML_TENSOR_FLAG_OUTPUT) && !(sc_q->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                            !(rms_k->flags & GGML_TENSOR_FLAG_OUTPUT) && !(sc_k->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                            ggml_node_get_use_count(cgraph, it_rq->second) == 1 &&
+                            ggml_node_get_use_count(cgraph, it_sq->second) == 1 &&
+                            ggml_node_get_use_count(cgraph, it_rk->second) == 1 &&
+                            raw_q->type == GGML_TYPE_F32 && raw_k->type == GGML_TYPE_F32 &&
+                            raw_q->nb[0] == sizeof(float) && raw_k->nb[0] == sizeof(float) &&
+                            ggml_are_same_shape(raw_q, sc_q) && ggml_are_same_shape(raw_k, sc_k) &&
+                            ((uintptr_t) raw_q->data % 16) == 0 && ((uintptr_t) raw_k->data % 16) == 0 &&
+                            (raw_q->nb[1] % 16) == 0 && (raw_q->nb[2] % 16) == 0 && (raw_q->nb[3] % 16) == 0 &&
+                            (raw_k->nb[1] % 16) == 0 && (raw_k->nb[2] % 16) == 0 && (raw_k->nb[3] % 16) == 0) {
+                            float eps_q = 0.0f, eps_k = 0.0f, s_q = 1.0f, s_k = 1.0f, b_q = 0.0f, b_k = 0.0f;
+                            memcpy(&eps_q, rms_q->op_params, sizeof(float));
+                            memcpy(&eps_k, rms_k->op_params, sizeof(float));
+                            memcpy(&s_q,   sc_q->op_params,  sizeof(float));
+                            memcpy(&s_k,   sc_k->op_params,  sizeof(float));
+                            memcpy(&b_q,   (const float *) sc_q->op_params + 1, sizeof(float));
+                            memcpy(&b_k,   (const float *) sc_k->op_params + 1, sizeof(float));
+                            if (eps_q == eps_k && s_q == s_k && b_q == 0.0f && b_k == 0.0f) {
+                                // Check sc_k uses: allowed ONLY by gdn (and by the fused in_dst[0] VIEW/CPY within (k, k+cache_skip])
+                                bool sc_k_ok = (ggml_node_get_use_count(cgraph, it_sk->second) == 1);
+                                if (!sc_k_ok && cache_skip > 0 && fcache.in_dst[0] != nullptr) {
+                                    sc_k_ok = true;
+                                    for (int u = 0; u < cgraph->n_nodes && sc_k_ok; ++u) {
+                                        const ggml_tensor * nu = cgraph->nodes[u];
+                                        bool uses_sck = false;
+                                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                            if (nu->src[s] == sc_k) uses_sck = true;
+                                        }
+                                        if (!uses_sck) continue;
+                                        if (u == k) continue;
+                                        if (u > k && u <= k + cache_skip) {
+                                            // If nu is a VIEW of sc_k, make sure every user of nu is also inside (k, k+cache_skip]
+                                            if (nu->op == GGML_OP_VIEW) {
+                                                for (int v = 0; v < cgraph->n_nodes; ++v) {
+                                                    const ggml_tensor * nv = cgraph->nodes[v];
+                                                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                                                        if (nv->src[s] == nu && !(v > k && v <= k + cache_skip)) {
+                                                            sc_k_ok = false;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            sc_k_ok = false;
+                                        }
+                                    }
+                                }
+                                if (sc_k_ok) {
+                                    // Verify no compute node between rms_q/rms_k and gdn overwrites raw_q or raw_k
+                                    const ggml_tensor * rq_base = tensor_base(raw_q);
+                                    const ggml_tensor * rk_base = tensor_base(raw_k);
+                                    bool safe = true;
+                                    const int first_pos = std::min(it_rq->second, it_rk->second);
+                                    for (int j = first_pos + 1; j < k && safe; ++j) {
+                                        const ggml_tensor * nj = cgraph->nodes[j];
+                                        if (ggml_sycl_is_view_or_noop(nj) || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                                            continue;
+                                        }
+                                        if (nj == rms_q || nj == sc_q || nj == rms_k || nj == sc_k) {
+                                            continue;
+                                        }
+                                        const ggml_tensor * w0 = tensor_base(nj);
+                                        const ggml_tensor * w1 = (nj->op == GGML_OP_CPY && nj->src[1]) ? tensor_base(nj->src[1]) : nullptr;
+                                        const ggml_tensor * w2 = (nj->op == GGML_OP_SET_ROWS && nj->src[2]) ? tensor_base(nj->src[2]) : nullptr;
+                                        if (w0 == rq_base || w1 == rq_base || w2 == rq_base ||
+                                            w0 == rk_base || w1 == rk_base || w2 == rk_base) {
+                                            safe = false;
+                                        }
+                                    }
+                                    if (safe &&
+                                        !ggml_sycl_ranges_overlap(gdn->data, ggml_nbytes(gdn), raw_q->data, ggml_nbytes(raw_q)) &&
+                                        !ggml_sycl_ranges_overlap(gdn->data, ggml_nbytes(gdn), raw_k->data, ggml_nbytes(raw_k))) {
+                                        pro.use_qk_norm = true;
+                                        pro.raw_q       = (const float *) raw_q->data;
+                                        pro.raw_k       = (const float *) raw_k->data;
+                                        pro.sq1         = raw_q->nb[1] / sizeof(float);
+                                        pro.sq2         = raw_q->nb[2] / sizeof(float);
+                                        pro.sq3         = raw_q->nb[3] / sizeof(float);
+                                        pro.sk1         = raw_k->nb[1] / sizeof(float);
+                                        pro.sk2         = raw_k->nb[2] / sizeof(float);
+                                        pro.sk3         = raw_k->nb[3] / sizeof(float);
+                                        pro.eps         = eps_q;
+                                        pro.qk_scale    = s_q;
+                                        pro_skip_nodes[0] = rms_q;
+                                        pro_skip_nodes[1] = sc_q;
+                                        pro_skip_nodes[2] = rms_k;
+                                        pro_skip_nodes[3] = sc_k;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2) Try direct pending-cache replay (bypass GET_ROWS spk/spv/spgb when n_seqs == 1 and H/neqk1 <= 2)
+                if (fuse_gdn_pend && gdn->src[6] != nullptr &&
+                    ggml_sycl_gated_delta_net_esimd_prologue_supported(sycl_ctx->device, gdn, pro.use_qk_norm, true)) {
+                    auto unwrap_gr = [&](const ggml_tensor * t) -> const ggml_tensor * {
+                        if (!t) return nullptr;
+                        if (t->op == GGML_OP_RESHAPE && t->src[0] != nullptr) {
+                            auto itp = node_pos.find(t);
+                            if (itp == node_pos.end() || (t->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                                ggml_node_get_use_count(cgraph, itp->second) != 1) {
+                                return nullptr;
+                            }
+                            t = t->src[0];
+                        }
+                        if (t->op != GGML_OP_GET_ROWS || (t->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                            t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) ||
+                            t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1) {
+                            return nullptr;
+                        }
+                        auto itg = node_pos.find(t);
+                        if (itg == node_pos.end() || itg->second >= k ||
+                            ggml_node_get_use_count(cgraph, itg->second) != 1) {
+                            return nullptr;
+                        }
+                        return t;
+                    };
+                    const ggml_tensor * gr_k  = unwrap_gr(gdn->src[6]);
+                    const ggml_tensor * gr_v  = unwrap_gr(gdn->src[7]);
+                    const ggml_tensor * gr_gb = unwrap_gr(gdn->src[8]);
+                    if (gr_k && gr_v && gr_gb &&
+                        gr_k->src[1] != nullptr && gr_k->src[1] == gr_v->src[1] && gr_k->src[1] == gr_gb->src[1] &&
+                        gr_k->src[1]->type == GGML_TYPE_I32 && gr_k->src[1]->ne[0] == 1 &&
+                        gr_k->src[1]->ne[1] == 1 && gr_k->src[1]->ne[2] == 1 && gr_k->src[1]->ne[3] == 1 &&
+                        gr_k->src[1]->nb[0] == sizeof(int32_t) &&
+                        gr_k->src[0] && gr_v->src[0] && gr_gb->src[0] &&
+                        gr_k->src[0]->type == GGML_TYPE_F32 && gr_v->src[0]->type == GGML_TYPE_F32 && gr_gb->src[0]->type == GGML_TYPE_F32 &&
+                        gr_k->src[0]->nb[0] == sizeof(float) && gr_v->src[0]->nb[0] == sizeof(float) && gr_gb->src[0]->nb[0] == sizeof(float) &&
+                        gr_k->src[0]->ne[0] == gr_k->ne[0] && gr_v->src[0]->ne[0] == gr_v->ne[0] && gr_gb->src[0]->ne[0] == gr_gb->ne[0] &&
+                        ((uintptr_t) gr_k->src[0]->data % 16) == 0 && (gr_k->src[0]->nb[1] % 16) == 0 &&
+                        ((uintptr_t) gr_v->src[0]->data % 16) == 0 && (gr_v->src[0]->nb[1] % 16) == 0 &&
+                        (gr_gb->src[0]->nb[1] % sizeof(float)) == 0 &&
+                        !ggml_backend_buffer_is_sycl_split(gr_k->src[0]->buffer) &&
+                        !ggml_backend_buffer_is_sycl_split(gr_v->src[0]->buffer) &&
+                        !ggml_backend_buffer_is_sycl_split(gr_gb->src[0]->buffer)) {
+                        const ggml_tensor * bases[4] = {
+                            tensor_base(gr_k->src[0]), tensor_base(gr_v->src[0]),
+                            tensor_base(gr_gb->src[0]), tensor_base(gr_k->src[1])
+                        };
+                        const int first_gr = std::min({ node_pos[gr_k], node_pos[gr_v], node_pos[gr_gb] });
+                        bool safe = true;
+                        for (int j = first_gr + 1; j < k && safe; ++j) {
+                            const ggml_tensor * nj = cgraph->nodes[j];
+                            if (ggml_sycl_is_view_or_noop(nj) || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                                continue;
+                            }
+                            if (nj == gr_k || nj == gr_v || nj == gr_gb) continue;
+                            const ggml_tensor * w0 = tensor_base(nj);
+                            const ggml_tensor * w1 = (nj->op == GGML_OP_CPY && nj->src[1]) ? tensor_base(nj->src[1]) : nullptr;
+                            const ggml_tensor * w2 = (nj->op == GGML_OP_SET_ROWS && nj->src[2]) ? tensor_base(nj->src[2]) : nullptr;
+                            for (const ggml_tensor * b : bases) {
+                                if (b && (w0 == b || w1 == b || w2 == b)) {
+                                    safe = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (safe) {
+                            pro.use_direct_pend = true;
+                            pro.pend_k          = (const float *) gr_k->src[0]->data;
+                            pro.pend_v          = (const float *) gr_v->src[0]->data;
+                            pro.pend_gb         = (const float *) gr_gb->src[0]->data;
+                            pro.pend_rows       = (const int32_t *) gr_k->src[1]->data;
+                            pro.psk3            = gr_k->src[0]->nb[1] / sizeof(float);
+                            pro.psv3            = gr_v->src[0]->nb[1] / sizeof(float);
+                            pro.psg3            = gr_gb->src[0]->nb[1] / sizeof(float);
+                            pend_gr_nodes[0]    = gr_k;
+                            pend_gr_nodes[1]    = gr_v;
+                            pend_gr_nodes[2]    = gr_gb;
+                        }
+                    }
+                }
+
+                if (pro.use_qk_norm || pro.use_direct_pend) {
+                    if (pro.use_qk_norm) {
+                        for (const ggml_tensor * pn : pro_skip_nodes) {
+                            skip_gdn_prologue_nodes.insert(pn);
+                        }
+                    }
+                    if (pro.use_direct_pend) {
+                        for (const ggml_tensor * gn : pend_gr_nodes) {
+                            skip_gdn_pend_get_rows.insert(gn);
+                        }
+                    }
+                    gdn_prologue_map[gdn] = pro;
+                }
+            }
+        }
+    }
+
     // Pre-scan build_conv_state_replay() + SSM_CONV [+ ADD] [+ SILU] matches
     std::unordered_set<const ggml_tensor *>                     skip_conv_replay_nodes;
     std::unordered_map<const ggml_tensor *, ggml_sycl_conv_replay_match> conv_replay_at_conv;
@@ -11045,7 +11288,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if (node->op == GGML_OP_GET_ROWS && (skip_conv_get_rows.count(node) || skip_li_get_rows.count(node))) {
+        if (node->op == GGML_OP_GET_ROWS &&
+            (skip_conv_get_rows.count(node) || skip_li_get_rows.count(node) || skip_gdn_pend_get_rows.count(node))) {
+            continue;
+        }
+        if (!skip_gdn_prologue_nodes.empty() && skip_gdn_prologue_nodes.count(node)) {
             continue;
         }
         if (node->op == GGML_OP_TOP_K_MASK && skip_qsa_tkm.count(node)) {
@@ -11142,7 +11389,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     if (!skip_conv_replay_nodes.empty() && skip_conv_replay_nodes.count(nj)) {
                         continue;
                     }
-                    if (nj->op == GGML_OP_GET_ROWS && (skip_conv_get_rows.count(nj) || skip_li_get_rows.count(nj))) {
+                    if (nj->op == GGML_OP_GET_ROWS &&
+                        (skip_conv_get_rows.count(nj) || skip_li_get_rows.count(nj) || skip_gdn_pend_get_rows.count(nj))) {
                         continue;
                     }
                     if (nj->op != GGML_OP_GET_ROWS || nj->type != GGML_TYPE_F32 ||
@@ -11250,10 +11498,17 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 }
             }
         }
-        // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
+        // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache (+ optional prologue / direct pending replay)
         if (node->op == GGML_OP_GATED_DELTA_NET) {
             ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
             const int gdn_nodes_to_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
+            auto it_gpro = gdn_prologue_map.find(node);
+            if (it_gpro != gdn_prologue_map.end()) {
+                ggml_sycl_op_gated_delta_net_prologue(
+                    *sycl_ctx, node, gdn_nodes_to_skip > 0 ? &fused_state_cpy : nullptr, it_gpro->second);
+                i += gdn_nodes_to_skip;
+                continue;
+            }
             if (gdn_nodes_to_skip > 0) {
                 ggml_sycl_op_gated_delta_net_fused_cache(*sycl_ctx, node, fused_state_cpy);
                 i += gdn_nodes_to_skip;
@@ -12222,11 +12477,30 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
     }
-    // Keep GET_ROWS inputs live until LIGHTNING_INDEXER when fused (GGML_SYCL_FUSE_LI_GET_ROWS)
-    // and keep TOP_K_MASK inputs live until FLASH_ATTN_EXT when bypassed (GGML_SYCL_FUSE_QSA_TKM_FA).
+    // Keep GET_ROWS inputs live until LIGHTNING_INDEXER when fused (GGML_SYCL_FUSE_LI_GET_ROWS),
+    // keep TOP_K_MASK inputs live until FLASH_ATTN_EXT when bypassed (GGML_SYCL_FUSE_QSA_TKM_FA),
+    // and keep raw q/k + pending cache/rows live until GATED_DELTA_NET when fused (Track 2A).
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * n = cgraph->nodes[i];
-        if (n->op == GGML_OP_LIGHTNING_INDEXER && n->src[1]) {
+        if (n->op == GGML_OP_GATED_DELTA_NET) {
+            if (n->src[0] && n->src[0]->op == GGML_OP_SCALE && n->src[0]->src[0] &&
+                n->src[0]->src[0]->op == GGML_OP_RMS_NORM) {
+                add_compute_dep(n->src[0]->src[0]->src[0], n);
+            }
+            if (n->src[1] && n->src[1]->op == GGML_OP_SCALE && n->src[1]->src[0] &&
+                n->src[1]->src[0]->op == GGML_OP_RMS_NORM) {
+                add_compute_dep(n->src[1]->src[0]->src[0], n);
+            }
+            for (int s = 6; s <= 8; ++s) {
+                const ggml_tensor * p_in = n->src[s];
+                if (!p_in) continue;
+                const ggml_tensor * gr = (p_in->op == GGML_OP_RESHAPE && p_in->src[0]) ? p_in->src[0] : p_in;
+                if (gr->op == GGML_OP_GET_ROWS && gr->src[0] && gr->src[1]) {
+                    add_compute_dep(gr->src[0], n);
+                    add_compute_dep(gr->src[1], n);
+                }
+            }
+        } else if (n->op == GGML_OP_LIGHTNING_INDEXER && n->src[1]) {
             const ggml_tensor * k_in = n->src[1];
             const ggml_tensor * gr   = (k_in->op == GGML_OP_RESHAPE && k_in->src[0]) ? k_in->src[0] : k_in;
             if (gr->op == GGML_OP_GET_ROWS && gr->src[0] && gr->src[1]) {
