@@ -81,6 +81,7 @@
 #include "ggml-sycl/set.hpp"
 #include "ggml-sycl/dsv4-hc.hpp"
 #include "ggml-sycl/lightning-indexer.hpp"
+#include "ggml-sycl/fattn-sparse.hpp"
 #include "ggml-sycl/top-k-mask.hpp"
 #include "ggml-sycl/conv2d.hpp"
 #include "ggml-sycl/conv2d-dw.hpp"
@@ -10843,6 +10844,176 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
     }
 
+    // Pre-scan GET_ROWS -> [optional RESHAPE] -> LIGHTNING_INDEXER fusion (read Q8_0/F16/etc. pooled K directly)
+    std::unordered_set<const ggml_tensor *> skip_li_get_rows;
+    struct ggml_sycl_li_gr_pair {
+        const ggml_tensor * k_src;
+        const ggml_tensor * k_rows;
+    };
+    std::unordered_map<const ggml_tensor *, ggml_sycl_li_gr_pair> li_get_rows_map;
+    {
+        static const int fuse_li_gr = ggml_sycl_get_env("GGML_SYCL_FUSE_LI_GET_ROWS", 1);
+        if (g_ggml_sycl_enable_fusion && fuse_li_gr) {
+            auto tensor_base = [](const ggml_tensor * t) -> const ggml_tensor * {
+                while (t && t->view_src) t = t->view_src;
+                return t;
+            };
+            auto li_k_type_ok = [](ggml_type t) -> bool {
+                return t == GGML_TYPE_F16 || t == GGML_TYPE_F32 || t == GGML_TYPE_BF16 ||
+                       t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_Q5_0 ||
+                       t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q4_0 || t == GGML_TYPE_IQ4_NL;
+            };
+            std::unordered_map<const ggml_tensor *, int> gr_idx;
+            std::unordered_map<const ggml_tensor *, int> node_pos;
+            for (int k = 0; k < cgraph->n_nodes; ++k) {
+                const ggml_tensor * n = cgraph->nodes[k];
+                node_pos[n] = k;
+                if (n->op == GGML_OP_GET_ROWS && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                    !(n->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                    n->type == GGML_TYPE_F32 && n->ne[2] == 1 && n->ne[3] == 1 &&
+                    n->src[0] && n->src[1] &&
+                    li_k_type_ok(n->src[0]->type) &&
+                    n->src[0]->ne[2] == 1 && n->src[0]->ne[3] == 1 &&
+                    n->src[0]->nb[0] == ggml_type_size(n->src[0]->type) &&
+                    n->src[1]->type == GGML_TYPE_I32 &&
+                    n->src[1]->ne[1] == 1 && n->src[1]->ne[2] == 1 && n->src[1]->ne[3] == 1 &&
+                    n->src[1]->nb[0] == sizeof(int32_t) &&
+                    !ggml_backend_buffer_is_sycl_split(n->src[0]->buffer) &&
+                    !ggml_backend_buffer_is_sycl_split(n->src[1]->buffer) &&
+                    ggml_node_get_use_count(cgraph, k) == 1) {
+                    gr_idx[n] = k;
+                }
+            }
+            if (!gr_idx.empty()) {
+                for (int k = 0; k < cgraph->n_nodes; ++k) {
+                    const ggml_tensor * li = cgraph->nodes[k];
+                    if (li->op != GGML_OP_LIGHTNING_INDEXER || (li->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                        continue;
+                    }
+                    const ggml_tensor * k_in = li->src[1];
+                    if (!k_in || k_in->ne[1] != 1 || k_in->ne[3] != 1) {
+                        continue;
+                    }
+                    const ggml_tensor * gr = k_in;
+                    if (k_in->op == GGML_OP_RESHAPE && k_in->src[0] != nullptr) {
+                        auto itp = node_pos.find(k_in);
+                        if (itp == node_pos.end() || (k_in->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                            ggml_node_get_use_count(cgraph, itp->second) != 1) {
+                            continue;
+                        }
+                        gr = k_in->src[0];
+                    }
+                    auto itg = gr_idx.find(gr);
+                    if (itg == gr_idx.end() || itg->second >= k) {
+                        continue;
+                    }
+                    if (gr->ne[0] != li->src[0]->ne[0] || gr->ne[1] != k_in->ne[2] || gr->src[1]->ne[0] != k_in->ne[2]) {
+                        continue;
+                    }
+                    const ggml_tensor * k_base   = tensor_base(gr->src[0]);
+                    const ggml_tensor * idx_base = tensor_base(gr->src[1]);
+                    bool safe = true;
+                    for (int j = itg->second + 1; j < k; ++j) {
+                        const ggml_tensor * nj = cgraph->nodes[j];
+                        if (ggml_sycl_is_view_or_noop(nj) || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                            continue;
+                        }
+                        const ggml_tensor * w0 = tensor_base(nj);
+                        const ggml_tensor * w1 = (nj->op == GGML_OP_CPY && nj->src[1]) ? tensor_base(nj->src[1]) : nullptr;
+                        const ggml_tensor * w2 = (nj->op == GGML_OP_SET_ROWS && nj->src[2]) ? tensor_base(nj->src[2]) : nullptr;
+                        if (w0 == k_base || w1 == k_base || w2 == k_base ||
+                            w0 == idx_base || w1 == idx_base || w2 == idx_base) {
+                            safe = false;
+                            break;
+                        }
+                    }
+                    if (safe) {
+                        skip_li_get_rows.insert(gr);
+                        li_get_rows_map[li] = { gr->src[0], gr->src[1] };
+                    }
+                }
+            }
+        }
+    }
+
+    // Pre-scan TOP_K_MASK(const 0.0f) -> [optional RESHAPE] -> FLASH_ATTN_EXT direct QSA bypass
+    std::unordered_set<const ggml_tensor *> skip_qsa_tkm;
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> fa_qsa_tkm_map;
+    {
+        static const int fuse_qsa_tkm_fa = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA_TKM_FA", 1);
+        if (g_ggml_sycl_enable_fusion && fuse_qsa_tkm_fa) {
+            auto tensor_base = [](const ggml_tensor * t) -> const ggml_tensor * {
+                while (t && t->view_src) t = t->view_src;
+                return t;
+            };
+            std::unordered_map<const ggml_tensor *, int> tkm_idx;
+            std::unordered_map<const ggml_tensor *, int> node_pos;
+            for (int k = 0; k < cgraph->n_nodes; ++k) {
+                const ggml_tensor * n = cgraph->nodes[k];
+                node_pos[n] = k;
+                if (n->op == GGML_OP_TOP_K_MASK && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                    !(n->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                    n->src[0] && n->src[0]->op == GGML_OP_FILL &&
+                    ggml_get_op_params_f32(n->src[0], 0) == 0.0f &&
+                    ggml_node_get_use_count(cgraph, k) == 1) {
+                    tkm_idx[n] = k;
+                }
+            }
+            if (!tkm_idx.empty()) {
+                for (int k = 0; k < cgraph->n_nodes; ++k) {
+                    const ggml_tensor * fa = cgraph->nodes[k];
+                    if (fa->op != GGML_OP_FLASH_ATTN_EXT || (fa->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !fa->src[3]) {
+                        continue;
+                    }
+                    const ggml_tensor * m_in = fa->src[3];
+                    const ggml_tensor * tkm  = m_in;
+                    if (m_in->op == GGML_OP_RESHAPE && m_in->src[0] != nullptr) {
+                        auto itp = node_pos.find(m_in);
+                        if (itp == node_pos.end() || (m_in->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                            ggml_node_get_use_count(cgraph, itp->second) != 1) {
+                            continue;
+                        }
+                        tkm = m_in->src[0];
+                    }
+                    auto itt = tkm_idx.find(tkm);
+                    if (itt == tkm_idx.end() || itt->second >= k) {
+                        continue;
+                    }
+                    if (!ggml_sycl_flash_attn_ext_qsa_direct_supported(sycl_ctx->device, fa, tkm)) {
+                        continue;
+                    }
+                    // Verify no compute node between tkm and fa overwrites top_k/score/blocks/extra.
+                    const ggml_tensor * deps[4] = {
+                        tensor_base(tkm->src[1]),
+                        tensor_base(tkm->src[2]),
+                        tensor_base(tkm->src[3]),
+                        tensor_base(tkm->src[4]),
+                    };
+                    bool safe = true;
+                    for (int j = itt->second + 1; j < k && safe; ++j) {
+                        const ggml_tensor * nj = cgraph->nodes[j];
+                        if (ggml_sycl_is_view_or_noop(nj) || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                            continue;
+                        }
+                        const ggml_tensor * w0 = tensor_base(nj);
+                        const ggml_tensor * w1 = (nj->op == GGML_OP_CPY && nj->src[1]) ? tensor_base(nj->src[1]) : nullptr;
+                        const ggml_tensor * w2 = (nj->op == GGML_OP_SET_ROWS && nj->src[2]) ? tensor_base(nj->src[2]) : nullptr;
+                        for (const ggml_tensor * d : deps) {
+                            if (d && (w0 == d || w1 == d || w2 == d)) {
+                                safe = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (safe) {
+                        skip_qsa_tkm.insert(tkm);
+                        fa_qsa_tkm_map[fa] = tkm;
+                    }
+                }
+            }
+        }
+    }
+
     // Pre-scan build_conv_state_replay() + SSM_CONV [+ ADD] [+ SILU] matches
     std::unordered_set<const ggml_tensor *>                     skip_conv_replay_nodes;
     std::unordered_map<const ggml_tensor *, ggml_sycl_conv_replay_match> conv_replay_at_conv;
@@ -10874,7 +11045,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if (node->op == GGML_OP_GET_ROWS && skip_conv_get_rows.count(node)) {
+        if (node->op == GGML_OP_GET_ROWS && (skip_conv_get_rows.count(node) || skip_li_get_rows.count(node))) {
+            continue;
+        }
+        if (node->op == GGML_OP_TOP_K_MASK && skip_qsa_tkm.count(node)) {
             continue;
         }
         if (node->op == GGML_OP_FILL && skip_const_fill.count(node)) {
@@ -10968,7 +11142,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     if (!skip_conv_replay_nodes.empty() && skip_conv_replay_nodes.count(nj)) {
                         continue;
                     }
-                    if (nj->op == GGML_OP_GET_ROWS && skip_conv_get_rows.count(nj)) {
+                    if (nj->op == GGML_OP_GET_ROWS && (skip_conv_get_rows.count(nj) || skip_li_get_rows.count(nj))) {
                         continue;
                     }
                     if (nj->op != GGML_OP_GET_ROWS || nj->type != GGML_TYPE_F32 ||
@@ -11051,9 +11225,29 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         if (node->op == GGML_OP_LIGHTNING_INDEXER) {
             auto it_cf = const_fill_consumer_val.find(node);
-            if (it_cf != const_fill_consumer_val.end()) {
-                ggml_sycl_op_lightning_indexer(*sycl_ctx, node, true, it_cf->second);
+            auto it_gr = li_get_rows_map.find(node);
+            if (it_cf != const_fill_consumer_val.end() || it_gr != li_get_rows_map.end()) {
+                const bool use_cw = (it_cf != const_fill_consumer_val.end());
+                const float cw    = use_cw ? it_cf->second : 0.0f;
+                const ggml_tensor * k_ovr  = (it_gr != li_get_rows_map.end()) ? it_gr->second.k_src  : nullptr;
+                const ggml_tensor * k_rows = (it_gr != li_get_rows_map.end()) ? it_gr->second.k_rows : nullptr;
+                ggml_sycl_op_lightning_indexer(*sycl_ctx, node, use_cw, cw, k_ovr, k_rows);
                 continue;
+            }
+        }
+        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            auto it_qsa = fa_qsa_tkm_map.find(node);
+            if (it_qsa != fa_qsa_tkm_map.end()) {
+                if (ggml_sycl_flash_attn_ext_qsa_direct(*sycl_ctx, node, it_qsa->second)) {
+                    continue;
+                }
+                // Fallback if direct path declined unexpectedly: run the skipped TOP_K_MASK first
+                auto it_cf = const_fill_consumer_val.find(it_qsa->second);
+                if (it_cf != const_fill_consumer_val.end()) {
+                    ggml_sycl_op_top_k_mask(*sycl_ctx, const_cast<ggml_tensor *>(it_qsa->second), true, it_cf->second);
+                } else {
+                    ggml_sycl_op_top_k_mask(*sycl_ctx, const_cast<ggml_tensor *>(it_qsa->second));
+                }
             }
         }
         // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
@@ -12028,6 +12222,28 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
     }
+    // Keep GET_ROWS inputs live until LIGHTNING_INDEXER when fused (GGML_SYCL_FUSE_LI_GET_ROWS)
+    // and keep TOP_K_MASK inputs live until FLASH_ATTN_EXT when bypassed (GGML_SYCL_FUSE_QSA_TKM_FA).
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_tensor * n = cgraph->nodes[i];
+        if (n->op == GGML_OP_LIGHTNING_INDEXER && n->src[1]) {
+            const ggml_tensor * k_in = n->src[1];
+            const ggml_tensor * gr   = (k_in->op == GGML_OP_RESHAPE && k_in->src[0]) ? k_in->src[0] : k_in;
+            if (gr->op == GGML_OP_GET_ROWS && gr->src[0] && gr->src[1]) {
+                add_compute_dep(gr->src[0], n);
+                add_compute_dep(gr->src[1], n);
+            }
+        } else if (n->op == GGML_OP_FLASH_ATTN_EXT && n->src[3]) {
+            const ggml_tensor * m_in = n->src[3];
+            const ggml_tensor * tkm  = (m_in->op == GGML_OP_RESHAPE && m_in->src[0]) ? m_in->src[0] : m_in;
+            if (tkm->op == GGML_OP_TOP_K_MASK) {
+                add_compute_dep(tkm->src[1], n);
+                add_compute_dep(tkm->src[2], n);
+                add_compute_dep(tkm->src[3], n);
+                add_compute_dep(tkm->src[4], n);
+            }
+        }
+    }
     ggml_sycl_topk_moe_add_alloc_deps(cgraph, params);
     ggml_sycl_hc_add_alloc_deps(cgraph, params);
 }
@@ -12601,8 +12817,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_SOLVE_TRI:
             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
         case GGML_OP_FLASH_ATTN_EXT:
-            // K/V row lists and dense bias are not supported
-            return op->src[5] == nullptr && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op)) && ggml_sycl_flash_attn_ext_supported(device, op);
+            // dense bias is not supported
+            return (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op)) && ggml_sycl_flash_attn_ext_supported(device, op);
         default:
             return false;
     }
