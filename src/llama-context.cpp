@@ -1929,7 +1929,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    const bool use_cache = !graph_reuse_disable && gf_cache_enable && ubatch.n_tokens <= 16;
+    static const uint32_t gf_cache_max_t = []() -> uint32_t { const char * e = getenv("LLAMA_GRAPH_CACHE_MAX_T"); return e ? (uint32_t) std::max(1, atoi(e)) : 32u; }();
+    const bool use_cache = !graph_reuse_disable && gf_cache_enable && ubatch.n_tokens <= gf_cache_max_t;
     llm_graph_result * res = nullptr;
     ggml_cgraph *      gf  = nullptr;
     bool               reused = false;
