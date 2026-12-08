@@ -1713,6 +1713,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_RAM").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--cache-disk-path"}, "PATH",
+        "directory for Tier-3 NVMe/disk prompt cache spillover (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.cache_disk_path = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_PATH").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-mib"}, "N",
+        string_format("maximum Tier-3 disk prompt cache size in MiB (default: %d, 0 - disable, -1 - no limit)", params.cache_disk_mib),
+        [](common_params & params, int value) {
+            params.cache_disk_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cache-disk-persist"},
+        {"--no-cache-disk-persist"},
+        string_format("persist Tier-3 disk prompt cache across sleep, model switch, and restart (default: %s)", params.cache_disk_persist ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cache_disk_persist = value;
+        }
+    ).set_env("LLAMA_ARG_CACHE_DISK_PERSIST").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-kvu", "--kv-unified"},
         {"-no-kvu", "--no-kv-unified"},
         "use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)",
