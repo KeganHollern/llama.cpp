@@ -68,7 +68,11 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 namespace {
 
 constexpr uint64_t DISK_CACHE_MAGIC           = 0x4C434B5643414348ULL; // "LCKVCACH"
-constexpr uint32_t DISK_CACHE_VERSION         = 1u;
+constexpr uint32_t DISK_CACHE_VERSION         = 2u;
+constexpr int      PARTIAL_HIT_MIN_TOKENS_RAM = 512;
+constexpr int      PARTIAL_HIT_MIN_GAIN_RAM   = 256;
+constexpr int      PARTIAL_HIT_MIN_TOKENS_DSK = 1024;
+constexpr int      PARTIAL_HIT_MIN_GAIN_DSK   = 512;
 constexpr uint32_t DISK_CACHE_FLAG_HAS_MTMD   = 1u << 0;
 constexpr uint32_t DISK_CACHE_FLAG_HAS_DFT    = 1u << 1;
 constexpr size_t   DISK_CACHE_IO_BUF_BYTES    = 4u * 1024u * 1024u;
@@ -226,6 +230,7 @@ void server_prompt_cache::init_disk(const server_prompt_disk_config & cfg) {
         }
 
         server_tokens toks;
+        std::vector<int64_t> ckpt_offs;
         if (ok) {
             llama_tokens packed(hdr.tokens_bytes / sizeof(llama_token));
             if (read_all(fp, packed.data(), hdr.tokens_bytes)) {
@@ -241,6 +246,16 @@ void server_prompt_cache::init_disk(const server_prompt_disk_config & cfg) {
                 ok = false;
             }
         }
+        if (ok && hdr.n_checkpoints > 0) {
+            if (hdr.n_checkpoints > 4096) {
+                ok = false;
+            } else {
+                ckpt_offs.resize(hdr.n_checkpoints);
+                if (!read_all(fp, ckpt_offs.data(), ckpt_offs.size() * sizeof(int64_t))) {
+                    ok = false;
+                }
+            }
+        }
         std::fclose(fp);
 
         if (!ok) {
@@ -250,10 +265,11 @@ void server_prompt_cache::init_disk(const server_prompt_disk_config & cfg) {
         }
 
         server_prompt_disk_entry entry;
-        entry.id           = hdr.entry_id;
-        entry.filepath     = p.string();
-        entry.tokens       = std::move(toks);
-        entry.file_size    = fsize;
+        entry.id            = hdr.entry_id;
+        entry.filepath      = p.string();
+        entry.tokens        = std::move(toks);
+        entry.ckpt_n_tokens = std::move(ckpt_offs);
+        entry.file_size     = fsize;
         entry.est_size     = fsize;
         entry.last_used_us = hdr.last_used_us;
         entry.pending      = false;
@@ -401,6 +417,10 @@ void server_prompt_cache::flush_to_disk(int64_t budget_ms) {
             entry.id           = id;
             entry.filepath     = filepath;
             entry.tokens       = std::move(st.prompt.tokens);
+            entry.ckpt_n_tokens.reserve(st.prompt.checkpoints.size());
+            for (const auto & ckpt : st.prompt.checkpoints) {
+                entry.ckpt_n_tokens.push_back(ckpt->n_tokens);
+            }
             entry.file_size    = written_bytes;
             entry.est_size     = written_bytes;
             entry.last_used_us = now_us;
@@ -540,12 +560,19 @@ bool server_prompt_cache::write_disk_file(const std::string & filepath, uint64_t
     hdr.n_checkpoints = (uint32_t) st.prompt.checkpoints.size();
     hdr.reserved      = 0;
 
+    std::vector<int64_t> ckpt_offs;
+    ckpt_offs.reserve(st.prompt.checkpoints.size());
+    for (const auto & ckpt : st.prompt.checkpoints) {
+        ckpt_offs.push_back(ckpt->n_tokens);
+    }
+
     bool ok = write_all(fp, &hdr, sizeof(hdr)) &&
               write_all(fp, tok_blob.data(), tok_blob.size()) &&
+              (ckpt_offs.empty() || write_all(fp, ckpt_offs.data(), ckpt_offs.size() * sizeof(int64_t))) &&
               write_all(fp, st.data.main.data(), st.data.main.size()) &&
               write_all(fp, st.data.drft.data(), st.data.drft.size());
 
-    size_t total = sizeof(hdr) + tok_blob.size() + st.data.main.size() + st.data.drft.size();
+    size_t total = sizeof(hdr) + tok_blob.size() + ckpt_offs.size() * sizeof(int64_t) + st.data.main.size() + st.data.drft.size();
 
     if (ok) {
         for (const auto & ckpt : st.prompt.checkpoints) {
@@ -624,6 +651,18 @@ bool server_prompt_cache::read_disk_file(const std::string & filepath, server_pr
     } catch (...) {
         std::fclose(fp);
         return false;
+    }
+
+    if (hdr.n_checkpoints > 0) {
+        if (hdr.n_checkpoints > 4096) {
+            std::fclose(fp);
+            return false;
+        }
+        std::vector<int64_t> ckpt_offs(hdr.n_checkpoints);
+        if (!read_all(fp, ckpt_offs.data(), ckpt_offs.size() * sizeof(int64_t))) {
+            std::fclose(fp);
+            return false;
+        }
     }
 
     common_state_data main_data;
@@ -789,6 +828,10 @@ void server_prompt_cache::spill_front_to_disk() {
         entry.id           = new_id;
         entry.filepath     = filepath;
         entry.tokens       = evicted.prompt.tokens.clone();
+        entry.ckpt_n_tokens.reserve(evicted.prompt.checkpoints.size());
+        for (const auto & ckpt : evicted.prompt.checkpoints) {
+            entry.ckpt_n_tokens.push_back(ckpt->n_tokens);
+        }
         entry.file_size    = 0;
         entry.est_size     = est_bytes;
         entry.last_used_us = now_us;
@@ -817,8 +860,52 @@ void server_prompt_cache::spill_front_to_disk() {
     }
 }
 
-uint64_t server_prompt_cache::find_better_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, float f_keep_best, float f_sim_best, int & lcp) const {
+int server_prompt_cache::effective_prefix_len(const server_tokens & cached_tokens, const std::vector<int64_t> & ckpt_n_tokens, int lcp, size_t new_size) const {
+    if (lcp <= 0 || cached_tokens.empty() || new_size == 0) {
+        return 0;
+    }
+
+    // Leave at least one token to evaluate logits if the entire prompt already matches
+    const int max_reusable = (lcp >= (int) new_size) ? std::max(0, (int) new_size - 1) : lcp;
+
+    // Full continuation (or full-attention model that supports arbitrary seq_rm rollback)
+    if (!requires_ckpt_for_partial || lcp == (int) cached_tokens.size()) {
+        if (!requires_ckpt_for_partial || max_reusable == (int) cached_tokens.size()) {
+            return max_reusable;
+        }
+    }
+
+    // Partial hit on a recurrent/checkpoint model: reuse up to the highest checkpoint <= max_reusable
+    int best_ckpt = 0;
+    for (int64_t n_tok : ckpt_n_tokens) {
+        if (n_tok > best_ckpt && n_tok <= max_reusable) {
+            best_ckpt = (int) n_tok;
+        }
+    }
+    return best_ckpt;
+}
+
+int server_prompt_cache::effective_prefix_len(const server_prompt & cached_prompt, int lcp, size_t new_size) const {
+    if (lcp <= 0 || cached_prompt.tokens.empty() || new_size == 0) {
+        return 0;
+    }
+    const int max_reusable = (lcp >= (int) new_size) ? std::max(0, (int) new_size - 1) : lcp;
+    if (!requires_ckpt_for_partial || (lcp == (int) cached_prompt.tokens.size() && max_reusable == (int) cached_prompt.tokens.size())) {
+        return max_reusable;
+    }
+
+    int best_ckpt = 0;
+    for (const auto & ckpt : cached_prompt.checkpoints) {
+        if (ckpt->n_tokens > best_ckpt && ckpt->n_tokens <= max_reusable) {
+            best_ckpt = (int) ckpt->n_tokens;
+        }
+    }
+    return best_ckpt;
+}
+
+uint64_t server_prompt_cache::find_better_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int eff_lcp_best, float f_keep_best, float f_sim_best, int & lcp, int & eff_lcp_out) const {
     (void) prompt;
+    eff_lcp_out = eff_lcp_best;
     if (!disk_cfg.enabled || tokens_new.empty() || !lora_is_empty(lora_new)) {
         return 0;
     }
@@ -830,18 +917,30 @@ uint64_t server_prompt_cache::find_better_disk(const server_prompt & prompt, con
             continue;
         }
         const int lcp_cur = entry.tokens.get_common_prefix(tokens_new);
-        const float f_keep_cur = float(lcp_cur) / entry.tokens.size();
-        const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
-
-        if (f_keep_cur < 0.25f) {
+        if (lcp_cur <= 0) {
+            continue;
+        }
+        const int eff_cur = effective_prefix_len(entry.tokens, entry.ckpt_n_tokens, lcp_cur, tokens_new.size());
+        if (eff_cur <= 0) {
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
-            f_keep_best = f_keep_cur;
-            f_sim_best  = f_sim_cur;
-            lcp         = lcp_cur;
-            best_id     = entry.id;
+        const float f_keep_cur = float(eff_cur) / entry.tokens.size();
+        const float f_sim_cur  = float(eff_cur) / tokens_new.size();
+
+        const bool classic_win = (f_keep_cur >= 0.25f) && (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur);
+        const bool partial_win = (eff_cur >= PARTIAL_HIT_MIN_TOKENS_DSK) &&
+                                 (eff_cur > eff_lcp_best + PARTIAL_HIT_MIN_GAIN_DSK);
+        // Among two disk candidates with the same effective reuse, prefer the smaller file (higher f_keep)
+        const bool tie_win     = (best_id != 0) && (eff_cur == eff_lcp_best) && (f_keep_cur > f_keep_best);
+
+        if (classic_win || partial_win || tie_win) {
+            eff_lcp_best = eff_cur;
+            f_keep_best  = f_keep_cur;
+            f_sim_best   = f_sim_cur;
+            lcp          = lcp_cur;
+            eff_lcp_out  = eff_cur;
+            best_id      = entry.id;
         }
     }
 
@@ -960,15 +1059,16 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
     lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+    int eff_lcp_best = is_empty ? 0 : effective_prefix_len(prompt, lcp, tokens_new.size());
 
-    float f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size(); // empty slot: any cache entry wins
-    float f_sim_best  = float(lcp) / tokens_new.size();
+    float f_keep_best = is_empty ? -1.0f : float(eff_lcp_best) / prompt.tokens.size(); // empty slot: any cache entry wins
+    float f_sim_best  = tokens_new.empty() ? 0.0f : float(eff_lcp_best) / tokens_new.size();
 
-    SRV_TRC(" - looking for better prompt, base f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+    SRV_TRC(" - looking for better prompt, base eff_lcp = %d, f_keep = %.3f, f_sim = %.3f\n", eff_lcp_best, f_keep_best, f_sim_best);
 
     auto it_best = states.cend();
 
-    // find the most similar cached prompt, that would also preserve the most context
+    // find the cached prompt that saves the most prefill work (supports both full and partial prefix hits)
     for (auto it = states.cbegin(); it != states.cend(); ++it) {
         if (lora_should_clear_cache(it->prompt.lora, lora_new)) {
             SRV_TRC("   - prompt with length %7zu, skipping, other lora config\n", it->prompt.tokens.size());
@@ -976,28 +1076,37 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
         }
 
         const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
-
-        const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
-        const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
-
-        SRV_TRC("   - prompt with length %7zu, lcp = %7d, f_keep = %.3f, f_sim = %.3f\n", it->prompt.tokens.size(), lcp_cur, f_keep_cur, f_sim_cur);
-
-        // don't trash large prompts
-        if (f_keep_cur < 0.25f) {
+        if (lcp_cur <= 0) {
+            continue;
+        }
+        const int eff_cur = effective_prefix_len(it->prompt, lcp_cur, tokens_new.size());
+        if (eff_cur <= 0) {
             continue;
         }
 
-        if (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur) {
-            f_keep_best = f_keep_cur;
-            f_sim_best  = f_sim_cur;
-            lcp         = lcp_cur;
+        const float f_keep_cur = float(eff_cur) / it->prompt.tokens.size();
+        const float f_sim_cur  = float(eff_cur) / tokens_new.size();
+
+        SRV_TRC("   - prompt with length %7zu, lcp = %7d, eff = %7d, f_keep = %.3f, f_sim = %.3f\n",
+                it->prompt.tokens.size(), lcp_cur, eff_cur, f_keep_cur, f_sim_cur);
+
+        const bool classic_win = (f_keep_cur >= 0.25f) && (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur);
+        const bool partial_win = (eff_cur >= PARTIAL_HIT_MIN_TOKENS_RAM) &&
+                                 (eff_cur > eff_lcp_best + PARTIAL_HIT_MIN_GAIN_RAM);
+        const bool tie_win     = (it_best != states.cend()) && (eff_cur == eff_lcp_best) && (f_keep_cur > f_keep_best);
+
+        if (classic_win || partial_win || tie_win) {
+            eff_lcp_best = eff_cur;
+            f_keep_best  = f_keep_cur;
+            f_sim_best   = f_sim_cur;
+            lcp          = lcp_cur;
 
             it_best = it;
         }
     }
 
     if (it_best != states.cend()) {
-        SRV_TRC(" - found better prompt with f_keep = %.3f, f_sim = %.3f\n", f_keep_best, f_sim_best);
+        SRV_TRC(" - found better prompt with eff_lcp = %d, f_keep = %.3f, f_sim = %.3f\n", eff_lcp_best, f_keep_best, f_sim_best);
     }
 
     return it_best;
@@ -1016,10 +1125,12 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
 
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
     const int base_lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
-    const float f_keep_base = is_empty ? -1.0f : float(base_lcp) / prompt.tokens.size();
-    const float f_sim_base  = float(base_lcp) / tokens_new.size();
+    const int eff_base = is_empty ? 0 : effective_prefix_len(prompt, base_lcp, tokens_new.size());
+    const float f_keep_base = is_empty ? -1.0f : float(eff_base) / prompt.tokens.size();
+    const float f_sim_base  = float(eff_base) / tokens_new.size();
 
-    return find_better_disk(prompt, tokens_new, lora_new, f_keep_base, f_sim_base, lcp) != 0;
+    int eff_disk = eff_base;
+    return find_better_disk(prompt, tokens_new, lora_new, eff_base, f_keep_base, f_sim_base, lcp, eff_disk) != 0;
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
@@ -1027,21 +1138,25 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 
     const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
 
-    // compute current best (f_keep, f_sim) after RAM search so Tier-3 disk only wins if strictly better
-    float f_keep_best = -1.0f;
-    float f_sim_best  = 0.0f;
+    // compute current best (eff_lcp, f_keep, f_sim) after RAM search so Tier-3 disk only wins if strictly better
+    int   eff_lcp_best = 0;
+    float f_keep_best  = -1.0f;
+    float f_sim_best   = 0.0f;
     if (it_found != states.cend()) {
-        f_keep_best = float(lcp_best) / it_found->prompt.tokens.size();
-        f_sim_best  = float(lcp_best) / tokens_new.size();
+        eff_lcp_best = effective_prefix_len(it_found->prompt, lcp_best, tokens_new.size());
+        f_keep_best  = float(eff_lcp_best) / it_found->prompt.tokens.size();
+        f_sim_best   = float(eff_lcp_best) / tokens_new.size();
     } else if (!tokens_new.empty()) {
         const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
-        const int base_lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
-        f_keep_best = is_empty ? -1.0f : float(base_lcp) / prompt.tokens.size();
-        f_sim_best  = float(base_lcp) / tokens_new.size();
+        const int base_lcp  = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+        eff_lcp_best = is_empty ? 0 : effective_prefix_len(prompt, base_lcp, tokens_new.size());
+        f_keep_best  = is_empty ? -1.0f : float(eff_lcp_best) / prompt.tokens.size();
+        f_sim_best   = float(eff_lcp_best) / tokens_new.size();
     }
 
     int lcp_disk = lcp_best;
-    const uint64_t disk_id = find_better_disk(prompt, tokens_new, lora_new, f_keep_best, f_sim_best, lcp_disk);
+    int eff_disk = eff_lcp_best;
+    const uint64_t disk_id = find_better_disk(prompt, tokens_new, lora_new, eff_lcp_best, f_keep_best, f_sim_best, lcp_disk, eff_disk);
 
     if (disk_id != 0) {
         const int64_t t_start = ggml_time_us();
@@ -1175,13 +1290,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
 
         // the whole cached prompt is a prefix of the new one
-        if (lcp_best == (int) it_best->prompt.tokens.size()) {
+        const bool is_full_hit = (lcp_best == (int) it_best->prompt.tokens.size());
+        if (is_full_hit) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
+            prompt = std::move(it_best->prompt);
+            states.erase(it_best);
+        } else {
+            // partial prefix hit: keep parent session intact in RAM and clone lightweight metadata/checkpoint refs
+            prompt = it_best->prompt.clone();
+            states.splice(states.end(), states, it_best);
+            SRV_INF("slot %d: Tier-2 RAM partial cache HIT (lcp=%d/%zu, eff=%d) in %.1f ms (parent preserved)\n",
+                    id_slot, lcp_best, prompt.tokens.size(), eff_lcp_best, (ggml_time_us() - t_start) / 1000.0);
         }
-
-        prompt = std::move(it_best->prompt);
-
-        states.erase(it_best);
 
         SRV_TRC("slot %d: prompt cache restore took %.2f ms\n", id_slot, (ggml_time_us() - t_start) / 1000.0);
     }
@@ -1335,8 +1455,11 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
                         f_sim_best, slot_prompt_similarity, f_keep);
             }
 
-            // if we are about to lose a large portion of the existing context - save it in the prompt cache
-            if (f_keep < 0.5f) {
+            const size_t lcp_matched = ret->prompt->tokens.get_common_prefix(task.tokens);
+            const size_t n_lost = ret->prompt->tokens.size() > lcp_matched ? (ret->prompt->tokens.size() - lcp_matched) : 0;
+
+            // save the warm slot before truncating it on a partial hit so the other session is never lost
+            if (f_keep < 0.5f || n_lost >= 256) {
                 update_cache = true;
             }
         }
@@ -1364,9 +1487,18 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
         return { ret->id, false };
     }
 
-    // the checks above only tell if the outgoing state is worth saving
-    // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora);
+    // if the cache holds a strictly better start than this warm slot and an empty slot exists,
+    // restore into the empty slot instead of evicting the warm slot
+    const bool cache_has_better = prompt_cache->has_better(*ret->prompt, task.tokens, lora);
+    if (cache_has_better && task.id_slot == -1 && ret->prompt->n_tokens() > 0) {
+        const auto free_slots = get_free_slot_infos(slots, 1, -1);
+        if (!free_slots.empty() && free_slots[0]->prompt->n_tokens() == 0) {
+            ret = free_slots[0];
+            SLT_INF(*ret, "%s", "redirecting cache restore to empty slot to preserve warm slot\n");
+        }
+    }
+
+    update_cache = update_cache || cache_has_better;
 
     return { ret->id, update_cache };
 }

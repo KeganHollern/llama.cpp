@@ -1681,6 +1681,9 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache->set_requires_ckpt_for_partial(
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS);
         } else {
             SRV_TRC("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }
@@ -2886,13 +2889,32 @@ private:
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // thin interior checkpoints by smallest resulting gap so the earliest (system-prompt) checkpoint is preserved
+            auto victim = slot.prompt.checkpoints.begin();
+            if (slot.prompt.checkpoints.size() >= 3) {
+                int64_t best_gap = INT64_MAX;
+                auto best_it = slot.prompt.checkpoints.end();
+                for (auto it = std::next(slot.prompt.checkpoints.begin());
+                          std::next(it) != slot.prompt.checkpoints.end(); ++it) {
+                    const int64_t gap = (*std::next(it))->n_tokens - (*std::prev(it))->n_tokens;
+                    const bool prefer = ((*it)->id_task != id_task);
+                    if (best_it == slot.prompt.checkpoints.end() ||
+                        (prefer && (*best_it)->id_task == id_task) ||
+                        (prefer == ((*best_it)->id_task != id_task) && gap < best_gap)) {
+                        best_gap = gap;
+                        best_it  = it;
+                    }
+                }
+                if (best_it != slot.prompt.checkpoints.end()) {
+                    victim = best_it;
+                }
+            }
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+            const auto & cur = **victim;
+            SLT_WRN(slot, "thinning context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(victim);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -4667,7 +4689,7 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (pos == last_user_pos || checkpoints.empty() || pos >= checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
                                 break;
                             }
                         }
@@ -4723,9 +4745,16 @@ private:
 
                         slot.init_sampler();
                     } else {
-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // allow periodic mid-prompt checkpoints (at least every 4096 tokens or checkpoint_min_step)
+                        // so partial prefix hits inside long single-message documents/codebases only recompute the tail diff
+                        const int64_t mid_step = std::max<int64_t>(params_base.checkpoint_min_step, 4096);
+                        const bool periodic_step =
+                            params_base.checkpoint_min_step > 0 &&
+                            n_tokens_start > 0 &&
+                            (slot.prompt.checkpoints.empty()
+                                ? (n_tokens_start >= mid_step)
+                                : (n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + mid_step));
+                        if (!is_user_start && !near_prompt_end && !periodic_step) {
                             do_checkpoint = false;
                         }
                     }
@@ -4746,7 +4775,7 @@ private:
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
                             is_last_user_message || near_prompt_end ||
-                            n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                            n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
