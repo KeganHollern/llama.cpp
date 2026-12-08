@@ -1906,14 +1906,25 @@ private:
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
-            // the cache entry is kept on failure, so free those slots and retry once
-            if (params_base.kv_unified && params_base.cache_idle_slots) {
-                cache_idle_slots(slot.id);
+            // the cache entry is kept on failure, so free those slots and retry
+            if (params_base.kv_unified) {
+                if (params_base.cache_idle_slots) {
+                    cache_idle_slots(slot.id);
 
-                SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
+                    SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
-                    slot.prompt_clear();
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                        slot.prompt_clear();
+                    }
+                } else {
+                    while (try_clear_idle_slots(slot.id)) {
+                        SLT_INF(slot, "%s", "retrying prompt restore after spilling LRU idle slot\n");
+
+                        if (slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                            break;
+                        }
+                        slot.prompt_clear();
+                    }
                 }
             }
         }
@@ -1928,31 +1939,38 @@ private:
     //       - smarter decision which slot to clear (LRU or longest prompt?)
     //       - move slot to level 2 cache instead of removing?
     //       - instead of purging, try to store and resume later?
-    bool try_clear_idle_slots() {
-        bool res = false;
-
+    bool try_clear_idle_slots(int32_t id_slot_keep = -1) {
         if (!params_base.kv_unified) {
-            return res;
+            return false;
         }
 
+        server_slot * best = nullptr;
         for (auto & slot : slots) {
-            if (slot.is_processing()) {
+            if (slot.id == id_slot_keep || slot.is_processing() || slot.prompt.n_tokens() <= 0) {
                 continue;
             }
 
-            if (slot.prompt.n_tokens() > 0) {
-                SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
-
-                slot.prompt_clear();
-
-                res = true;
-
-                // clear slots one by one
-                break;
+            if (best == nullptr || slot.t_last_used < best->t_last_used) {
+                best = &slot;
             }
         }
 
-        return res;
+        if (best == nullptr) {
+            return false;
+        }
+
+        if (prompt_cache) {
+            SRV_INF("spilling LRU idle slot %d with %zu tokens to prompt cache\n", best->id, best->prompt.tokens.size());
+            common_speculative_flush(spec.get(), best->id);
+            if (best->prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+        } else {
+            SRV_WRN("purging LRU idle slot %d with %zu tokens\n", best->id, best->prompt.tokens.size());
+        }
+
+        best->prompt_clear();
+        return true;
     }
 
     std::vector<common_adapter_lora_info> construct_lora_list(const std::map<int, float> & config) const {
