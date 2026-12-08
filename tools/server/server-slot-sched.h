@@ -3,8 +3,13 @@
 #include "server-common.h"
 #include "server-task.h"
 
+#include <condition_variable>
+#include <deque>
 #include <list>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 // which prompt goes to which slot: slot prompt state, prompt cache and slot selection
@@ -77,11 +82,44 @@ struct server_prompt_cache_state {
     }
 };
 
+struct server_prompt_disk_config {
+    std::string dir;
+    size_t      limit_bytes = 0; // 0 = no limit (when enabled)
+    bool        enabled     = false;
+    bool        persist     = false;
+    bool        has_mtmd    = false;
+    bool        has_dft     = false;
+};
+
+struct server_prompt_disk_entry {
+    uint64_t      id           = 0;
+    std::string   filepath;
+    server_tokens tokens;
+    size_t        file_size    = 0;
+    size_t        est_size     = 0;
+    int64_t       last_used_us = 0;
+    bool          pending      = false;
+    bool          obsolete     = false;
+    bool          failed       = false;
+};
+
+struct server_prompt_disk_write_job {
+    uint64_t                  id = 0;
+    std::string               filepath;
+    int64_t                   last_used_us = 0;
+    server_prompt_cache_state state;
+};
+
 struct server_prompt_cache {
     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
     }
+
+    ~server_prompt_cache();
+
+    server_prompt_cache(const server_prompt_cache &) = delete;
+    server_prompt_cache & operator=(const server_prompt_cache &) = delete;
 
     std::list<server_prompt_cache_state> states;
 
@@ -90,6 +128,28 @@ struct server_prompt_cache {
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
+
+    // Tier-3 disk cache state
+    server_prompt_disk_config                disk_cfg;
+    mutable std::mutex                       disk_mu;
+    std::condition_variable                  disk_cv;
+    std::list<server_prompt_disk_entry>      disk_entries;
+    std::deque<server_prompt_disk_write_job> disk_write_queue;
+    std::thread                              disk_writer_thread;
+    bool                                     disk_stop          = false;
+    uint64_t                                 disk_next_id       = 1;
+    size_t                                   disk_total_bytes   = 0;
+    size_t                                   disk_pending_bytes = 0;
+    uint64_t                                 disk_hits          = 0;
+    uint64_t                                 disk_spills        = 0;
+
+    void init_disk(const server_prompt_disk_config & cfg);
+
+    bool disk_enabled() const { return disk_cfg.enabled; }
+    bool disk_persist_enabled() const { return disk_cfg.enabled && disk_cfg.persist; }
+
+    // drain background writer and (when persist is enabled) flush RAM states MRU-first to disk
+    void flush_to_disk(int64_t budget_ms = 20000);
 
     size_t size() const;
 
@@ -104,10 +164,20 @@ struct server_prompt_cache {
 
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
-    // restore the result of find_better into the slot `id_slot`
+    // restore the result of find_better (from RAM or Tier-3 disk) into the slot `id_slot`
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
 
     void update();
+
+private:
+    void disk_writer_loop();
+    void stop_disk_writer(int64_t deadline_ms);
+    void spill_front_to_disk();
+    void prune_obsolete_disk_prefixes(const server_tokens & tokens_new);
+    void evict_disk_lru_locked(size_t reserve_bytes);
+    uint64_t find_better_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, float f_keep_best, float f_sim_best, int & lcp) const;
+    bool write_disk_file(const std::string & filepath, uint64_t entry_id, int64_t last_used_us, const server_prompt_cache_state & st, size_t & out_file_size) const;
+    bool read_disk_file(const std::string & filepath, server_prompt & out_prompt, server_prompt_data & out_data) const;
 };
 
 // what the scheduler needs to know about a slot

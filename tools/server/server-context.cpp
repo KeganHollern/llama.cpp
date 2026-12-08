@@ -1188,6 +1188,25 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        if (prompt_cache && prompt_cache->disk_enabled()) {
+            if (prompt_cache->disk_persist_enabled() && ctx_tgt) {
+                std::vector<server_slot *> active_slots;
+                for (auto & slot : slots) {
+                    if (slot.prompt.n_tokens() > 0) {
+                        active_slots.push_back(&slot);
+                    }
+                }
+                std::sort(active_slots.begin(), active_slots.end(), [](const server_slot * a, const server_slot * b) {
+                    return a->t_last_used > b->t_last_used;
+                });
+                for (auto * slot : active_slots) {
+                    common_speculative_flush(spec.get(), slot->id);
+                    slot->prompt_save(*prompt_cache);
+                }
+            }
+            prompt_cache->flush_to_disk(20000);
+        }
+
         spec.reset();
         spec_init.reset();
 
@@ -1678,6 +1697,85 @@ private:
 
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
+
+        if (prompt_cache && !params_base.cache_disk_path.empty() && params_base.cache_disk_mib != 0) {
+            auto fnv1a_mix = [](uint64_t & h, const void * data, size_t len) {
+                const uint8_t * ptr = static_cast<const uint8_t *>(data);
+                for (size_t i = 0; i < len; ++i) {
+                    h ^= ptr[i];
+                    h *= 1099511628211ULL;
+                }
+            };
+            auto mix_str = [&](uint64_t & h, const std::string & v) {
+                const uint64_t len = v.size();
+                fnv1a_mix(h, &len, sizeof(len));
+                fnv1a_mix(h, v.data(), v.size());
+            };
+            auto mix_u64 = [&](uint64_t & h, uint64_t v) {
+                fnv1a_mix(h, &v, sizeof(v));
+            };
+            auto mix_file = [&](uint64_t & h, const std::string & path) {
+                mix_str(h, path);
+                std::error_code ec;
+                const auto fsz = std::filesystem::file_size(path, ec);
+                mix_u64(h, ec ? 0ull : (uint64_t) fsz);
+                const auto mt = std::filesystem::last_write_time(path, ec);
+                mix_u64(h, ec ? 0ull : (uint64_t) mt.time_since_epoch().count());
+            };
+
+            uint64_t fp = 14695981039346656037ULL;
+            mix_str(fp, "v1");
+            mix_file(fp, params_base.model.path);
+            mix_u64(fp, (uint64_t) llama_n_ctx(ctx_tgt));
+            mix_u64(fp, (uint64_t) llama_model_n_layer(model_tgt));
+            mix_u64(fp, (uint64_t) llama_model_n_embd_inp(model_tgt));
+            mix_u64(fp, (uint64_t) params_base.cache_type_k);
+            mix_u64(fp, (uint64_t) params_base.cache_type_v);
+            mix_u64(fp, (uint64_t) params_base.kv_unified);
+            mix_u64(fp, (uint64_t) params_base.flash_attn_type);
+            mix_u64(fp, (uint64_t) (mctx != nullptr));
+            mix_u64(fp, (uint64_t) (ctx_dft != nullptr));
+            if (ctx_dft != nullptr) {
+                mix_file(fp, params_base.speculative.draft.mparams.path);
+                mix_u64(fp, (uint64_t) params_base.speculative.draft.cache_type_k);
+                mix_u64(fp, (uint64_t) params_base.speculative.draft.cache_type_v);
+                mix_u64(fp, (uint64_t) llama_n_ctx(ctx_dft));
+                for (auto st : params_base.speculative.types) {
+                    mix_u64(fp, (uint64_t) st);
+                }
+            }
+
+            const std::string base_name = (model_name.find('/') != std::string::npos || model_name.find('\\') != std::string::npos)
+                ? std::filesystem::path(model_name).filename().string()
+                : model_name;
+            std::string tag;
+            for (char c : base_name) {
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+                    tag.push_back(c);
+                } else {
+                    tag.push_back('_');
+                }
+                if (tag.size() >= 48) {
+                    break;
+                }
+            }
+            if (tag.empty()) {
+                tag = "model";
+            }
+
+            char hex[32];
+            std::snprintf(hex, sizeof(hex), "%016llx", (unsigned long long) fp);
+
+            server_prompt_disk_config dcfg;
+            dcfg.dir         = (std::filesystem::path(params_base.cache_disk_path) / (tag + "-" + hex)).string();
+            dcfg.limit_bytes = params_base.cache_disk_mib < 0 ? 0ull : (uint64_t) params_base.cache_disk_mib * 1024ull * 1024ull;
+            dcfg.enabled     = true;
+            dcfg.persist     = params_base.cache_disk_persist;
+            dcfg.has_mtmd    = (mctx != nullptr);
+            dcfg.has_dft     = (ctx_dft != nullptr);
+            prompt_cache->init_disk(dcfg);
+        }
 
         // propagate new defaults back to caller
         params = params_base;
