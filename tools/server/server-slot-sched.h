@@ -92,15 +92,16 @@ struct server_prompt_disk_config {
 };
 
 struct server_prompt_disk_entry {
-    uint64_t      id           = 0;
-    std::string   filepath;
-    server_tokens tokens;
-    size_t        file_size    = 0;
-    size_t        est_size     = 0;
-    int64_t       last_used_us = 0;
-    bool          pending      = false;
-    bool          obsolete     = false;
-    bool          failed       = false;
+    uint64_t             id           = 0;
+    std::string          filepath;
+    server_tokens        tokens;
+    std::vector<int64_t> ckpt_n_tokens; // checkpoint token offsets for exact partial-hit scoring
+    size_t               file_size    = 0;
+    size_t               est_size     = 0;
+    int64_t              last_used_us = 0;
+    bool                 pending      = false;
+    bool                 obsolete     = false;
+    bool                 failed       = false;
 };
 
 struct server_prompt_disk_write_job {
@@ -128,6 +129,11 @@ struct server_prompt_cache {
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
+
+    // true when partial prefix rollback requires a saved checkpoint (e.g. recurrent/GDN hybrid models)
+    bool requires_ckpt_for_partial = false;
+
+    void set_requires_ckpt_for_partial(bool v) { requires_ckpt_for_partial = v; }
 
     // Tier-3 disk cache state
     server_prompt_disk_config                disk_cfg;
@@ -175,7 +181,9 @@ private:
     void spill_front_to_disk();
     void prune_obsolete_disk_prefixes(const server_tokens & tokens_new);
     void evict_disk_lru_locked(size_t reserve_bytes);
-    uint64_t find_better_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, float f_keep_best, float f_sim_best, int & lcp) const;
+    int effective_prefix_len(const server_tokens & cached_tokens, const std::vector<int64_t> & ckpt_n_tokens, int lcp, size_t new_size) const;
+    int effective_prefix_len(const server_prompt & cached_prompt, int lcp, size_t new_size) const;
+    uint64_t find_better_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int eff_lcp_best, float f_keep_best, float f_sim_best, int & lcp, int & eff_lcp_out) const;
     bool write_disk_file(const std::string & filepath, uint64_t entry_id, int64_t last_used_us, const server_prompt_cache_state & st, size_t & out_file_size) const;
     bool read_disk_file(const std::string & filepath, server_prompt & out_prompt, server_prompt_data & out_data) const;
 };
