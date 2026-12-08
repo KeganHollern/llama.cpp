@@ -1241,6 +1241,14 @@ public:
                 continue;
             }
 
+            // If a skipped M-RoPE image chunk created a position gap in ctx_dft, reset this
+            // sequence's windowed draft KV so llama_kv_cache accepts the post-image positions.
+            const llama_pos first_p = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+            const llama_pos pos_max_dft = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+            if (pos_max_dft >= 0 && first_p != pos_max_dft + 1) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+            }
+
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
