@@ -98,7 +98,6 @@
 #include "ggml-sycl/pool.hpp"
 #include "ggml-sycl/xmx-compat.hpp"
 #include "ggml-sycl/cross_entropy_loss.hpp"
-#include "ggml-sycl/top-k-mask.hpp"
 
 #define MEM_SIZE_2M	0x00200000
 #define MEM_SIZE_1G	0x40000000
@@ -261,7 +260,18 @@ static ggml_sycl_device_info ggml_sycl_init() {
 
         info.devices[i].cc =
             100 * prop.get_major_version() + 10 * prop.get_minor_version();
-        info.devices[i].nsm = prop.get_max_compute_units() / 16; //16: Number of Xe Cores
+        int xve_per_core = 16;
+        try {
+            if (device.is_gpu()) {
+                const int eu_per_ss = (int) device.get_info<sycl::ext::intel::info::device::gpu_eu_count_per_subslice>();
+                if (eu_per_ss > 0) {
+                    xve_per_core = eu_per_ss;
+                }
+            }
+        } catch (...) {
+            xve_per_core = 16;
+        }
+        info.devices[i].nsm = std::max(1, (int) prop.get_max_compute_units() / xve_per_core);
         info.devices[i].opt_feature.reorder = device.ext_oneapi_architecture_is(syclex::arch_category::intel_gpu);
 #if GGML_SYCL_DNNL
         info.devices[i].opt_feature.onednn_optimized_gemm = ggml_sycl_dnnl_detect_optimized_gemm(i);
@@ -773,6 +783,9 @@ struct ggml_backend_sycl_buffer_context {
     host_staging staging;
     // pinned block for get_tensor, one slot per download worker
     char * download_staging = nullptr;
+    // reusable device staging buffer (2 * 1 MiB) for strided 2D pack/scatter
+    char * dev_staging_2d = nullptr;
+    size_t dev_staging_2d_bytes = 0;
     bool is_usm_system;
 
     ggml_backend_sycl_buffer_context(int device, void * dev_ptr, queue_ptr stream, bool is_usm_system) :
@@ -801,6 +814,11 @@ struct ggml_backend_sycl_buffer_context {
         if (download_staging != nullptr) {
             sycl::free(download_staging, *stream);
             download_staging = nullptr;
+        }
+        if (dev_staging_2d != nullptr) {
+            sycl::free(dev_staging_2d, *stream);
+            dev_staging_2d = nullptr;
+            dev_staging_2d_bytes = 0;
         }
         if (dev_ptr != nullptr) {
             ggml_sycl_set_device(device);
@@ -969,14 +987,134 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+static char * ggml_sycl_ensure_dev_staging_2d(ggml_backend_sycl_buffer_context * ctx, size_t bytes) {
+    if (ctx->dev_staging_2d != nullptr && ctx->dev_staging_2d_bytes >= bytes) {
+        return ctx->dev_staging_2d;
+    }
+    if (ctx->dev_staging_2d != nullptr) {
+        ctx->stream->wait_and_throw();
+        sycl::free(ctx->dev_staging_2d, *ctx->stream);
+        ctx->dev_staging_2d = nullptr;
+        ctx->dev_staging_2d_bytes = 0;
+    }
+    ctx->dev_staging_2d = (char *) sycl::malloc_device(bytes, *ctx->stream);
+    if (ctx->dev_staging_2d != nullptr) {
+        ctx->dev_staging_2d_bytes = bytes;
+    }
+    return ctx->dev_staging_2d;
+}
+
+static void ggml_sycl_pack_2d_device(sycl::queue & q, char * dst_packed, const char * src_strided,
+                                     size_t n_rows, size_t row_bytes, size_t stride_src) {
+    const bool aligned4 = ((uintptr_t) src_strided % 4 == 0) && ((uintptr_t) dst_packed % 4 == 0) &&
+                          (row_bytes % 4 == 0) && (stride_src % 4 == 0);
+    if (aligned4) {
+        const size_t row_u32    = row_bytes / 4;
+        const size_t stride_u32 = stride_src / 4;
+        const size_t total      = n_rows * row_u32;
+        const size_t wg         = 256;
+        const size_t n_global   = ((total + wg - 1) / wg) * wg;
+        const uint32_t * s32    = (const uint32_t *) src_strided;
+        uint32_t * d32          = (uint32_t *) dst_packed;
+        q.parallel_for(sycl::nd_range<1>(n_global, wg), [=](sycl::nd_item<1> item) {
+            const size_t idx = item.get_global_id(0);
+            if (idx < total) {
+                const size_t r = idx / row_u32;
+                const size_t c = idx - r * row_u32;
+                d32[idx] = s32[r * stride_u32 + c];
+            }
+        });
+    } else {
+        const size_t total    = n_rows * row_bytes;
+        const size_t wg       = 256;
+        const size_t n_global = ((total + wg - 1) / wg) * wg;
+        q.parallel_for(sycl::nd_range<1>(n_global, wg), [=](sycl::nd_item<1> item) {
+            const size_t idx = item.get_global_id(0);
+            if (idx < total) {
+                const size_t r = idx / row_bytes;
+                const size_t c = idx - r * row_bytes;
+                dst_packed[idx] = src_strided[r * stride_src + c];
+            }
+        });
+    }
+}
+
+static void ggml_sycl_scatter_2d_device(sycl::queue & q, char * dst_strided, const char * src_packed,
+                                        size_t n_rows, size_t row_bytes, size_t stride_dst) {
+    const bool aligned4 = ((uintptr_t) dst_strided % 4 == 0) && ((uintptr_t) src_packed % 4 == 0) &&
+                          (row_bytes % 4 == 0) && (stride_dst % 4 == 0);
+    if (aligned4) {
+        const size_t row_u32    = row_bytes / 4;
+        const size_t stride_u32 = stride_dst / 4;
+        const size_t total      = n_rows * row_u32;
+        const size_t wg         = 256;
+        const size_t n_global   = ((total + wg - 1) / wg) * wg;
+        uint32_t * d32          = (uint32_t *) dst_strided;
+        const uint32_t * s32    = (const uint32_t *) src_packed;
+        q.parallel_for(sycl::nd_range<1>(n_global, wg), [=](sycl::nd_item<1> item) {
+            const size_t idx = item.get_global_id(0);
+            if (idx < total) {
+                const size_t r = idx / row_u32;
+                const size_t c = idx - r * row_u32;
+                d32[r * stride_u32 + c] = s32[idx];
+            }
+        });
+    } else {
+        const size_t total    = n_rows * row_bytes;
+        const size_t wg       = 256;
+        const size_t n_global = ((total + wg - 1) / wg) * wg;
+        q.parallel_for(sycl::nd_range<1>(n_global, wg), [=](sycl::nd_item<1> item) {
+            const size_t idx = item.get_global_id(0);
+            if (idx < total) {
+                const size_t r = idx / row_bytes;
+                const size_t c = idx - r * row_bytes;
+                dst_strided[r * stride_dst + c] = src_packed[idx];
+            }
+        });
+    }
+}
+
 // Copy n_copies rows in one call. -sm tensor uploads split weights this way; the generic fallback does one set_tensor per row.
 static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer, ggml_tensor * tensor,
                                                    const void * data, size_t offset, size_t size,
                                                    size_t n_copies, size_t stride_tensor,
                                                    size_t stride_data) try {
+    if (n_copies == 0 || size == 0) {
+        return;
+    }
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *) buffer->context;
     const char * src = (const char *) data;
     ggml_sycl_set_device(ctx->device);
+
+    if (stride_tensor != size && n_copies > 1 && size <= ctx->staging_slot_size && n_copies * size >= 4096 &&
+        ggml_sycl_buffer_init_staging(ctx)) {
+        char * dev_stage = ggml_sycl_ensure_dev_staging_2d(ctx, ctx->staging_slot_size);
+        if (dev_stage != nullptr) {
+            queue_ptr    stream        = ctx->stream;
+            char *       dst           = (char *) tensor->data + offset;
+            const size_t rows_per_slot = ctx->staging_slot_size / size;
+            for (size_t i0 = 0; i0 < n_copies; i0 += rows_per_slot) {
+                const size_t n    = std::min(rows_per_slot, n_copies - i0);
+                const int    slot = ctx->staging.next;
+                ctx->staging.next = (ctx->staging.next + 1) % (int) ctx->staging.submitted.size();
+                if (ctx->staging.submitted[slot]) {
+                    ctx->staging.events[slot].wait_and_throw();
+                }
+                char * stage = (char *) ctx->staging.data + slot * ctx->staging_slot_size;
+                if (stride_data == size) {
+                    memcpy(stage, src + i0 * stride_data, n * size);
+                } else {
+                    for (size_t i = 0; i < n; ++i) {
+                        memcpy(stage + i * size, src + (i0 + i) * stride_data, size);
+                    }
+                }
+                ctx->staging.events[slot] = stream->memcpy(dev_stage, stage, n * size);
+                ctx->staging.submitted[slot] = true;
+                ggml_sycl_scatter_2d_device(*stream, dst + i0 * stride_tensor, dev_stage, n, size, stride_tensor);
+            }
+            return;
+        }
+    }
 
     if (stride_tensor != size || size > ctx->staging_slot_size || !ggml_sycl_buffer_init_staging(ctx)) {
         // dst rows not contiguous, row larger than a staging slot, or no staging: same as the generic fallback
@@ -1018,7 +1156,7 @@ catch (sycl::exception const &exc) {
 // overlap the transfer and run on several threads. Returns false when the pinned block is not available.
 static bool ggml_sycl_buffer_download_staged(ggml_backend_sycl_buffer_context * ctx, char * dst, const char * src,
                                              size_t size) {
-    constexpr size_t min_size = 64*1024;
+    constexpr size_t min_size = 4*1024;
     constexpr size_t chunk    = 1*1024*1024;
     constexpr size_t n_max    = 4;
     constexpr size_t page     = 4096;
@@ -1032,8 +1170,21 @@ static bool ggml_sycl_buffer_download_staged(ggml_backend_sycl_buffer_context * 
             return false;
         }
     }
+    if (size <= chunk) {
+        // Fast single-shot pinned D2H without std::thread spawn overhead
+        char * stage = ctx->download_staging;
+        sycl::event ev = q.memcpy(stage, src, size);
+        if (size >= 64*1024) {
+            for (size_t j = 0; j < size; j += page) {
+                ((volatile char *) dst)[j] = 0;
+            }
+        }
+        ev.wait_and_throw();
+        memcpy(dst, stage, size);
+        return true;
+    }
     const size_t n_chnk = (size + chunk - 1) / chunk;
-    const size_t n_work = std::min(n_max, n_chnk);
+    const size_t n_work = (size >= 4*chunk) ? std::min(n_max, n_chnk) : 1;
 
     std::atomic<size_t> next{ 0 };
     auto work = [&](size_t w) {
@@ -1100,7 +1251,8 @@ static void ggml_backend_sycl_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     constexpr size_t n_max = 4;
     sycl::queue & q = *ctx->stream;
 
-    if (stride_tensor != size || size > chunk) {
+    const bool strided_2d = (stride_tensor != size);
+    if (size > chunk || (strided_2d && (n_copies <= 1 || n_copies * size < 4096))) {
         for (size_t i = 0; i < n_copies; ++i) {
             ggml_backend_sycl_buffer_get_tensor(buffer, tensor, dst + i * stride_data, offset + i * stride_tensor, size);
         }
@@ -1110,20 +1262,27 @@ static void ggml_backend_sycl_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     if (ctx->download_staging == nullptr) {
         ctx->download_staging = (char *) sycl::malloc_host(n_max * chunk, q);
     }
-    if (ctx->download_staging == nullptr) {
+    char * dev_stage = strided_2d ? ggml_sycl_ensure_dev_staging_2d(ctx, 2 * chunk) : nullptr;
+    if (ctx->download_staging == nullptr || (strided_2d && dev_stage == nullptr)) {
         for (size_t i = 0; i < n_copies; ++i) {
             ggml_backend_sycl_buffer_get_tensor(buffer, tensor, dst + i * stride_data, offset + i * stride_tensor, size);
         }
         return;
     }
 
-    // src rows are contiguous on device: double-buffer pinned downloads and scatter rows on CPU
+    // Double-buffer pinned downloads (packing strided device rows first when stride_tensor != size)
     const char * src           = (const char *) tensor->data + offset;
     const size_t rows_per_slot = chunk / size;
     size_t       cur_i0        = 0;
     size_t       cur_n         = std::min(rows_per_slot, n_copies);
     int          cur_s         = 0;
-    sycl::event  cur_ev        = q.memcpy(ctx->download_staging + cur_s * chunk, src + cur_i0 * size, cur_n * size);
+    sycl::event  cur_ev;
+    if (strided_2d) {
+        ggml_sycl_pack_2d_device(q, dev_stage + cur_s * chunk, src + cur_i0 * stride_tensor, cur_n, size, stride_tensor);
+        cur_ev = q.memcpy(ctx->download_staging + cur_s * chunk, dev_stage + cur_s * chunk, cur_n * size);
+    } else {
+        cur_ev = q.memcpy(ctx->download_staging + cur_s * chunk, src + cur_i0 * size, cur_n * size);
+    }
 
     while (cur_i0 < n_copies) {
         const size_t next_i0  = cur_i0 + cur_n;
@@ -1132,7 +1291,12 @@ static void ggml_backend_sycl_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
         const int    next_s   = cur_s ^ 1;
         sycl::event  next_ev;
         if (has_next) {
-            next_ev = q.memcpy(ctx->download_staging + next_s * chunk, src + next_i0 * size, next_n * size);
+            if (strided_2d) {
+                ggml_sycl_pack_2d_device(q, dev_stage + next_s * chunk, src + next_i0 * stride_tensor, next_n, size, stride_tensor);
+                next_ev = q.memcpy(ctx->download_staging + next_s * chunk, dev_stage + next_s * chunk, next_n * size);
+            } else {
+                next_ev = q.memcpy(ctx->download_staging + next_s * chunk, src + next_i0 * size, next_n * size);
+            }
         }
         // Pre-fault destination pages inside our own row slice [0..size) while DMA is in flight
         if (cur_n * size >= 64 * 1024) {
@@ -7412,9 +7576,6 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
         case GGML_OP_TOP_K:
             ggml_sycl_op_top_k(ctx, dst);
             break;
-        case GGML_OP_TOP_K_MASK:
-            ggml_sycl_op_top_k_mask(ctx, dst);
-            break;
         case GGML_OP_TIMESTEP_EMBEDDING:
             ggml_sycl_op_timestep_embedding(ctx, dst);
             break;
@@ -13058,8 +13219,6 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                 ggml_is_contiguous(src0) &&
                 k > 0 && k <= src0->ne[0];
         }
-        case GGML_OP_TOP_K_MASK:
-            return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_POOL_2D:
         case GGML_OP_POOL_1D:
         case GGML_OP_ACC:
