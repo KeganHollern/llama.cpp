@@ -7,8 +7,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <future>
+#include <memory>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 //
 // server_prompt
@@ -118,6 +126,61 @@ static bool write_all(FILE * fp, const void * data, size_t nbytes) {
     }
     return true;
 }
+
+#ifdef __linux__
+static bool pread_all(int fd, void * data, size_t nbytes, off_t offset) {
+    uint8_t * ptr = static_cast<uint8_t *>(data);
+    size_t done = 0;
+    while (done < nbytes) {
+        const size_t chunk = std::min<size_t>(DISK_CACHE_CHUNK_BYTES, nbytes - done);
+        const ssize_t r = ::pread(fd, ptr + done, chunk, offset + (off_t) done);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        done += (size_t) r;
+    }
+    return true;
+}
+
+static bool pread_parallel(int fd, uint8_t * dst, size_t nbytes, off_t offset, int n_threads) {
+    if (nbytes == 0) {
+        return true;
+    }
+    if (n_threads <= 1 || nbytes < 16u * 1024u * 1024u) {
+        return pread_all(fd, dst, nbytes, offset);
+    }
+    const size_t stride = ((nbytes + (size_t) n_threads - 1) / (size_t) n_threads + 4095u) & ~size_t(4095u);
+    std::vector<std::future<bool>> futs;
+    futs.reserve((size_t) n_threads);
+    for (int t = 0; t < n_threads; ++t) {
+        const size_t pos = (size_t) t * stride;
+        if (pos >= nbytes) {
+            break;
+        }
+        const size_t len = std::min(stride, nbytes - pos);
+        futs.push_back(std::async(std::launch::async, [=]() {
+            return pread_all(fd, dst + pos, len, offset + (off_t) pos);
+        }));
+    }
+    bool ok = true;
+    for (auto & f : futs) {
+        if (!f.get()) {
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+struct disk_ckpt_desc {
+    disk_ckpt_header ch {};
+    off_t            tgt_off  = 0;
+    off_t            dft_off  = 0;
+    off_t            spec_off = 0;
+};
+#endif
 
 static bool read_all(FILE * fp, void * data, size_t nbytes) {
     uint8_t * ptr = static_cast<uint8_t *>(data);
@@ -1187,10 +1250,228 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         if (!filepath.empty()) {
-            server_prompt      disk_prompt;
-            server_prompt_data disk_data;
+            server_prompt disk_prompt;
+            bool          disk_restored = false;
+            bool          disk_corrupt  = false;
 
-            if (!read_disk_file(filepath, disk_prompt, disk_data)) {
+#ifdef __linux__
+            static const bool use_parallel_pread = []() {
+                const char * e = std::getenv("LLAMA_SERVER_DISK_CACHE_PREAD");
+                return !e || std::atoi(e) != 0;
+            }();
+            if (use_parallel_pread) {
+                int fd = ::open(filepath.c_str(), O_RDONLY);
+                struct stat st {};
+                if (fd < 0 || ::fstat(fd, &st) != 0 || st.st_size < (off_t) sizeof(disk_cache_header)) {
+                    if (fd >= 0) {
+                        ::close(fd);
+                    }
+                    disk_corrupt = true;
+                } else {
+                    const size_t fbytes = (size_t) st.st_size;
+                    ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+                    disk_cache_header hdr {};
+                    bool hdr_ok = pread_all(fd, &hdr, sizeof(hdr), 0);
+                    const bool hdr_has_mtmd = (hdr.flags & DISK_CACHE_FLAG_HAS_MTMD) != 0;
+                    const bool hdr_has_dft  = (hdr.flags & DISK_CACHE_FLAG_HAS_DFT)  != 0;
+                    if (!hdr_ok || hdr.magic != DISK_CACHE_MAGIC || hdr.version != DISK_CACHE_VERSION ||
+                        hdr_has_mtmd != disk_cfg.has_mtmd || hdr_has_dft != disk_cfg.has_dft ||
+                        hdr.tokens_bytes == 0 || (hdr.tokens_bytes % sizeof(llama_token)) != 0 ||
+                        hdr.main_bytes == 0 || hdr.n_checkpoints > 4096) {
+                        hdr_ok = false;
+                    }
+                    const size_t tokens_off      = sizeof(hdr);
+                    const size_t ckpt_offs_bytes = (size_t) hdr.n_checkpoints * sizeof(int64_t);
+                    size_t       main_off        = 0;
+                    size_t       drft_off        = 0;
+                    size_t       ckpts_off       = 0;
+                    if (hdr_ok) {
+                        if (hdr.tokens_bytes > fbytes - tokens_off ||
+                            ckpt_offs_bytes  > fbytes - tokens_off - hdr.tokens_bytes) {
+                            hdr_ok = false;
+                        } else {
+                            main_off = tokens_off + hdr.tokens_bytes + ckpt_offs_bytes;
+                            if (hdr.main_bytes > fbytes - main_off ||
+                                hdr.drft_bytes > fbytes - main_off - hdr.main_bytes) {
+                                hdr_ok = false;
+                            } else {
+                                drft_off  = main_off + hdr.main_bytes;
+                                ckpts_off = drft_off + hdr.drft_bytes;
+                            }
+                        }
+                    }
+
+                    server_tokens toks;
+                    std::vector<disk_ckpt_desc> ckpt_descs;
+                    if (hdr_ok) {
+                        llama_tokens packed(hdr.tokens_bytes / sizeof(llama_token));
+                        if (!pread_all(fd, packed.data(), hdr.tokens_bytes, (off_t) tokens_off)) {
+                            hdr_ok = false;
+                        } else {
+                            try {
+                                toks = server_tokens::deserialize(packed, disk_cfg.has_mtmd);
+                            } catch (...) {
+                                hdr_ok = false;
+                            }
+                        }
+                    }
+
+                    // Scan tiny 40-byte checkpoint headers to get exact file offsets for parallel pread
+                    if (hdr_ok && hdr.n_checkpoints > 0) {
+                        ckpt_descs.resize(hdr.n_checkpoints);
+                        size_t off = ckpts_off;
+                        for (uint32_t i = 0; i < hdr.n_checkpoints; ++i) {
+                            if (off > fbytes || fbytes - off < sizeof(disk_ckpt_header)) {
+                                hdr_ok = false;
+                                break;
+                            }
+                            auto & d = ckpt_descs[i];
+                            if (!pread_all(fd, &d.ch, sizeof(d.ch), (off_t) off)) {
+                                hdr_ok = false;
+                                break;
+                            }
+                            off += sizeof(d.ch);
+                            if (d.ch.tgt_bytes > fbytes - off) { hdr_ok = false; break; }
+                            d.tgt_off = (off_t) off; off += d.ch.tgt_bytes;
+                            if (d.ch.dft_bytes > fbytes - off) { hdr_ok = false; break; }
+                            d.dft_off = (off_t) off; off += d.ch.dft_bytes;
+                            if (d.ch.spec_bytes > fbytes - off) { hdr_ok = false; break; }
+                            d.spec_off = (off_t) off; off += d.ch.spec_bytes;
+                        }
+                    }
+
+                    if (!hdr_ok) {
+                        ::close(fd);
+                        disk_corrupt = true;
+                    } else {
+                        // Start parallel checkpoint reads in background while reading + uploading main/drft state
+                        std::vector<std::shared_ptr<common_prompt_checkpoint>> ckpt_vec(hdr.n_checkpoints);
+                        std::vector<std::future<bool>> ckpt_futs;
+                        const int n_ckpt_workers = std::min<int>(4, (int) hdr.n_checkpoints);
+                        ckpt_futs.reserve((size_t) n_ckpt_workers);
+                        for (int w = 0; w < n_ckpt_workers; ++w) {
+                            ckpt_futs.push_back(std::async(std::launch::async, [&, fd, w, n_ckpt_workers]() {
+                                for (size_t i = (size_t) w; i < ckpt_descs.size(); i += (size_t) n_ckpt_workers) {
+                                    const auto & d = ckpt_descs[i];
+                                    auto ckpt = std::make_shared<common_prompt_checkpoint>();
+                                    ckpt->n_tokens = d.ch.n_tokens;
+                                    ckpt->id_task  = -1;
+                                    ckpt->pos_min  = d.ch.pos_min;
+                                    ckpt->pos_max  = d.ch.pos_max;
+                                    try {
+                                        ckpt->data_tgt.resize(d.ch.tgt_bytes);
+                                        ckpt->data_dft.resize(d.ch.dft_bytes);
+                                        ckpt->data_spec.resize(d.ch.spec_bytes);
+                                    } catch (const std::bad_alloc &) {
+                                        return false;
+                                    }
+                                    if (!pread_all(fd, ckpt->data_tgt.data(), d.ch.tgt_bytes, d.tgt_off) ||
+                                        !pread_all(fd, ckpt->data_dft.data(), d.ch.dft_bytes, d.dft_off) ||
+                                        !pread_all(fd, ckpt->data_spec.data(), d.ch.spec_bytes, d.spec_off)) {
+                                        return false;
+                                    }
+                                    ckpt_vec[i] = std::move(ckpt);
+                                }
+                                return true;
+                            }));
+                        }
+
+                        // Allocate main/drft without zero-fill and read in parallel across 4 threads
+                        std::unique_ptr<uint8_t[]> main_buf;
+                        std::unique_ptr<uint8_t[]> drft_buf;
+                        bool main_ok = true;
+                        try {
+                            main_buf.reset(new uint8_t[hdr.main_bytes]);
+                            if (hdr.drft_bytes > 0) {
+                                drft_buf.reset(new uint8_t[hdr.drft_bytes]);
+                            }
+                        } catch (const std::bad_alloc &) {
+                            main_ok = false;
+                        }
+                        if (main_ok) {
+                            main_ok = pread_parallel(fd, main_buf.get(), hdr.main_bytes, (off_t) main_off, 4) &&
+                                      (hdr.drft_bytes == 0 || pread_all(fd, drft_buf.get(), hdr.drft_bytes, (off_t) drft_off));
+                        }
+
+                        size_t n_tgt  = 0;
+                        bool   dft_ok = true;
+                        if (main_ok) {
+                            n_tgt = llama_state_seq_set_data_ext(ctx_tgt, main_buf.get(), hdr.main_bytes, id_slot, 0);
+                            if (n_tgt == hdr.main_bytes && hdr.drft_bytes > 0) {
+                                GGML_ASSERT(ctx_dft);
+                                const size_t n_dft = llama_state_seq_set_data_ext(ctx_dft, drft_buf.get(), hdr.drft_bytes, id_slot, 0);
+                                dft_ok = (n_dft == hdr.drft_bytes);
+                            }
+                        }
+
+                        bool ckpts_ok = true;
+                        for (auto & f : ckpt_futs) {
+                            if (!f.get()) {
+                                ckpts_ok = false;
+                            }
+                        }
+                        ::close(fd);
+
+                        if (!main_ok || !ckpts_ok) {
+                            if (n_tgt == hdr.main_bytes) {
+                                if (auto * mem = llama_get_memory(ctx_tgt)) {
+                                    llama_memory_seq_rm(mem, id_slot, -1, -1);
+                                }
+                                if (ctx_dft) {
+                                    if (auto * mem_d = llama_get_memory(ctx_dft)) {
+                                        llama_memory_seq_rm(mem_d, id_slot, -1, -1);
+                                    }
+                                }
+                            }
+                            disk_corrupt = true;
+                        } else if (n_tgt != hdr.main_bytes) {
+                            SRV_ERR("Tier-3 disk prompt cache: failed to restore tgt state with size %zu\n", (size_t) hdr.main_bytes);
+                            return false;
+                        } else if (!dft_ok) {
+                            SRV_WRN("Tier-3 disk prompt cache: failed to restore dft state with size %zu\n", (size_t) hdr.drft_bytes);
+                            return false;
+                        } else {
+                            std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
+                            for (auto & c : ckpt_vec) {
+                                ckpts.push_back(std::move(c));
+                            }
+                            disk_prompt.tokens      = std::move(toks);
+                            disk_prompt.checkpoints = std::move(ckpts);
+                            disk_prompt.lora.clear();
+                            disk_restored = true;
+                        }
+                    }
+                }
+            } else
+#endif
+            {
+                server_prompt_data disk_data;
+                if (!read_disk_file(filepath, disk_prompt, disk_data)) {
+                    disk_corrupt = true;
+                } else {
+                    {
+                        const auto & data = disk_data.main;
+                        const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), data.size(), id_slot, 0);
+                        if (n != data.size()) {
+                            SRV_ERR("Tier-3 disk prompt cache: failed to restore tgt state with size %zu\n", data.size());
+                            return false;
+                        }
+                    }
+
+                    if (!disk_data.drft.empty()) {
+                        GGML_ASSERT(ctx_dft);
+                        const auto & data = disk_data.drft;
+                        const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), data.size(), id_slot, 0);
+                        if (n != data.size()) {
+                            SRV_WRN("Tier-3 disk prompt cache: failed to restore dft state with size %zu\n", data.size());
+                            return false;
+                        }
+                    }
+                    disk_restored = true;
+                }
+            }
+
+            if (disk_corrupt) {
                 SRV_WRN("Tier-3 disk prompt cache: failed to read %s, removing corrupt entry\n", filepath.c_str());
                 std::error_code ec;
                 std::filesystem::remove(filepath, ec);
@@ -1203,26 +1484,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                     }
                 }
                 // fall through to RAM entry if one existed
-            } else {
-                {
-                    const auto & data = disk_data.main;
-                    const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), data.size(), id_slot, 0);
-                    if (n != data.size()) {
-                        SRV_ERR("Tier-3 disk prompt cache: failed to restore tgt state with size %zu\n", data.size());
-                        return false;
-                    }
-                }
-
-                if (!disk_data.drft.empty()) {
-                    GGML_ASSERT(ctx_dft);
-                    const auto & data = disk_data.drft;
-                    const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), data.size(), id_slot, 0);
-                    if (n != data.size()) {
-                        SRV_WRN("Tier-3 disk prompt cache: failed to restore dft state with size %zu\n", data.size());
-                        return false;
-                    }
-                }
-
+            } else if (disk_restored) {
                 SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_RESTORE__\n");
                 if (lcp_disk == (int) disk_prompt.tokens.size()) {
                     SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_FULL_RESTORE__\n");
