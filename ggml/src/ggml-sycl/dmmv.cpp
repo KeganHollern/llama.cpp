@@ -2523,6 +2523,41 @@ static void q8_0_esimd_id_wsum_launch(
     });
 }
 
+// Barrier-free WG_ROWS-packed ESIMD MoE Q8_0 weighted-sum launcher for small K (nblk_row < 16):
+// Packs WG_ROWS independent row-pairs per work-group so threads share ids, routing weights,
+// and activation vector y in L1 cache instead of launching single-thread work-groups.
+template <int WG_ROWS>
+static void q8_0_esimd_id_wsum_launch_narrow(
+        const void * vx_base, const float * y_base, const int32_t * ids_dev,
+        const float * weights_base, float * dst_base,
+        int ncols, int nrows, int n_experts_used, int n_tokens,
+        size_t expert_weight_stride, size_t ids_token_stride,
+        size_t weights_row_stride, size_t weights_token_stride,
+        size_t dst_token_stride, size_t src1_row_stride, size_t src1_token_stride,
+        ggml_sycl_scale_args scale, dpct::queue_ptr stream) {
+    const int    n_row_pairs = (nrows + 1) / 2;
+    const size_t n_groups    = ((size_t) n_row_pairs + WG_ROWS - 1) / WG_ROWS;
+    stream->submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> lmem(sycl::range<1>(1), h);
+        h.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>(n_groups * WG_ROWS, (size_t) n_tokens), sycl::range<2>(WG_ROWS, 1)),
+            [=](sycl::nd_item<2> it) [[intel::sycl_explicit_simd]] {
+                const int g = (int) it.get_global_id(0);
+                if (g >= n_row_pairs) {
+                    return;
+                }
+                dequantize_mul_mat_vec_q8_0_id_wsum_reorder_esimd_kernel<1>(
+                    vx_base, y_base, ids_dev, weights_base, dst_base,
+                    ncols, nrows, n_experts_used,
+                    g, (int) it.get_group(1), 0,
+                    expert_weight_stride, ids_token_stride,
+                    weights_row_stride, weights_token_stride,
+                    dst_token_stride, src1_row_stride, src1_token_stride,
+                    scale, lmem, it);
+            });
+    });
+}
+
 bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_wsum_reorder_esimd(
         const void * vx_base, const float * y_base, const int32_t * ids_dev,
         const float * weights_base, float * dst_base,
@@ -2551,9 +2586,16 @@ bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_wsum_reorder_esimd(
             ncols, nrows, n_experts_used, n_tokens, expert_weight_stride, ids_token_stride,
             weights_row_stride, weights_token_stride, dst_token_stride, src1_row_stride, src1_token_stride, scale, stream);
     } else {
-        q8_0_esimd_id_wsum_launch<1>(vx_base, y_base, ids_dev, weights_base, dst_base,
-            ncols, nrows, n_experts_used, n_tokens, expert_weight_stride, ids_token_stride,
-            weights_row_stride, weights_token_stride, dst_token_stride, src1_row_stride, src1_token_stride, scale, stream);
+        static const int wsum_narrow = ggml_sycl_get_env("GGML_SYCL_MOE_WSUM_NARROW", 1);
+        if (wsum_narrow) {
+            q8_0_esimd_id_wsum_launch_narrow<16>(vx_base, y_base, ids_dev, weights_base, dst_base,
+                ncols, nrows, n_experts_used, n_tokens, expert_weight_stride, ids_token_stride,
+                weights_row_stride, weights_token_stride, dst_token_stride, src1_row_stride, src1_token_stride, scale, stream);
+        } else {
+            q8_0_esimd_id_wsum_launch<1>(vx_base, y_base, ids_dev, weights_base, dst_base,
+                ncols, nrows, n_experts_used, n_tokens, expert_weight_stride, ids_token_stride,
+                weights_row_stride, weights_token_stride, dst_token_stride, src1_row_stride, src1_token_stride, scale, stream);
+        }
     }
     return true;
 }

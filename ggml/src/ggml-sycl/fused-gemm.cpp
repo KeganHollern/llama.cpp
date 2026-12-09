@@ -1725,6 +1725,90 @@ bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_str
 }
 
 template <typename S>
+static void fg_pack_b_device(dpct::queue_ptr stream, const ggml_sycl_grouped_gemm_rows & src1,
+                             const ggml_sycl_grouped_gemm_tile * tile_ptr, typename S::tsb * packed,
+                             int Npad, int64_t K, int64_t max_tiles, bool use_bn16) {
+    using E = typename S::EB;
+    constexpr int V = S::VNNI;
+    static const int pack_tiled = ggml_sycl_get_env("GGML_SYCL_MMID_PACK_TILED", 1);
+    if constexpr (V == 2 && sizeof(typename S::tsb) == 2) {
+        if (pack_tiled && (K % 32) == 0 && max_tiles > 0 && K > 0) {
+            const int n_kb   = (int) (K / 32);
+            const int n_subs = use_bn16 ? 1 : 2;
+            const int bn     = use_bn16 ? 16 : 32;
+            uint32_t * packed_u32 = (uint32_t *) packed;
+            stream->submit([&](sycl::handler & cgh) {
+                sycl::local_accessor<uint32_t, 1> smem(sycl::range<1>(16 * 17), cgh);
+                cgh.parallel_for(
+                    sycl::nd_range<2>(sycl::range<2>((size_t) max_tiles, (size_t) n_kb * 256),
+                                      sycl::range<2>(1, 256)),
+                    [=](sycl::nd_item<2> item) {
+                        const int t  = (int) item.get_group(0);
+                        const int kb = (int) item.get_group(1);
+                        const ggml_sycl_grouped_gemm_tile tile = tile_ptr[t];
+                        if (tile.n1 <= tile.n0) {
+                            return;
+                        }
+                        const int lid = (int) item.get_local_id(1);
+                        const int r   = lid >> 4;
+                        const int c   = lid & 15;
+                        const auto grp = item.get_group();
+                        for (int sub = 0; sub < n_subs; ++sub) {
+                            const int row = tile.n0 + sub * 16 + r;
+                            uint32_t word = 0u;
+                            if (row < tile.n1) {
+                                const mmid_row_mapping mapping = src1.map[row];
+                                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + kb * 32 + c * 2;
+                                typename S::tsb v0 = E::cvt(in[0]);
+                                typename S::tsb v1 = E::cvt(in[1]);
+                                uint16_t u0, u1;
+                                memcpy(&u0, &v0, 2);
+                                memcpy(&u1, &v1, 2);
+                                word = (uint32_t) u0 | ((uint32_t) u1 << 16);
+                            }
+                            smem[r * 17 + c] = word;
+                            sycl::group_barrier(grp);
+                            const int kq = kb * 16 + r;
+                            const int n  = t * bn + sub * 16 + c;
+                            packed_u32[(size_t) kq * Npad + n] = smem[c * 17 + r];
+                            if (sub + 1 < n_subs) {
+                                sycl::group_barrier(grp);
+                            }
+                        }
+                    });
+            });
+            return;
+        }
+    }
+    stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
+        const size_t idx = id[0];
+        const int kq = idx / Npad;
+        const int n = idx - (size_t) kq * Npad;
+        const int bn_shift = use_bn16 ? 4 : 5;
+        const int bn_mask  = (1 << bn_shift) - 1;
+        const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n >> bn_shift];
+        if (tile.n1 <= tile.n0) {
+            return;
+        }
+        const int row = tile.n0 + (n & bn_mask);
+        typename S::tsb vals[V] = {};
+        if (row < tile.n1) {
+            const mmid_row_mapping mapping = src1.map[row];
+            const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
+#pragma unroll
+            for (int v = 0; v < V; ++v) {
+                vals[v] = E::cvt(in[v]);
+            }
+        }
+        typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
+#pragma unroll
+        for (int v = 0; v < V; ++v) {
+            out[v] = vals[v];
+        }
+    });
+}
+
+template <typename S>
 static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const void * src0_base, size_t expert_stride,
                                    ggml_sycl_grouped_gemm_rows src1, ggml_sycl_grouped_gemm_rows dst,
                                    const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
@@ -1734,9 +1818,11 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         return false;
     } else {
         static const int mmid_bn16 = ggml_sycl_get_env("GGML_SYCL_MMID_BN16", 1);
+        static const int mmid_bn16_down_avg = ggml_sycl_get_env("GGML_SYCL_MMID_BN16_DOWN_AVG", 16);
+        const bool small_avg_down = mmid_bn16_down_avg > 0 && n_tokens * n_ids <= (int64_t) mmid_bn16_down_avg * n_as;
         bool use_bn16 = false;
         if constexpr (fg_esimd_combo<S>() && S::SG == 16) {
-            if (mmid_bn16 && ggml_sycl_grouped_gemm_esimd_enabled() && n_tokens <= 16) {
+            if (mmid_bn16 && ggml_sycl_grouped_gemm_esimd_enabled() && (n_tokens <= 16 || small_avg_down)) {
                 fg_visit_type(src0_type, reordered, [&](auto tag) {
                     using T = decltype(tag);
                     if constexpr (ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
@@ -1769,34 +1855,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         }
         const ggml_sycl_grouped_gemm_tile * tile_ptr = tiles.get();
         typename S::tsb * packed = packed_b.get();
-        using E = typename S::EB;
-        constexpr int V = S::VNNI;
-        stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
-            const size_t idx = id[0];
-            const int kq = idx / Npad;
-            const int n = idx - (size_t) kq * Npad;
-            const int bn_shift = use_bn16 ? 4 : 5;
-            const int bn_mask  = (1 << bn_shift) - 1;
-            const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n >> bn_shift];
-            if (tile.n1 <= tile.n0) {
-                return;
-            }
-            const int row = tile.n0 + (n & bn_mask);
-            typename S::tsb vals[V] = {};
-            if (row < tile.n1) {
-                const mmid_row_mapping mapping = src1.map[row];
-                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
-#pragma unroll
-                for (int v = 0; v < V; ++v) {
-                    vals[v] = E::cvt(in[v]);
-                }
-            }
-            typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
-#pragma unroll
-            for (int v = 0; v < V; ++v) {
-                out[v] = vals[v];
-            }
-        });
+        fg_pack_b_device<S>(stream, src1, tile_ptr, packed, Npad, K, max_tiles, use_bn16);
         if (use_bn16) {
             bool launched = false;
             fg_visit_type(src0_type, reordered, [&](auto tag) {
@@ -1898,7 +1957,9 @@ static bool fg_grouped_device_glu_run(ggml_type src0_type, bool reordered,
         }
         static const int env_glu_bn = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD_GLU_BN", 0);
         static const int mmid_bn16  = ggml_sycl_get_env("GGML_SYCL_MMID_BN16", 1);
-        const bool use_bn16 = (env_glu_bn == 16) || (env_glu_bn == 0 && mmid_bn16 && n_tokens <= 16);
+        static const int mmid_bn16_glu_avg = ggml_sycl_get_env("GGML_SYCL_MMID_BN16_GLU_AVG", 24);
+        const bool small_avg_glu = mmid_bn16_glu_avg > 0 && n_tokens * n_ids <= (int64_t) mmid_bn16_glu_avg * n_as;
+        const bool use_bn16 = (env_glu_bn == 16) || (env_glu_bn == 0 && mmid_bn16 && (n_tokens <= 16 || small_avg_glu));
         const int  bn       = use_bn16 ? 16 : S::BN;
 
         const int64_t total_rows = n_tokens * n_ids;
@@ -1922,34 +1983,7 @@ static bool fg_grouped_device_glu_run(ggml_type src0_type, bool reordered,
         }
         const ggml_sycl_grouped_gemm_tile * tile_ptr = tiles.get();
         typename S::tsb *                   packed   = packed_b.get();
-        using E = typename S::EB;
-        constexpr int V = S::VNNI;
-        stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
-            const size_t idx = id[0];
-            const int    kq  = idx / Npad;
-            const int    n   = idx - (size_t) kq * Npad;
-            const int    bn_shift = use_bn16 ? 4 : 5;
-            const int    bn_mask  = (1 << bn_shift) - 1;
-            const ggml_sycl_grouped_gemm_tile tile = tile_ptr[n >> bn_shift];
-            if (tile.n1 <= tile.n0) {
-                return;
-            }
-            const int row = tile.n0 + (n & bn_mask);
-            typename S::tsb vals[V] = {};
-            if (row < tile.n1) {
-                const mmid_row_mapping mapping = src1.map[row];
-                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
-#pragma unroll
-                for (int v = 0; v < V; ++v) {
-                    vals[v] = E::cvt(in[v]);
-                }
-            }
-            typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
-#pragma unroll
-            for (int v = 0; v < V; ++v) {
-                out[v] = vals[v];
-            }
-        });
+        fg_pack_b_device<S>(stream, src1, tile_ptr, packed, Npad, K, max_tiles, use_bn16);
         bool launched = false;
         fg_visit_type(src0_type, reordered, [&](auto tag) {
             using T = decltype(tag);

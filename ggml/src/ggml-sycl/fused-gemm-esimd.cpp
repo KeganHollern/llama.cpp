@@ -1290,7 +1290,18 @@ static void grouped_gemm_esimd_launch(const char *                        src0_d
                                       int64_t                             n_tiles,
                                       dpct::queue_ptr                     stream,
                                       ggml_sycl_scale_args                scale) {
-    const sycl::nd_range<1> range((size_t) n_tiles * (M / A::MR), 1);
+    static const int wgm_env = ggml_sycl_get_env("GGML_SYCL_MMID_WGM", 8);
+    const int mblocks = M / A::MR;
+    int wg_m = 1;
+    if constexpr (grouped_gemm_esimd_a<block_q_t, A::MR>::slm_bytes == 0) {
+        for (int w = wgm_env; w >= 2; w >>= 1) {
+            if (mblocks % w == 0) {
+                wg_m = w;
+                break;
+            }
+        }
+    }
+    const sycl::nd_range<1> range((size_t) n_tiles * mblocks, (size_t) wg_m);
     if (ggml_sycl_grouped_gemm_esimd_mode() == 2) {
         stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, GGML_SYCL_GROUPED_GEMM_KSPLIT, T, AOS, A, BN>{
                                         src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, scale });
@@ -1582,7 +1593,18 @@ static void grouped_gemm_esimd_glu_launch(const char * src0_gate_dd, const char 
                                           int64_t n_tiles, dpct::queue_ptr stream,
                                           ggml_sycl_scale_args scale_gate, ggml_sycl_scale_args scale_up,
                                           int act_kind) {
-    const sycl::nd_range<1> range(sycl::range<1>((size_t) n_tiles * (M / A::MR)), sycl::range<1>(1));
+    static const int wgm_env = ggml_sycl_get_env("GGML_SYCL_MMID_WGM", 8);
+    const int mblocks = M / A::MR;
+    int wg_m = 1;
+    if constexpr (grouped_gemm_esimd_a<block_q_t, A::MR>::slm_bytes == 0) {
+        for (int w = wgm_env; w >= 2; w >>= 1) {
+            if (mblocks % w == 0) {
+                wg_m = w;
+                break;
+            }
+        }
+    }
+    const sycl::nd_range<1> range(sycl::range<1>((size_t) n_tiles * mblocks), sycl::range<1>((size_t) wg_m));
     stream->parallel_for(range, grouped_gemm_esimd_glu_kernel<block_q_t, T, AOS, A, BN>{
         src0_gate_dd, src0_up_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows,
         scale_gate, scale_up, act_kind });
