@@ -10537,7 +10537,14 @@ static bool ggml_sycl_match_q8_0_hc_scale_silu(const ggml_cgraph * cgraph, int i
         !ggml_is_contiguous(w) || !ggml_is_contiguous(act) || !ggml_is_contiguous(scale_node)) {
         return false;
     }
-    if (act->ne[1] < 1 || act->ne[1] > g_ggml_sycl_xmx_max_cols) {
+    static const int q8_hc_int8_prefill       = ggml_sycl_get_env("GGML_SYCL_Q8_HC_INT8_XMX_PREFILL", 1);
+    static const int q8_hc_int8_prefill_min_t = ggml_sycl_get_env("GGML_SYCL_Q8_HC_INT8_XMX_PREFILL_MIN_T", 128);
+    const bool prefill_ok = q8_hc_int8_prefill && act->ne[1] > g_ggml_sycl_xmx_max_cols &&
+                            act->ne[1] >= q8_hc_int8_prefill_min_t &&
+                            w->ne[1] >= 16 && w->ne[1] <= 512 &&
+                            w->ne[0] >= 4 * QK_K && (w->ne[0] % QK_K) == 0 &&
+                            ((uintptr_t) act->data % 16) == 0;
+    if (act->ne[1] < 1 || (act->ne[1] > g_ggml_sycl_xmx_max_cols && !prefill_ok)) {
         return false;
     }
 
@@ -10651,7 +10658,24 @@ static int ggml_sycl_try_fuse_q8_0_hc_scale_silu(ggml_backend_sycl_context & ctx
     if (!extra || !extra->optimized_feature.reorder) {
         return 0;
     }
-    const queue_ptr stream           = ctx.stream();
+    const queue_ptr stream              = ctx.stream();
+    static const int q8_hc_int8_prefill = ggml_sycl_get_env("GGML_SYCL_Q8_HC_INT8_XMX_PREFILL", 1);
+    if (ne11 > g_ggml_sycl_xmx_max_cols) {
+        if (q8_hc_int8_prefill && ne01 >= 16 && ne01 <= 512) {
+            scope_op_debug_print scope_dbg_print(__func__, m.silu_node, /*num_src=*/2, " : fused q8_0_hc_scale_silu (INT8-XMX prefill)");
+            SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+            if (ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_int8_prefill_xmx(
+                    ctx.device, m.w->data, (const float *) m.act->data,
+                    m.has_view ? (float *) m.scale_node->data : nullptr,
+                    (float *) m.silu_node->data,
+                    (int) ne00, (int) ne01, (int) ne11,
+                    (int) m.scale_node->ne[0], (int) m.silu_node->ne[0],
+                    m.scale, m.view_col_off, m.view_ne0, m.has_view, stream)) {
+                return m.skip;
+            }
+        }
+        return 0;
+    }
     static const int q8_hc_bf16_xmx  = ggml_sycl_get_env("GGML_SYCL_Q8_HC_BF16_XMX", 1);
     if (q8_hc_bf16_xmx && ne11 >= 2 && ne11 <= 8 && ne01 <= 512) {
         scope_op_debug_print scope_dbg_print(__func__, m.silu_node, /*num_src=*/2, " : fused q8_0_hc_scale_silu (BF16-XMX direct)");

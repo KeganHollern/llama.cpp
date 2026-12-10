@@ -4147,6 +4147,28 @@ bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_xmx(
 #endif
 }
 
+bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_int8_prefill_xmx(
+        int device, const void * vx, const float * vy, float * scale_dst, float * silu_dst,
+        int ncols, int nrows, int ncols_dst, int ldd, int lds,
+        float hc_scale, int view_col_off, int view_ne0, bool write_scale, dpct::queue_ptr stream) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    if (!ggml_sycl_xmx_enabled(device) || ncols_dst <= 32 || nrows < 16 || nrows > 512) {
+        return false;
+    }
+    if (ncols < 4 * QK_K || !ggml_sycl_esimd::xmx_supported(vx, ncols) || ((uintptr_t) vy % 16) != 0) {
+        return false;
+    }
+    ggml_sycl_esimd::xmx_mul_mat_q8_0_int8_hc_silu_prefill_launch(
+        vx, vy, scale_dst, silu_dst, ncols, nrows, ncols_dst,
+        ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream);
+    return true;
+#else
+    GGML_UNUSED_VARS(device, vx, vy, scale_dst, silu_dst, ncols, nrows, ncols_dst,
+                     ldd, lds, hc_scale, view_col_off, view_ne0, write_scale, stream);
+    return false;
+#endif
+}
+
 bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_bf16_xmx(
         int device, const void * vx, const float * vy, float * scale_dst, float * silu_dst,
         int ncols, int nrows, int ncols_dst, int ldd, int lds,

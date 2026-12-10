@@ -1868,6 +1868,165 @@ static void xmx_mul_mat_hc_silu_ncols(
     }
 }
 
+// Native INT8 Xe2 XMX DPAS prefill kernel for narrow-M (nrows <= 512) Q8_0 hc_down_inject + scale + SiLU (T > 32).
+// Each WG covers all M rows x BN=16 tokens (WG = 2 * ceil(M/16) threads = 34 for M=260), quantizing 16x256 F32 activations
+// on the fly into 4.5 KiB SLM (int8 + block scales). Reads F32 vy ONCE across the GPU, runs native int8 DPAS directly on
+// reordered Q8_0 weights with ZERO weight dequant ALU, and eliminates to_fp16(src1), to_fp16(src0), oneDNN, SCALE, and SILU.
+static void xmx_mul_mat_q8_0_int8_hc_silu_prefill_launch(
+        const void * vx, const float * vy, float * scale_dst, float * silu_dst,
+        const int ncols, const int nrows, const int ncols_dst,
+        const int ldd, const int lds,
+        const float hc_scale, const int view_col_off, const int view_ne0, const bool write_scale,
+        dpct::queue_ptr stream) {
+    using namespace sycl::ext::intel::esimd;
+    namespace xmx = ggml_sycl_xmx::esimd;
+
+    constexpr int NT = XMX_ROWS; // 16
+    constexpr int RC = 8;
+    constexpr int BN = 16;       // 2 x 8 token columns per WG
+    GGML_ASSERT(ncols % QK_K == 0);
+    const int    n_mtiles     = (nrows + NT - 1) / NT;
+    const int    wg_size      = 2 * n_mtiles; // 34 for M=260, 32 for M=256 (<= 64 for M<=512)
+    const size_t n_col_groups = (size_t) ((ncols_dst + BN - 1) / BN);
+    const int    bpr          = ncols / QK_K;
+
+    const int8_t *     qs = (const int8_t *) vx;
+    const sycl::half * dh = (const sycl::half *) (qs + (size_t) nrows * ncols);
+    const unsigned     pq = (unsigned) ncols - 1u;
+    const unsigned     pd = (unsigned) ((ncols / 32) * 2) - 1u;
+    const unsigned     hm = (unsigned) nrows - 1u;
+
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_col_groups * (size_t) wg_size), sycl::range<1>((size_t) wg_size)),
+            sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<128> },
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                // SLM_A:  [2 n_half][8 g][8 cols][32 int8] = 4096 B (contiguous 256B slm_block_load per DPAS)
+                // SLM_DY: [2 n_half][8 g][8 cols] f32      =  512 B
+                constexpr uint32_t SLM_DY = 4096u;
+                slm_init<4608u>();
+
+                const int cg       = (int) it.get_group(0);
+                const int lid      = (int) it.get_local_id(0);
+                const int c0       = cg * BN;
+                const int ncv      = ((ncols_dst - c0) < BN) ? (ncols_dst - c0) : BN;
+                const int n_half   = (lid >= n_mtiles) ? 1 : 0;
+                const int m_tile   = lid - n_half * n_mtiles;
+                const int row0     = m_tile * NT;
+
+                simd<float, RC * NT> Cf = 0.0f;
+
+                for (int sb = 0; sb < bpr; ++sb) {
+                    // Cooperatively quantize BN=16 x 8 blocks (= 128 blocks of 32 F32) -> int8 + d_y in SLM
+                    for (int blk_i = lid; blk_i < 128; blk_i += wg_size) {
+                        const int c_local = blk_i >> 3;
+                        const int g       = blk_i & 7;
+                        const int col     = c0 + ((c_local < ncv) ? c_local : (ncv - 1));
+                        const int nh      = c_local >> 3;
+                        const int c8      = c_local & 7;
+
+                        simd<float, 32> yf = block_load<float, 32>(
+                            vy + (size_t) col * ncols + (size_t) (sb * QK_K + g * 32));
+                        const float amax = sycl::ext::intel::esimd::hmax<float>(sycl::ext::intel::esimd::abs(yf));
+                        const float d_y  = amax * (1.0f / 127.0f);
+                        const float id_y = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+                        simd<float, 32> yr = sycl::ext::intel::esimd::rnde<float>(simd<float, 32>(yf * id_y));
+                        yr = sycl::ext::intel::esimd::max<float>(sycl::ext::intel::esimd::min<float>(yr, 127.0f), -127.0f);
+                        simd<int8_t, 32> yq = convert<int8_t>(convert<int32_t>(yr));
+
+                        const uint32_t idx = (uint32_t) ((nh * 8 + g) * 8 + c8);
+                        slm_block_store<int8_t, 32>(idx * 32u, yq);
+                        slm_scalar_store<float>(SLM_DY + idx * 4u, d_y);
+                    }
+                    barrier();
+
+                    simd<uint32_t, 64> du = load_2d<uint32_t, 4, NT, 1, true, false>(
+                        (const uint32_t *) dh, pd, hm, pd, sb * 4, row0);
+                    simd<sycl::half, 128> dhv = du.template bit_cast_view<sycl::half>();
+#pragma unroll
+                    for (int g = 0; g < 8; ++g) {
+                        const int blk = sb * 8 + g;
+                        simd<sycl::half, NT> sc_h = dhv.template select<NT, 2>((g >> 1) * 32 + (g & 1));
+                        simd<float, NT>      sc_f = convert<float>(sc_h);
+
+                        simd<uint32_t, 128> qu = load_2d<uint32_t, 8, NT, 1, true, false>(
+                            (const uint32_t *) qs, pq, hm, pq, blk * 8, row0);
+                        simd<int8_t, 512> qb = qu.template bit_cast_view<int8_t>();
+
+                        const uint32_t    g_slot = (uint32_t) (n_half * 8 + g);
+                        simd<int8_t, 256> qa     = slm_block_load<int8_t, 256>(g_slot * 256u);
+                        simd<float, 8>    dy     = slm_block_load<float, 8>(SLM_DY + g_slot * 32u);
+
+                        simd<int, RC * NT> Ci = xmx::dpas<8, RC, int>(qb, qa);
+#pragma unroll
+                        for (int c = 0; c < RC; ++c) {
+                            Cf.template select<NT, 1>(c * NT) +=
+                                convert<float>(simd<int, NT>(Ci.template select<NT, 1>(c * NT))) * (sc_f * (float) dy[c]);
+                        }
+                    }
+                    barrier();
+                }
+
+                const int col_off = c0 + n_half * RC;
+                const int rem     = ncv - n_half * RC;
+                if (rem <= 0) {
+                    return;
+                }
+                const int rem_clamped = (rem < RC) ? rem : RC;
+
+                Cf *= hc_scale;
+                if (write_scale) {
+                    if (row0 + NT <= nrows && ldd % 4 == 0 && (uintptr_t) scale_dst % 16 == 0) {
+#pragma unroll
+                        for (int m = 0; m < RC; ++m) {
+                            if (m < rem_clamped) {
+                                block_store<float, NT>(scale_dst + (size_t) (col_off + m) * ldd + row0,
+                                                       Cf.template select<NT, 1>(m * NT));
+                            }
+                        }
+                    } else {
+                        simd<uint32_t, NT> lane(0, 1);
+                        simd_mask<NT>      in_rows = (lane + row0) < (uint32_t) nrows;
+#pragma unroll
+                        for (int m = 0; m < RC; ++m) {
+                            if (m < rem_clamped) {
+                                scatter<float, NT>(scale_dst + (size_t) (col_off + m) * ldd + row0,
+                                                   lane * (uint32_t) sizeof(float),
+                                                   Cf.template select<NT, 1>(m * NT), in_rows);
+                            }
+                        }
+                    }
+                }
+                const int v_end = view_col_off + view_ne0;
+                if (row0 < v_end && row0 + NT > view_col_off) {
+                    simd<float, RC * NT> Cs = Cf / (1.0f + exp(-Cf));
+                    if (row0 >= view_col_off && row0 + NT <= v_end && lds % 4 == 0 && (uintptr_t) silu_dst % 16 == 0) {
+                        const int s_off = row0 - view_col_off;
+#pragma unroll
+                        for (int m = 0; m < RC; ++m) {
+                            if (m < rem_clamped) {
+                                block_store<float, NT>(silu_dst + (size_t) (col_off + m) * lds + s_off,
+                                                       Cs.template select<NT, 1>(m * NT));
+                            }
+                        }
+                    } else {
+                        simd<int, NT>      lane(0, 1);
+                        simd<int, NT>      r_idx     = lane + row0;
+                        simd_mask<NT>      mask      = (r_idx >= view_col_off) & (r_idx < v_end);
+                        simd<uint32_t, NT> byte_offs = convert<uint32_t>(r_idx - view_col_off) * (uint32_t) sizeof(float);
+#pragma unroll
+                        for (int m = 0; m < RC; ++m) {
+                            if (m < rem_clamped) {
+                                scatter<float, NT>(silu_dst + (size_t) (col_off + m) * lds, byte_offs,
+                                                   Cs.template select<NT, 1>(m * NT), mask);
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
 #ifdef GGML_SYCL_HAS_BF16
 // Direct F32->BF16 Xe2 XMX DPAS for narrow-M Q8_0 hc_down_inject + scale + SiLU (zero quantize_row_q8_1 launch).
 template <int RC>
