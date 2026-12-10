@@ -2241,6 +2241,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         auto * mem_dft = llama_get_memory(ctx_dft);
         const llama_pos pos_max = llama_memory_seq_pos_max(mem_dft, seq_id);
+        if (def.toks[0].pos > pos_max + 1) {
+            // KV cache for this sequence was cleared or truncated before the deferred suffix
+            return;
+        }
         if (def.toks[0].pos <= pos_max) {
             llama_memory_seq_rm(mem_dft, seq_id, def.toks[0].pos, -1);
         }
@@ -2314,8 +2318,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // a new sequence has no previous row - do not reuse the row left by an earlier request
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-            if (i_batch_beg[seq_id] >= 0 && batch_in.tokens[i_batch_beg[seq_id]].pos[0] == 0) {
-                std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+            if (i_batch_beg[seq_id] >= 0) {
+                const llama_pos pos_beg = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+                if (pos_beg == 0) {
+                    std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+                    deferred[seq_id].active = false;
+                } else if (deferred[seq_id].active && !deferred[seq_id].toks.empty() &&
+                           pos_beg <= deferred[seq_id].toks[0].pos) {
+                    deferred[seq_id].active = false;
+                }
             }
         }
 
