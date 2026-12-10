@@ -4111,6 +4111,20 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            static const int conc_nmax = []() {
+                const char * e = std::getenv("LLAMA_SERVER_SPEC_CONC_NMAX");
+                return e ? std::atoi(e) : 3;
+            }();
+            static const int conc_min_slots = []() {
+                const char * e = std::getenv("LLAMA_SERVER_SPEC_CONC_MIN_SLOTS");
+                return e ? std::max(2, std::atoi(e)) : 3;
+            }();
+            if (conc_nmax > 0 && (int) drafting.size() >= conc_min_slots) {
+                for (server_slot * sp : drafting) {
+                    auto & dp = common_speculative_get_draft_params(spec.get(), sp->id);
+                    dp.n_max = std::min(dp.n_max, (int32_t) conc_nmax);
+                }
+            }
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });

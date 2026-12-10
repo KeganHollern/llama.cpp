@@ -79,6 +79,7 @@ constexpr uint64_t DISK_CACHE_MAGIC           = 0x4C434B5643414348ULL; // "LCKVC
 constexpr uint32_t DISK_CACHE_VERSION         = 2u;
 constexpr int      PARTIAL_HIT_MIN_TOKENS_RAM = 512;
 constexpr int      PARTIAL_HIT_MIN_GAIN_RAM   = 256;
+constexpr int      DISK_CACHE_MIN_HIT_TOKENS  = 256;
 constexpr int      PARTIAL_HIT_MIN_TOKENS_DSK = 1024;
 constexpr int      PARTIAL_HIT_MIN_GAIN_DSK   = 512;
 constexpr uint32_t DISK_CACHE_FLAG_HAS_MTMD   = 1u << 0;
@@ -991,7 +992,8 @@ uint64_t server_prompt_cache::find_better_disk(const server_prompt & prompt, con
         const float f_keep_cur = float(eff_cur) / entry.tokens.size();
         const float f_sim_cur  = float(eff_cur) / tokens_new.size();
 
-        const bool classic_win = (f_keep_cur >= 0.25f) && (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur);
+        const bool classic_win = (eff_cur >= DISK_CACHE_MIN_HIT_TOKENS) && (f_keep_cur >= 0.25f) &&
+                                 (f_keep_best < f_keep_cur && f_sim_best < f_sim_cur);
         const bool partial_win = (eff_cur >= PARTIAL_HIT_MIN_TOKENS_DSK) &&
                                  (eff_cur > eff_lcp_best + PARTIAL_HIT_MIN_GAIN_DSK);
         // Among two disk candidates with the same effective reuse, prefer the smaller file (higher f_keep)
