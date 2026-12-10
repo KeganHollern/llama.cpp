@@ -2704,7 +2704,7 @@ ESIMD_INLINE void bf16_store_c_tile(float * dst, sycl::ext::intel::esimd::simd<f
 
 // RC0 = first DPAS block width (1..8), RC1 = optional second DPAS block width (0..8).
 // Exact column coverage (e.g. NC=9 -> RC0=8, RC1=1) avoids wasted loads/DPAS/SLM.
-template <int RC0, int RC1, int KS, bool L2D>
+template <int RC0, int RC1, int KS, bool L2D, int RC2 = 0>
 static void bf16_esimd_xmx_launch(const void * vx, const float * vy, float * dst,
                                   const int ncols, const int nrows, const int ncols_dst,
                                   const int ldd, const int ks, dpct::queue_ptr stream) {
@@ -2713,7 +2713,7 @@ static void bf16_esimd_xmx_launch(const void * vx, const float * vy, float * dst
     using bf16    = sycl::ext::oneapi::bfloat16;
 
     constexpr int NT  = 16;
-    constexpr int NC  = RC0 + RC1;
+    constexpr int NC  = RC0 + RC1 + RC2;
     constexpr int GRF = (NC >= 6) ? 256 : 128;
 
     const int      n_tiles = (nrows + NT - 1) / NT;
@@ -2739,6 +2739,7 @@ static void bf16_esimd_xmx_launch(const void * vx, const float * vy, float * dst
 
                 simd<float, RC0 * NT> C0 = 0.0f;
                 simd<float, (RC1 > 0 ? RC1 : 1) * NT> C1 = 0.0f;
+                simd<float, (RC2 > 0 ? RC2 : 1) * NT> C2 = 0.0f;
 
                 for (int kb = lid; kb < n_k; kb += ks) {
                     simd<uint32_t, 128> bu;
@@ -2762,6 +2763,10 @@ static void bf16_esimd_xmx_launch(const void * vx, const float * vy, float * dst
                         simd<bf16, RC1 * 16> A1 = bf16_load_a_tile<RC1, L2D>(vy, vy_w, vy_h, RC0, ncols_dst, ncols, kb);
                         C1 = xmx::dpas<8, RC1, float, float>(C1, B, A1);
                     }
+                    if constexpr (RC2 > 0) {
+                        simd<bf16, RC2 * 16> A2 = bf16_load_a_tile<RC2, L2D>(vy, vy_w, vy_h, RC0 + RC1, ncols_dst, ncols, kb);
+                        C2 = xmx::dpas<8, RC2, float, float>(C2, B, A2);
+                    }
                 }
 
                 if constexpr (KS > 1) {
@@ -2771,6 +2776,9 @@ static void bf16_esimd_xmx_launch(const void * vx, const float * vy, float * dst
                         bf16_slm_store_tile<RC0>(base0, C0);
                         if constexpr (RC1 > 0) {
                             bf16_slm_store_tile<RC1>(base0 + (uint32_t) (RC0 * NT * sizeof(float)), C1);
+                        }
+                        if constexpr (RC2 > 0) {
+                            bf16_slm_store_tile<RC2>(base0 + (uint32_t) ((RC0 + RC1) * NT * sizeof(float)), C2);
                         }
                         barrier();
                         if (ks <= 4) {
@@ -2783,6 +2791,9 @@ static void bf16_esimd_xmx_launch(const void * vx, const float * vy, float * dst
                                 if constexpr (RC1 > 0) {
                                     bf16_slm_acc_tile<RC1>(bp + (uint32_t) (RC0 * NT * sizeof(float)), C1);
                                 }
+                                if constexpr (RC2 > 0) {
+                                    bf16_slm_acc_tile<RC2>(bp + (uint32_t) ((RC0 + RC1) * NT * sizeof(float)), C2);
+                                }
                             }
                         } else {
                             for (int s = ks >> 1; s > 0; s >>= 1) {
@@ -2792,10 +2803,16 @@ static void bf16_esimd_xmx_launch(const void * vx, const float * vy, float * dst
                                     if constexpr (RC1 > 0) {
                                         bf16_slm_acc_tile<RC1>(bp + (uint32_t) (RC0 * NT * sizeof(float)), C1);
                                     }
+                                    if constexpr (RC2 > 0) {
+                                        bf16_slm_acc_tile<RC2>(bp + (uint32_t) ((RC0 + RC1) * NT * sizeof(float)), C2);
+                                    }
                                     if (s > 1) {
                                         bf16_slm_store_tile<RC0>(base0, C0);
                                         if constexpr (RC1 > 0) {
                                             bf16_slm_store_tile<RC1>(base0 + (uint32_t) (RC0 * NT * sizeof(float)), C1);
+                                        }
+                                        if constexpr (RC2 > 0) {
+                                            bf16_slm_store_tile<RC2>(base0 + (uint32_t) ((RC0 + RC1) * NT * sizeof(float)), C2);
                                         }
                                     }
                                 }
@@ -2814,15 +2831,18 @@ static void bf16_esimd_xmx_launch(const void * vx, const float * vy, float * dst
                 if constexpr (RC1 > 0) {
                     bf16_store_c_tile<RC1>(dst, C1, RC0, ncols_dst, row0, nrows, ldd);
                 }
+                if constexpr (RC2 > 0) {
+                    bf16_store_c_tile<RC2>(dst, C2, RC0 + RC1, ncols_dst, row0, nrows, ldd);
+                }
             });
     });
 }
 
-template <int RC0, int RC1, bool L2D>
+template <int RC0, int RC1, bool L2D, int RC2 = 0>
 static void bf16_esimd_xmx_pick_ks(const void * vx, const float * vy, float * dst,
                                    const int ncols, const int nrows, const int ncols_dst,
                                    const int ldd, dpct::queue_ptr stream) {
-    constexpr int NC = RC0 + RC1;
+    constexpr int NC = RC0 + RC1 + RC2;
     constexpr int KS_MAX = (NC <= 8) ? 32 : (NC <= 12 ? 16 : 8);
     const int n_tiles = (nrows + 15) / 16;
     const int n_k     = ncols / 16;
@@ -2831,9 +2851,9 @@ static void bf16_esimd_xmx_pick_ks(const void * vx, const float * vy, float * ds
         ks *= 2;
     }
     if (ks == 1) {
-        bf16_esimd_xmx_launch<RC0, RC1, 1, L2D>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, 1, stream);
+        bf16_esimd_xmx_launch<RC0, RC1, 1, L2D, RC2>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, 1, stream);
     } else {
-        bf16_esimd_xmx_launch<RC0, RC1, KS_MAX, L2D>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, ks, stream);
+        bf16_esimd_xmx_launch<RC0, RC1, KS_MAX, L2D, RC2>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, ks, stream);
     }
 }
 #endif
@@ -2846,12 +2866,21 @@ bool ggml_sycl_mul_mat_bf16_esimd(
     if (!bf16_esimd || !g_ggml_sycl_enable_esimd || !g_ggml_sycl_enable_xmx_esimd) {
         return false;
     }
-    if (ncols < 16 || (ncols % 16) != 0 || nrows < 1 || ncols_dst < 1 || ncols_dst > 16) {
+    if (ncols < 16 || (ncols % 16) != 0 || nrows < 1 || ncols_dst < 1 || ncols_dst > 32) {
         return false;
+    }
+    if (ncols_dst > 24) {
+        return ggml_sycl_mul_mat_bf16_esimd(vx, vy, dst, ncols, nrows, 16, ldd, stream) &&
+               ggml_sycl_mul_mat_bf16_esimd(vx, vy + (size_t) 16 * ncols, dst + (size_t) 16 * ldd,
+                                            ncols, nrows, ncols_dst - 16, ldd, stream);
     }
     const bool l2d = (((uintptr_t) vx % 64) == 0) && (((uintptr_t) vy % 64) == 0) &&
                      ((ncols * 2) >= 64) && (((ncols * 2) % 16) == 0);
     if (l2d) {
+        if (ncols_dst > 16) {
+            bf16_esimd_xmx_pick_ks<8, 8, true, 8>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
+            return true;
+        }
         switch (ncols_dst) {
             case 1:  bf16_esimd_xmx_pick_ks<1, 0, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
             case 2:  bf16_esimd_xmx_pick_ks<2, 0, true>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream); break;
@@ -2874,8 +2903,10 @@ bool ggml_sycl_mul_mat_bf16_esimd(
             bf16_esimd_xmx_pick_ks<4, 0, false>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
         } else if (ncols_dst <= 8) {
             bf16_esimd_xmx_pick_ks<8, 0, false>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
-        } else {
+        } else if (ncols_dst <= 16) {
             bf16_esimd_xmx_pick_ks<8, 8, false>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
+        } else {
+            bf16_esimd_xmx_pick_ks<8, 8, false, 8>(vx, vy, dst, ncols, nrows, ncols_dst, ldd, stream);
         }
     }
     return true;
@@ -3147,6 +3178,165 @@ static void bf16_esimd_xmx_glu_dispatch_le8(
 }
 #endif
 
+#if defined(GGML_SYCL_DMMV_HAS_ESIMD) && defined(GGML_SYCL_MMVQ_HAS_XMX) && defined(GGML_SYCL_HAS_BF16)
+template <int N_BLK, int KS, bool L2D>
+static void bf16_esimd_xmx_glu_wide_launch(
+        const void * vgate, const void * vup, const float * vy, float * dst,
+        const int ncols, const int nrows, const int ncols_dst, const int ldd,
+        const int ks, const int glu_op, dpct::queue_ptr stream) {
+    using namespace sycl::ext::intel::esimd;
+    namespace xmx = sycl::ext::intel::esimd::xmx;
+    using bf16    = sycl::ext::oneapi::bfloat16;
+
+    constexpr int NT  = 16;
+    constexpr int RC  = 8;
+    constexpr int NC  = N_BLK * RC;
+
+    const int      n_tiles = (nrows + NT - 1) / NT;
+    const int      n_k     = ncols / 16;
+    const unsigned pitch   = (unsigned) ncols * 2u - 1u;
+    const unsigned h       = (unsigned) nrows - 1u;
+    const unsigned vy_w    = (unsigned) ncols * 4u - 1u;
+    const unsigned vy_h    = (unsigned) ncols_dst - 1u;
+
+    sycl::ext::oneapi::experimental::properties props{ sycl::ext::intel::experimental::grf_size<256> };
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_tiles * ks), sycl::range<1>((size_t) ks)),
+            props,
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                constexpr uint32_t blk_bytes = (uint32_t) (RC * NT * sizeof(float));
+                constexpr uint32_t slm_bytes = (KS > 1) ? (uint32_t) (KS * 2u * N_BLK * blk_bytes) : 0u;
+                if constexpr (slm_bytes > 0) {
+                    slm_init<slm_bytes>();
+                }
+                const int tile = (int) it.get_group(0);
+                const int lid  = (int) it.get_local_id(0);
+                const int row0 = tile * NT;
+
+                simd<float, RC * NT> Cg0 = 0.0f, Cu0 = 0.0f;
+                simd<float, RC * NT> Cg1 = 0.0f, Cu1 = 0.0f;
+                simd<float, (N_BLK >= 3 ? RC : 1) * NT> Cg2 = 0.0f, Cu2 = 0.0f;
+
+                for (int kb = lid; kb < n_k; kb += ks) {
+                    simd<uint32_t, 128> bg_u, bu_u;
+                    if constexpr (L2D) {
+                        bg_u = load_2d<uint32_t, 8, NT, 1, true, false>((const uint32_t *) vgate, pitch, h, pitch, kb * 8, row0);
+                        bu_u = load_2d<uint32_t, 8, NT, 1, true, false>((const uint32_t *) vup,   pitch, h, pitch, kb * 8, row0);
+                    } else {
+                        for (int n = 0; n < NT; ++n) {
+                            const int r = (row0 + n < nrows) ? (row0 + n) : (nrows - 1);
+                            bg_u.template select<8, NT>(n) = block_load<uint32_t, 8>(
+                                (const uint32_t *) ((const uint16_t *) vgate + (size_t) r * ncols + (size_t) kb * 16), element_aligned);
+                            bu_u.template select<8, NT>(n) = block_load<uint32_t, 8>(
+                                (const uint32_t *) ((const uint16_t *) vup   + (size_t) r * ncols + (size_t) kb * 16), element_aligned);
+                        }
+                    }
+                    simd<bf16, 256> Bg = bg_u.template bit_cast_view<bf16>();
+                    simd<bf16, 256> Bu = bu_u.template bit_cast_view<bf16>();
+
+                    {
+                        simd<bf16, RC * 16> A = bf16_load_a_tile<RC, L2D>(vy, vy_w, vy_h, 0, ncols_dst, ncols, kb);
+                        Cg0 = xmx::dpas<8, RC, float, float>(Cg0, Bg, A);
+                        Cu0 = xmx::dpas<8, RC, float, float>(Cu0, Bu, A);
+                    }
+                    {
+                        simd<bf16, RC * 16> A = bf16_load_a_tile<RC, L2D>(vy, vy_w, vy_h, RC, ncols_dst, ncols, kb);
+                        Cg1 = xmx::dpas<8, RC, float, float>(Cg1, Bg, A);
+                        Cu1 = xmx::dpas<8, RC, float, float>(Cu1, Bu, A);
+                    }
+                    if constexpr (N_BLK >= 3) {
+                        simd<bf16, RC * 16> A = bf16_load_a_tile<RC, L2D>(vy, vy_w, vy_h, 2 * RC, ncols_dst, ncols, kb);
+                        Cg2 = xmx::dpas<8, RC, float, float>(Cg2, Bg, A);
+                        Cu2 = xmx::dpas<8, RC, float, float>(Cu2, Bu, A);
+                    }
+                }
+
+                if constexpr (KS > 1) {
+                    if (ks > 1) {
+                        const uint32_t stride_b = (uint32_t) (2u * N_BLK * blk_bytes);
+                        const uint32_t base0    = (uint32_t) lid * stride_b;
+                        bf16_slm_store_tile<RC>(base0 + 0u * blk_bytes, Cg0);
+                        bf16_slm_store_tile<RC>(base0 + 1u * blk_bytes, Cu0);
+                        bf16_slm_store_tile<RC>(base0 + 2u * blk_bytes, Cg1);
+                        bf16_slm_store_tile<RC>(base0 + 3u * blk_bytes, Cu1);
+                        if constexpr (N_BLK >= 3) {
+                            bf16_slm_store_tile<RC>(base0 + 4u * blk_bytes, Cg2);
+                            bf16_slm_store_tile<RC>(base0 + 5u * blk_bytes, Cu2);
+                        }
+                        barrier();
+                        for (int s = ks >> 1; s > 0; s >>= 1) {
+                            if (lid < s) {
+                                const uint32_t bp = (uint32_t) (lid + s) * stride_b;
+                                bf16_slm_acc_tile<RC>(bp + 0u * blk_bytes, Cg0);
+                                bf16_slm_acc_tile<RC>(bp + 1u * blk_bytes, Cu0);
+                                bf16_slm_acc_tile<RC>(bp + 2u * blk_bytes, Cg1);
+                                bf16_slm_acc_tile<RC>(bp + 3u * blk_bytes, Cu1);
+                                if constexpr (N_BLK >= 3) {
+                                    bf16_slm_acc_tile<RC>(bp + 4u * blk_bytes, Cg2);
+                                    bf16_slm_acc_tile<RC>(bp + 5u * blk_bytes, Cu2);
+                                }
+                                if (s > 1) {
+                                    bf16_slm_store_tile<RC>(base0 + 0u * blk_bytes, Cg0);
+                                    bf16_slm_store_tile<RC>(base0 + 1u * blk_bytes, Cu0);
+                                    bf16_slm_store_tile<RC>(base0 + 2u * blk_bytes, Cg1);
+                                    bf16_slm_store_tile<RC>(base0 + 3u * blk_bytes, Cu1);
+                                    if constexpr (N_BLK >= 3) {
+                                        bf16_slm_store_tile<RC>(base0 + 4u * blk_bytes, Cg2);
+                                        bf16_slm_store_tile<RC>(base0 + 5u * blk_bytes, Cu2);
+                                    }
+                                }
+                            }
+                            if (s > 1) {
+                                barrier();
+                            }
+                        }
+                        if (lid != 0) {
+                            return;
+                        }
+                    }
+                }
+
+                auto apply_and_store = [&](const simd<float, RC * NT> & Cg, const simd<float, RC * NT> & Cu, int col0) [[intel::sycl_explicit_simd]] {
+                    simd<float, RC * NT> out;
+                    if (glu_op == GGML_GLU_OP_SWIGLU) {
+                        out = (Cg / (1.0f + sycl::ext::intel::esimd::exp(-Cg))) * Cu;
+                    } else {
+                        simd<float, RC * NT> a = 0.79788456f * Cg * (1.0f + 0.044715f * Cg * Cg);
+                        simd<float, RC * NT> t = 1.0f - 2.0f / (sycl::ext::intel::esimd::exp(2.0f * a) + 1.0f);
+                        out = 0.5f * Cg * (1.0f + t) * Cu;
+                    }
+                    bf16_store_c_tile<RC>(dst, out, col0, ncols_dst, row0, nrows, ldd);
+                };
+                apply_and_store(Cg0, Cu0, 0);
+                apply_and_store(Cg1, Cu1, RC);
+                if constexpr (N_BLK >= 3) {
+                    apply_and_store(Cg2, Cu2, 2 * RC);
+                }
+            });
+    });
+}
+
+template <int N_BLK, bool L2D>
+static void bf16_esimd_xmx_glu_wide_pick_ks(
+        const void * vgate, const void * vup, const float * vy, float * dst,
+        const int ncols, const int nrows, const int ncols_dst, const int ldd,
+        const int glu_op, dpct::queue_ptr stream) {
+    constexpr int KS_MAX = 8;
+    const int n_tiles = (nrows + 15) / 16;
+    const int n_k     = ncols / 16;
+    int ks = 1;
+    while (ks * 2 <= KS_MAX && ks * 2 <= n_k && n_tiles * ks < 1024) {
+        ks *= 2;
+    }
+    if (ks == 1) {
+        bf16_esimd_xmx_glu_wide_launch<N_BLK, 1, L2D>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, 1, glu_op, stream);
+    } else {
+        bf16_esimd_xmx_glu_wide_launch<N_BLK, KS_MAX, L2D>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, ks, glu_op, stream);
+    }
+}
+#endif
+
 bool ggml_sycl_mul_mat_bf16_glu(
         enum ggml_glu_op glu_op,
         const void * vgate, const void * vup, const float * vy, float * dst,
@@ -3154,7 +3344,7 @@ bool ggml_sycl_mul_mat_bf16_glu(
 #if defined(GGML_SYCL_DMMV_HAS_BF16) && defined(GGML_SYCL_HAS_BF16)
     static const int fuse_bf16_glu = ggml_sycl_get_env("GGML_SYCL_FUSE_BF16_GLU", 1);
     if (!fuse_bf16_glu || (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) ||
-        ncols < 16 || (ncols % 16) != 0 || nrows < 1 || ncols_dst < 1 || ncols_dst > 16) {
+        ncols < 16 || (ncols % 16) != 0 || nrows < 1 || ncols_dst < 1 || ncols_dst > 32) {
         return false;
     }
     if (ncols_dst == 1) {
@@ -3166,12 +3356,26 @@ bool ggml_sycl_mul_mat_bf16_glu(
     if (!bf16_esimd || !g_ggml_sycl_enable_esimd || !g_ggml_sycl_enable_xmx_esimd || !ggml_sycl_xmx_enabled(device)) {
         return false;
     }
+    const bool l2d = (((uintptr_t) vgate % 64) == 0) && (((uintptr_t) vup % 64) == 0) &&
+                     (((uintptr_t) vy % 64) == 0) && ((ncols * 2) >= 64) && (((ncols * 2) % 16) == 0);
     if (ncols_dst <= 8) {
         bf16_esimd_xmx_glu_dispatch_le8(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, (int) glu_op, stream);
+    } else if (ncols_dst <= 16) {
+        if (l2d) {
+            bf16_esimd_xmx_glu_wide_pick_ks<2, true>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, (int) glu_op, stream);
+        } else {
+            bf16_esimd_xmx_glu_wide_pick_ks<2, false>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, (int) glu_op, stream);
+        }
+    } else if (ncols_dst <= 24) {
+        if (l2d) {
+            bf16_esimd_xmx_glu_wide_pick_ks<3, true>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, (int) glu_op, stream);
+        } else {
+            bf16_esimd_xmx_glu_wide_pick_ks<3, false>(vgate, vup, vy, dst, ncols, nrows, ncols_dst, ldd, (int) glu_op, stream);
+        }
     } else {
-        bf16_esimd_xmx_glu_dispatch_le8(vgate, vup, vy, dst, ncols, nrows, 8, ldd, (int) glu_op, stream);
-        bf16_esimd_xmx_glu_dispatch_le8(vgate, vup, vy + (size_t) 8 * ncols, dst + (size_t) 8 * ldd,
-                                        ncols, nrows, ncols_dst - 8, ldd, (int) glu_op, stream);
+        ggml_sycl_mul_mat_bf16_glu(glu_op, vgate, vup, vy, dst, ncols, nrows, 16, ldd, device, stream);
+        ggml_sycl_mul_mat_bf16_glu(glu_op, vgate, vup, vy + (size_t) 16 * ncols, dst + (size_t) 16 * ldd,
+                                   ncols, nrows, ncols_dst - 16, ldd, device, stream);
     }
     return true;
 #else
@@ -3636,16 +3840,18 @@ static void q8_0_mm_gdn_beta_alpha_sycl(
         const int K, const int H, const int T,
         const int alpha_row_off, const int beta_row_off,
         dpct::queue_ptr stream) {
-    const int M  = 2 * H;
-    const int nb = K / QK8_0;
+    const int M       = 2 * H;
+    const int nb      = K / QK8_0;
+    const int n_tiles = (T + 7) / 8;
     const size_t total_blks = (size_t) M * nb;
     constexpr int WG = 256; // 4 threads per Q8_0 block (8 elements per thread), 64 blocks per step
 
     stream->parallel_for(
-        sycl::nd_range<1>(sycl::range<1>((size_t) M * WG), sycl::range<1>(WG)),
-        [=](sycl::nd_item<1> it) {
-            const int r   = (int) it.get_group(0);
-            const int tid = (int) it.get_local_id(0);
+        sycl::nd_range<2>(sycl::range<2>((size_t) n_tiles, (size_t) M * WG), sycl::range<2>(1, WG)),
+        [=](sycl::nd_item<2> it) {
+            const int t0  = (int) it.get_group(0) * 8;
+            const int r   = (int) it.get_group(1);
+            const int tid = (int) it.get_local_id(1);
             const int b_tid = tid >> 2;          // 0..63 block index within step
             const int q_off = (tid & 3) * 8;     // 0, 8, 16, 24 within 32-elem block
 
@@ -3656,7 +3862,7 @@ static void q8_0_mm_gdn_beta_alpha_sycl(
             const sycl::half * d_all  = REORDERED ? reinterpret_cast<const sycl::half *>(qs_all + total_blks * QK8_0) : nullptr;
             const block_q8_0 * blks   = REORDERED ? nullptr : (reinterpret_cast<const block_q8_0 *>(w_data) + (size_t) r * nb);
 
-            for (int t0 = 0; t0 < T; t0 += 8) {
+            {
                 const int tc = (T - t0 < 8) ? (T - t0) : 8;
                 float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
                 for (int b = b_tid; b < nb; b += (WG >> 2)) {

@@ -3683,9 +3683,10 @@ inline void ggml_sycl_op_mul_mat_sycl(
 
 #ifdef GGML_SYCL_HAS_BF16
     // Direct Xe2 ESIMD XMX path for small-batch BF16 MUL_MAT (reads F32 src1 directly, no to_bf16 or oneDNN overhead)
+    static const int bf16_esimd_max_n = ggml_sycl_get_env("GGML_SYCL_BF16_ESIMD_MAX_N", 16);
     if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && row_diff == src0->ne[1] &&
-        src1_ncols <= 16 && ggml_sycl_xmx_enabled(id)) {
+        src1_ncols <= bf16_esimd_max_n && ggml_sycl_xmx_enabled(id)) {
         if (ggml_sycl_mul_mat_bf16_esimd(src0_dd_i, (const float *) src1_ddf_i, dst_dd_i,
                                          (int) ne00, (int) row_diff, (int) src1_ncols, ldc, stream)) {
             return;
@@ -6643,15 +6644,22 @@ __dpct_inline__ static void k_zero_dst_rows(
     }
 }
 
-static int ggml_sycl_mmid_mmvq_max_tokens(ggml_type type) {
+static int ggml_sycl_mmid_mmvq_max_tokens(const ggml_tensor * src0, const ggml_tensor * ids) {
     static const int env_override = ggml_sycl_get_env("GGML_SYCL_MMID_MMVQ_MAX_TOKENS", 0);
     if (env_override > 0) {
         return env_override;
     }
+    const ggml_type type = src0->type;
     // NVFP4 and BF16 have Xe2 ESIMD load_2d grouped GEMM that overtakes flat-route GEMV
     // around 6 tokens; quantized MoE types benefit from flat-route + fused GLU through 8 tokens.
     if (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_BF16) {
         return 4;
+    }
+    // Fine-grained Q8_0 MoE (>= 128 experts, <= 8 active per token, e.g. Qwen4 256x8) stays
+    // sparse (< 1.5 tokens/active expert) through T = 24, where fused ESIMD GLU + fused wsum
+    // avoid grouped-GEMM zero-padding, device sorting, and packed_b gather overhead.
+    if (type == GGML_TYPE_Q8_0 && src0->ne[2] >= 128 && ids != nullptr && ids->ne[0] <= 8) {
+        return 24;
     }
     return 8;
 }
@@ -6663,7 +6671,7 @@ static bool ggml_sycl_mul_mat_id_mmvq_eligible(
     const int64_t ne11 = src1->ne[1];
     const int64_t ne12 = src1->ne[2];
 
-    if (ne12 < 1 || ne12 > ggml_sycl_mmid_mmvq_max_tokens(src0->type)) return false;
+    if (ne12 < 1 || ne12 > ggml_sycl_mmid_mmvq_max_tokens(src0, ids)) return false;
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
     if (ne10 != src0->ne[0] || ne10 % QK8_1 != 0) return false;
     if (!ggml_is_contiguous(src1)) return false;
@@ -9638,7 +9646,7 @@ static bool ggml_sycl_match_ssm_ba_mm(const ggml_cgraph * cgraph, int i, ggml_sy
     const int64_t K = w_ba->ne[0];
     const int64_t M = w_ba->ne[1];
     const int64_t T = cur->ne[1];
-    if ((K % QK8_0) != 0 || cur->ne[0] != K || T < 1 || T > 8 || (M % 2) != 0 || M < 2 || M > 256) {
+    if ((K % QK8_0) != 0 || cur->ne[0] != K || T < 1 || T > 32 || (M % 2) != 0 || M < 2 || M > 256) {
         return false;
     }
 
@@ -12119,8 +12127,9 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
 #if defined(GGML_SYCL_HAS_BF16)
     if (src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0)) {
         // Direct Xe2 ESIMD XMX kernel handles small-batch BF16 (any nrows >= 1, ncols % 16 == 0) without oneDNN.
+        static const int bf16_esimd_max_n = ggml_sycl_get_env("GGML_SYCL_BF16_ESIMD_MAX_N", 16);
         if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
-            src1->ne[1] <= 16 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+            src1->ne[1] <= bf16_esimd_max_n && src1->ne[2] == 1 && src1->ne[3] == 1 &&
             src0->ne[0] >= 16 && (src0->ne[0] % 16) == 0 && src0->ne[1] >= 1 &&
             ggml_sycl_xmx_enabled(device)) {
             return false;
