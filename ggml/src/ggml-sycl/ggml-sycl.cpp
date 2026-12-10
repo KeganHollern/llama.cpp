@@ -8214,6 +8214,15 @@ static bool ggml_sycl_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
     if (rope->src[0] != mul || (mul->src[0] != rms_norm && mul->src[1] != rms_norm)) {
         return false;
     }
+    // the fused kernel does not write rms_norm or mul, so they cannot be the weight or freq factors
+    if (mul->src[0] == mul->src[1]) {
+        return false;
+    }
+    for (int k = 1; k < GGML_MAX_SRC; ++k) {
+        if (rope->src[k] == rms_norm || rope->src[k] == mul) {
+            return false;
+        }
+    }
     const ggml_tensor * mul_w = (mul->src[0] == rms_norm) ? mul->src[1] : mul->src[0];
     if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
         return false;
