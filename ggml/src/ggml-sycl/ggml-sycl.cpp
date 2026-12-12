@@ -4965,6 +4965,27 @@ static void ggml_sycl_mul_mat_batched_f32(ggml_backend_sycl_context & ctx, const
     std::exit(1);
 }
 
+// ggml_sycl_mul_mat_batched_sycl() is F16-only: run it on an F16 copy of a BF16 src0.
+// BF16 and F16 have the same element size, so all byte strides carry over unchanged.
+static void ggml_sycl_mul_mat_batched_bf16(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                           const ggml_tensor * src1, ggml_tensor * dst) {
+    const int64_t nels = ggml_nelements(src0);
+
+    ggml_sycl_pool_alloc<sycl::half> src0_f16(ctx.pool());
+    src0_f16.alloc(nels);
+
+    const to_fp16_sycl_t to_fp16_sycl = ggml_get_to_fp16_sycl(src0->type, dst);
+    GGML_ASSERT(to_fp16_sycl != nullptr);
+    to_fp16_sycl(src0->data, src0_f16.get(), nels, ctx.stream());
+
+    ggml_tensor src0_copy = *src0;
+    src0_copy.type  = GGML_TYPE_F16;
+    src0_copy.data  = src0_f16.get();
+    src0_copy.extra = nullptr;
+
+    ggml_sycl_mul_mat_batched_sycl(ctx, &src0_copy, src1, dst);
+}
+
 enum class mul_mat_algo {
     DMMV         = 0,
     MMVQ         = 1,
@@ -6051,6 +6072,10 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     } else if (!split && src0->type == GGML_TYPE_F16 && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
         // KQ + KQV multi-batch
         ggml_sycl_mul_mat_batched_sycl(ctx, src0, src1, dst);
+    } else if (!split && src0->type == GGML_TYPE_BF16 && ggml_is_contiguous(src0) && !ggml_is_transposed(src0) && !ggml_is_transposed(src1) && src1->ne[2] * src1->ne[3] > 1) {
+        // KQ + KQV multi-batch, BF16 weights: the batched GEMM is F16-only, and the
+        // generic path would run one library GEMM per batch
+        ggml_sycl_mul_mat_batched_bf16(ctx, src0, src1, dst);
     } else if (!split && ggml_sycl_mul_mat_f32_small_k(ctx, src0, src1, dst)) {
         return;
     } else if (!split && can_use_mul_mat_batched_f32(src0, src1, dst)) {
