@@ -488,6 +488,14 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 };
 
                 for (int t0 = k_begin; t0 < k_end; t0 += TK) {
+                    // Fast kv_rows empty-tile skip (e.g. #33007 padded QSA row lists) before scanning nc x nk mask.
+                    if (rows && p.mask_skip && !p.kv_cnt) {
+                        const int nk = sycl::min(t0 + TK, k_end) - t0;
+                        const bool has_row = (tid < nk) && (rows[t0 + tid] >= 0);
+                        if (!sycl::any_of_group(it.get_group(), has_row)) {
+                            continue;
+                        }
+                    }
                     // Exact mask-driven tile skip (causal upper-triangle, SWA out-of-window, and padded KV slots).
                     if (mrow && p.mask_skip && !p.kv_cnt) {
                         const int c_end = sycl::min(c0 + p.nq, p.ne01);

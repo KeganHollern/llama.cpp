@@ -463,12 +463,13 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
 
     constexpr int WG = sycl_top_k_mask_block_size;
     const int64_t n_blocks_y = (n_res + WG - 1) / WG;
-    const bool    use_slm    = n_top <= 4096;
+    const bool    use_slm    = n_top <= 2048;
     const size_t  slm_elems  = use_slm ? (size_t) std::max<int64_t>(1, n_top) : 1;
 
     dpct::queue_ptr stream = ctx.stream();
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<int32_t, 1> picks(sycl::range<1>(slm_elems), cgh);
+        sycl::local_accessor<int32_t, 1> ranks(sycl::range<1>(slm_elems), cgh);
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>((size_t) nrows, (size_t) n_blocks_y * WG),
                               sycl::range<2>(1, WG)),
@@ -488,6 +489,16 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
                         picks[j] = top_k_row[j * sk0];
                     }
                     item.barrier(sycl::access::fence_space::local_space);
+                    for (int64_t k = tid; k < n_top; k += WG) {
+                        const int32_t p = picks[k];
+                        int32_t r = 0;
+                        for (int64_t j = 0; j < n_top; ++j) {
+                            const int32_t pj = picks[j];
+                            r += (pj < p || (pj == p && j < k)) ? 1 : 0;
+                        }
+                        ranks[k] = r;
+                    }
+                    item.barrier(sycl::access::fence_space::local_space);
                 }
 
                 const int64_t e = by * WG + tid;
@@ -498,9 +509,13 @@ static void top_k_rows_sycl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
                         const int64_t k = e / n_blk;
                         const int32_t p = use_slm ? picks[k] : top_k_row[k * sk0];
                         int64_t r = 0;
-                        for (int64_t j = 0; j < n_top; ++j) {
-                            const int32_t pj = use_slm ? picks[j] : top_k_row[j * sk0];
-                            r += (pj < p || (pj == p && j < k)) ? 1 : 0;
+                        if (use_slm) {
+                            r = ranks[k];
+                        } else {
+                            for (int64_t j = 0; j < n_top; ++j) {
+                                const int32_t pj = top_k_row[j * sk0];
+                                r += (pj < p || (pj == p && j < k)) ? 1 : 0;
+                            }
                         }
                         d = r * n_blk + (e % n_blk);
                         bool live = (p >= 0 && p < n_pick);
