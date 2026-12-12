@@ -1859,7 +1859,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             // restricted to n_drafting == 1 so multi-slot batches keep uniform shapes in gf_cache
             static const float low_cum_p = []() {
                 const char * e = std::getenv("LLAMA_DFLASH2_LOW_P");
-                return e ? (float) std::atof(e) : 0.25f;
+                return e ? (float) std::atof(e) : 0.0f;
             }();
             const bool use_low_p = (n_drafting == 1 && low_cum_p > 0.0f && n_block_tokens >= 7 && params.n_min <= 4);
             float cum_p = 1.0f;
