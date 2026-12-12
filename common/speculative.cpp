@@ -1778,6 +1778,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         std::vector<int32_t> i_block_beg(n_seq, -1);
         std::vector<int32_t> n_block    (n_seq,  0);
 
+        static const bool honor_nmax = []() {
+            const char * e = std::getenv("LLAMA_DFLASH2_HONOR_NMAX");
+            return !e || std::atoi(e) != 0;
+        }();
+        int32_t n_drafting = 0;
+        int32_t max_req    = 0;
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            const auto & dp = dparams[seq_id];
+            if (!dp.drafting) {
+                continue;
+            }
+            n_drafting++;
+            const int32_t req = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
+            max_req = std::max(max_req, req);
+        }
+        // dflash2 conv reshapes (n_tokens / n_blocks, n_blocks), so every block in the batch shares one length
+        const int32_t n_draft_batch = (honor_nmax && max_req > 0) ? max_req : params.n_max;
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
@@ -1788,7 +1806,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = n_draft_batch;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1837,6 +1855,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            // single-user low-confidence early stop: drop from 6 to 4 draft tokens when cum_p at step 5 < threshold
+            // restricted to n_drafting == 1 so multi-slot batches keep uniform shapes in gf_cache
+            static const float low_cum_p = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_LOW_P");
+                return e ? (float) std::atof(e) : 0.25f;
+            }();
+            const bool use_low_p = (n_drafting == 1 && low_cum_p > 0.0f && n_block_tokens >= 7 && params.n_min <= 4);
+            float cum_p = 1.0f;
+
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -1845,7 +1872,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                float step_p = 1.0f;
+                if (params.p_min > 0.0f || sample || use_low_p) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1853,11 +1881,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    step_p = 1.0f / sum;
+                    if (params.p_min > 0.0f && step_p < params.p_min) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] /= sum;
+                    }
+                }
+                if (use_low_p) {
+                    cum_p *= step_p;
+                    if (i == 5 && cum_p < low_cum_p) {
+                        break;
                     }
                 }
                 if (sample) {
