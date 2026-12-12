@@ -745,10 +745,10 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
     p.nb03 = Q->nb[3];
     p.nb11 = K->nb[1];
     p.nb12 = K->nb[2];
-    p.nb13 = kv_rows ? 0 : K->nb[3];
+    p.nb13 = (K->ne[3] > 1) ? K->nb[3] : 0;
     p.nb21 = V->nb[1];
     p.nb22 = V->nb[2];
-    p.nb23 = kv_rows ? 0 : V->nb[3];
+    p.nb23 = (V->ne[3] > 1) ? V->nb[3] : 0;
     p.nb31 = mask ? mask->nb[1] : 0;
     p.nb33 = mask ? mask->nb[3] : 0;
     static const int fa_mask_skip = ggml_sycl_get_env("GGML_SYCL_FA_MASK_SKIP", 1);
@@ -1305,10 +1305,10 @@ static void fattn_dpas_f16_case(ggml_backend_sycl_context & ctx, ggml_tensor * d
     p.nb03  = Q->nb[3];
     p.nb11  = K->nb[1];
     p.nb12  = K->nb[2];
-    p.nb13  = kv_rows ? 0 : K->nb[3];
+    p.nb13  = (K->ne[3] > 1) ? K->nb[3] : 0;
     p.nb21  = V->nb[1];
     p.nb22  = V->nb[2];
-    p.nb23  = kv_rows ? 0 : V->nb[3];
+    p.nb23  = (V->ne[3] > 1) ? V->nb[3] : 0;
     p.nb31  = mask ? mask->nb[1] : 0;
     p.nb33  = mask ? mask->nb[3] : 0;
     static const int fa_mask_skip = ggml_sycl_get_env("GGML_SYCL_FA_MASK_SKIP", 1);

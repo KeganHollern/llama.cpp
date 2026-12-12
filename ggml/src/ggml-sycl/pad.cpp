@@ -86,6 +86,14 @@ void ggml_sycl_op_pad(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int32_t lp3 = ((const int32_t *)(dst->op_params))[6];
     const int32_t rp3 = ((const int32_t *)(dst->op_params))[7];
 
+    if (lp0 == 0 && rp0 == 0 && lp1 == 0 && rp1 == 0 && lp2 == 0 && rp2 == 0 && lp3 == 0 && rp3 == 0 &&
+        ggml_is_contiguous(src0)) {
+        if (dst_d != src0_d) {
+            SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dst_d, src0_d, ggml_nbytes(dst))));
+        }
+        return;
+    }
+
     pad_f32_sycl(src0_d, s00, s01, s02, s03, dst_d,
                  lp0, rp0, lp1, rp1, lp2, rp2, lp3, rp3,
                  dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3], stream);

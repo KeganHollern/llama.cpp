@@ -11184,8 +11184,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     }
 
     // Pre-scan TOP_K_MASK(const 0.0f) -> [optional RESHAPE] -> FLASH_ATTN_EXT direct QSA bypass
+    // and ggml_internal_top_k_rows (I32 + F16) -> FLASH_ATTN_EXT(kv_rows) direct QSA bypass
     std::unordered_set<const ggml_tensor *> skip_qsa_tkm;
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> fa_qsa_tkm_map;
+    std::unordered_map<const ggml_tensor *, std::pair<const ggml_tensor *, const ggml_tensor *>> fa_qsa_rows_map;
     {
         static const int fuse_qsa_tkm_fa = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA_TKM_FA", 1);
         if (g_ggml_sycl_enable_fusion && fuse_qsa_tkm_fa) {
@@ -11259,6 +11261,85 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     if (safe) {
                         skip_qsa_tkm.insert(tkm);
                         fa_qsa_tkm_map[fa] = tkm;
+                    }
+                }
+            }
+            static const int fuse_qsa_rows = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA_ROWS_FA", 1);
+            if (fuse_qsa_rows) {
+                auto is_tkr = [](const ggml_tensor * t) -> bool {
+                    if (!t || t->op != GGML_OP_CUSTOM) {
+                        return false;
+                    }
+                    const char * id = ggml_internal_op_id(t);
+                    return id != nullptr && std::strcmp(id, "ggml_internal_top_k_rows") == 0;
+                };
+                std::unordered_map<const ggml_tensor *, int> tkr_idx;
+                for (int k = 0; k < cgraph->n_nodes; ++k) {
+                    const ggml_tensor * n = cgraph->nodes[k];
+                    if (is_tkr(n) && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                        !(n->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        ggml_node_get_use_count(cgraph, k) == 1) {
+                        tkr_idx[n] = k;
+                    }
+                }
+                if (!tkr_idx.empty()) {
+                    auto aliases = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+                        return a && b && (a == b || ggml_sycl_ranges_overlap(a->data, ggml_nbytes(a), b->data, ggml_nbytes(b)));
+                    };
+                    for (int k = 0; k < cgraph->n_nodes; ++k) {
+                        const ggml_tensor * fa = cgraph->nodes[k];
+                        if (fa->op != GGML_OP_FLASH_ATTN_EXT || (fa->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                            !fa->src[3] || !fa->src[5]) {
+                            continue;
+                        }
+                        const ggml_tensor * r_node = fa->src[5];
+                        const ggml_tensor * m_in   = fa->src[3];
+                        const ggml_tensor * m_node = m_in;
+                        if (m_in->op == GGML_OP_RESHAPE && m_in->src[0] != nullptr) {
+                            auto itp = node_pos.find(m_in);
+                            if (itp == node_pos.end() || (m_in->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                                ggml_node_get_use_count(cgraph, itp->second) != 1) {
+                                continue;
+                            }
+                            m_node = m_in->src[0];
+                        }
+                        auto itr = tkr_idx.find(r_node);
+                        auto itm = tkr_idx.find(m_node);
+                        if (itr == tkr_idx.end() || itm == tkr_idx.end() || itr->second >= k || itm->second >= k) {
+                            continue;
+                        }
+                        if (!ggml_sycl_flash_attn_ext_qsa_rows_direct_supported(sycl_ctx->device, fa, r_node, m_node)) {
+                            continue;
+                        }
+                        const ggml_tensor * deps[4] = {
+                            tensor_base(r_node->src[0]),
+                            tensor_base(r_node->src[1]),
+                            tensor_base(r_node->src[2]),
+                            tensor_base(r_node->src[3]),
+                        };
+                        bool safe = !aliases(fa, r_node->src[0]) && !aliases(fa, r_node->src[1]) &&
+                                    !aliases(fa, r_node->src[2]) && !aliases(fa, r_node->src[3]);
+                        const int first_idx = std::min(itr->second, itm->second);
+                        for (int j = first_idx + 1; j < k && safe; ++j) {
+                            const ggml_tensor * nj = cgraph->nodes[j];
+                            if (ggml_sycl_is_view_or_noop(nj) || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                                continue;
+                            }
+                            const ggml_tensor * w0 = tensor_base(nj);
+                            const ggml_tensor * w1 = (nj->op == GGML_OP_CPY && nj->src[1]) ? tensor_base(nj->src[1]) : nullptr;
+                            const ggml_tensor * w2 = (nj->op == GGML_OP_SET_ROWS && nj->src[2]) ? tensor_base(nj->src[2]) : nullptr;
+                            for (const ggml_tensor * d : deps) {
+                                if (aliases(w0, d) || aliases(w1, d) || aliases(w2, d)) {
+                                    safe = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (safe) {
+                            skip_qsa_tkm.insert(r_node);
+                            skip_qsa_tkm.insert(m_node);
+                            fa_qsa_rows_map[fa] = { r_node, m_node };
+                        }
                     }
                 }
             }
@@ -11550,7 +11631,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (!skip_gdn_prologue_nodes.empty() && skip_gdn_prologue_nodes.count(node)) {
             continue;
         }
-        if (node->op == GGML_OP_TOP_K_MASK && skip_qsa_tkm.count(node)) {
+        if ((node->op == GGML_OP_TOP_K_MASK || node->op == GGML_OP_CUSTOM) && skip_qsa_tkm.count(node)) {
             continue;
         }
         if (node->op == GGML_OP_FILL && skip_const_fill.count(node)) {
@@ -11739,6 +11820,14 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
         if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            auto it_qsa_rows = fa_qsa_rows_map.find(node);
+            if (it_qsa_rows != fa_qsa_rows_map.end()) {
+                if (ggml_sycl_flash_attn_ext_qsa_rows_direct(*sycl_ctx, node, it_qsa_rows->second.first)) {
+                    continue;
+                }
+                ggml_sycl_op_top_k_rows(*sycl_ctx, const_cast<ggml_tensor *>(it_qsa_rows->second.first));
+                ggml_sycl_op_top_k_rows(*sycl_ctx, const_cast<ggml_tensor *>(it_qsa_rows->second.second));
+            }
             auto it_qsa = fa_qsa_tkm_map.find(node);
             if (it_qsa != fa_qsa_tkm_map.end()) {
                 if (ggml_sycl_flash_attn_ext_qsa_direct(*sycl_ctx, node, it_qsa->second)) {
@@ -12772,6 +12861,16 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 add_compute_dep(tkm->src[2], n);
                 add_compute_dep(tkm->src[3], n);
                 add_compute_dep(tkm->src[4], n);
+            } else if (n->src[5] && n->src[5]->op == GGML_OP_CUSTOM && tkm->op == GGML_OP_CUSTOM) {
+                const char * id_r = ggml_internal_op_id(n->src[5]);
+                const char * id_m = ggml_internal_op_id(tkm);
+                if (id_r && id_m && std::strcmp(id_r, "ggml_internal_top_k_rows") == 0 &&
+                    std::strcmp(id_m, "ggml_internal_top_k_rows") == 0) {
+                    add_compute_dep(n->src[5]->src[0], n);
+                    add_compute_dep(n->src[5]->src[1], n);
+                    add_compute_dep(n->src[5]->src[2], n);
+                    add_compute_dep(n->src[5]->src[3], n);
+                }
             }
         }
     }

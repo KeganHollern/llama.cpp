@@ -353,6 +353,7 @@ static void qsa_build_kv_rows(sycl::queue * stream,
                               int32_t * __restrict__ out_rows,
                               int32_t * __restrict__ out_cnt,
                               const int64_t n_rows,
+                              const int64_t n_valid_rows,
                               const int64_t n_kv,
                               const int64_t ne1,
                               const int64_t ne2,
@@ -373,6 +374,12 @@ static void qsa_build_kv_rows(sycl::queue * stream,
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
                 const int64_t ir  = (int64_t) item.get_group(0);
                 const int32_t tid = (int32_t) item.get_local_id(0);
+                if (ir >= n_valid_rows) {
+                    if (tid == 0) {
+                        out_cnt[ir] = 0;
+                    }
+                    return;
+                }
                 if (tid == 0) {
                     wg_cnt[0] = 0;
                 }
@@ -611,7 +618,7 @@ bool ggml_sycl_flash_attn_ext_qsa_direct(ggml_backend_sycl_context & ctx, ggml_t
                       blocks ? (const int32_t *) blocks->data : nullptr,
                       extra ? (const int32_t *) extra->data : nullptr,
                       d_rows, d_cnt,
-                      n_rows, n_kv, ne1, ne2, n_top, n_pick, n_blk, n_extra, cap,
+                      n_rows, n_rows, n_kv, ne1, ne2, n_top, n_pick, n_blk, n_extra, cap,
                       sk0, sk1, sk2, sk3,
                       ss0, ss1, ss2, ss3,
                       sb0, sb1,
@@ -624,6 +631,189 @@ bool ggml_sycl_flash_attn_ext_qsa_direct(ggml_backend_sycl_context & ctx, ggml_t
         fprintf(stderr, "[QSA-DIRECT] n_kv=%lld n_rows=%lld cap=%d cnt[0]=%d\n",
                 (long long) n_kv, (long long) n_rows, (int) cap, (int) h_cnt0);
     }
+
+    ggml_sycl_fa_dpas_sparse_args sp;
+    sp.kv_rows       = d_rows;
+    sp.kv_cnt        = d_cnt;
+    sp.kv_stride     = cap;
+    sp.ne11_cap      = cap;
+    sp.kv_per_chunk  = true;
+    sp.mask_indirect = false;
+    sp.force_nq1     = true;
+    sp.ignore_mask   = true;
+
+    return ggml_sycl_flash_attn_ext_dpas_sparse(ctx, fa, sp);
+}
+
+static bool is_internal_top_k_rows(const ggml_tensor * t) {
+    if (!t || t->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    const char * id = ggml_internal_op_id(t);
+    return id != nullptr && std::strcmp(id, "ggml_internal_top_k_rows") == 0;
+}
+
+bool ggml_sycl_flash_attn_ext_qsa_rows_direct_supported(int device, const ggml_tensor * fa,
+                                                        const ggml_tensor * tkr_rows, const ggml_tensor * tkr_mask) {
+    if (!fa || !is_internal_top_k_rows(tkr_rows) || !is_internal_top_k_rows(tkr_mask) ||
+        fa->op != GGML_OP_FLASH_ATTN_EXT) {
+        return false;
+    }
+    if (tkr_rows->type != GGML_TYPE_I32 || tkr_mask->type != GGML_TYPE_F16) {
+        return false;
+    }
+    const ggml_tensor * Q = fa->src[0];
+    const ggml_tensor * K = fa->src[1];
+    const ggml_tensor * V = fa->src[2];
+    if (!Q || !K || !V || fa->src[5] != tkr_rows || K->ne[3] != 1 || V->ne[3] != 1 ||
+        ggml_flash_attn_ext_has_bias(fa)) {
+        return false;
+    }
+
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+    memcpy(&max_bias,      (const float *) fa->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (const float *) fa->op_params + 2, sizeof(float));
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return false;
+    }
+
+    const bool dpas_kv = (K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0 ||
+                          (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16));
+    if (!dpas_kv || !ggml_sycl_flash_attn_ext_dpas_supported(device, fa)) {
+        return false;
+    }
+
+    // Both top_k_rows nodes must share identical inputs and op params (n_kv, n_group).
+    for (int s_idx = 0; s_idx < 4; ++s_idx) {
+        if (tkr_rows->src[s_idx] != tkr_mask->src[s_idx]) {
+            return false;
+        }
+    }
+    const int32_t n_kv_r    = ggml_get_op_params_i32(tkr_rows, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t n_group_r = ggml_get_op_params_i32(tkr_rows, GGML_INTERNAL_OP_PARAMS + 1);
+    const int32_t n_kv_m    = ggml_get_op_params_i32(tkr_mask, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t n_group_m = ggml_get_op_params_i32(tkr_mask, GGML_INTERNAL_OP_PARAMS + 1);
+    if (n_kv_r != n_kv_m || n_group_r != n_group_m || n_kv_r != K->ne[1] || n_group_r < 1) {
+        return false;
+    }
+
+    const ggml_tensor * top_k  = tkr_rows->src[0];
+    const ggml_tensor * score  = tkr_rows->src[1];
+    const ggml_tensor * blocks = tkr_rows->src[2];
+    const ggml_tensor * extra  = tkr_rows->src[3];
+    if (!top_k || top_k->ne[2] != 1 || top_k->ne[3] != 1) {
+        return false;
+    }
+
+    const int64_t nt       = top_k->ne[1];
+    const int64_t n_groups = tkr_rows->ne[1];
+    if (Q->ne[1] != n_group_r || Q->ne[3] != n_groups || tkr_mask->ne[1] != n_groups * n_group_r) {
+        return false;
+    }
+    const int64_t n_q_slots = Q->ne[1] * Q->ne[3];
+    if (nt <= 0 || nt > n_q_slots) {
+        return false;
+    }
+
+    static const int max_t = ggml_sycl_get_env("GGML_SYCL_QSA_ROWS_DIRECT_MAX_T", 2048);
+    if (n_q_slots > max_t) {
+        return false;
+    }
+
+    const int64_t n_top   = top_k->ne[0];
+    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_extra = extra ? extra->ne[0] : 0;
+    if (n_blk < 1 || n_blk > 8 || n_extra < 0 || n_extra > 8) {
+        return false;
+    }
+    if (blocks && extra && n_extra >= n_blk) {
+        return false;
+    }
+
+    if (top_k->type != GGML_TYPE_I32 || (top_k->nb[0] % sizeof(int32_t)) != 0 ||
+        (top_k->nb[1] % sizeof(int32_t)) != 0 || (top_k->nb[2] % sizeof(int32_t)) != 0 || (top_k->nb[3] % sizeof(int32_t)) != 0) {
+        return false;
+    }
+    if (score && (score->type != GGML_TYPE_F32 || (score->nb[0] % sizeof(float)) != 0 ||
+        (score->nb[1] % sizeof(float)) != 0 || (score->nb[2] % sizeof(float)) != 0 || (score->nb[3] % sizeof(float)) != 0)) {
+        return false;
+    }
+    if (blocks && (blocks->type != GGML_TYPE_I32 || (blocks->nb[0] % sizeof(int32_t)) != 0 || (blocks->nb[1] % sizeof(int32_t)) != 0)) {
+        return false;
+    }
+    if (extra && (extra->type != GGML_TYPE_I32 || (extra->nb[0] % sizeof(int32_t)) != 0 ||
+        (extra->nb[1] % sizeof(int32_t)) != 0 || (extra->nb[2] % sizeof(int32_t)) != 0 || (extra->nb[3] % sizeof(int32_t)) != 0)) {
+        return false;
+    }
+
+    const int64_t n_sel = n_top * n_blk + n_extra;
+    const int64_t cap   = std::min<int64_t>(n_sel, K->ne[1]);
+    if (cap <= 0 || n_q_slots * cap > (16LL << 20)) {
+        return false;
+    }
+
+    return true;
+}
+
+bool ggml_sycl_flash_attn_ext_qsa_rows_direct(ggml_backend_sycl_context & ctx, ggml_tensor * fa,
+                                              const ggml_tensor * tkr_rows) {
+    const ggml_tensor * Q      = fa->src[0];
+    const ggml_tensor * K      = fa->src[1];
+    const ggml_tensor * top_k  = tkr_rows->src[0];
+    const ggml_tensor * score  = tkr_rows->src[1];
+    const ggml_tensor * blocks = tkr_rows->src[2];
+    const ggml_tensor * extra  = tkr_rows->src[3];
+
+    const int64_t n_kv      = K->ne[1];
+    const int64_t n_q_slots = Q->ne[1] * Q->ne[3];
+    const int64_t nt        = top_k->ne[1];
+    const int64_t n_top     = top_k->ne[0];
+    const int64_t n_blk     = blocks ? blocks->ne[0] : 1;
+    const int64_t n_pick    = blocks ? blocks->ne[1] : (score ? score->ne[0] : n_kv);
+    const int64_t n_extra   = extra ? extra->ne[0] : 0;
+    const int64_t n_sel     = n_top * n_blk + n_extra;
+    const int32_t cap       = (int32_t) std::min<int64_t>(n_sel, n_kv);
+
+    const size_t si = sizeof(int32_t);
+    const size_t sf = sizeof(float);
+
+    const int64_t sk0 = top_k->nb[0] / si;
+    const int64_t sk1 = top_k->nb[1] / si;
+    const int64_t sk2 = top_k->nb[2] / si;
+    const int64_t sk3 = top_k->nb[3] / si;
+
+    const int64_t ss0 = score ? score->nb[0] / sf : 0;
+    const int64_t ss1 = score ? score->nb[1] / sf : 0;
+    const int64_t ss2 = score ? score->nb[2] / sf : 0;
+    const int64_t ss3 = score ? score->nb[3] / sf : 0;
+
+    const int64_t sb0 = blocks ? blocks->nb[0] / si : 0;
+    const int64_t sb1 = blocks ? blocks->nb[1] / si : 0;
+
+    const int64_t se0 = extra ? extra->nb[0] / si : 0;
+    const int64_t se1 = extra ? extra->nb[1] / si : 0;
+    const int64_t se2 = extra ? extra->nb[2] / si : 0;
+    const int64_t se3 = extra ? extra->nb[3] / si : 0;
+
+    dpct::queue_ptr stream = ctx.stream();
+    ggml_sycl_pool_alloc<int32_t> rows_alloc(ctx.pool(), (size_t) n_q_slots * (size_t) cap);
+    ggml_sycl_pool_alloc<int32_t> cnt_alloc(ctx.pool(), (size_t) n_q_slots);
+
+    int32_t * d_rows = rows_alloc.get();
+    int32_t * d_cnt  = cnt_alloc.get();
+
+    qsa_build_kv_rows(stream,
+                      (const int32_t *) top_k->data,
+                      score ? (const float *) score->data : nullptr,
+                      blocks ? (const int32_t *) blocks->data : nullptr,
+                      extra ? (const int32_t *) extra->data : nullptr,
+                      d_rows, d_cnt,
+                      n_q_slots, nt, n_kv, nt, 1, n_top, n_pick, n_blk, n_extra, cap,
+                      sk0, sk1, sk2, sk3,
+                      ss0, ss1, ss2, ss3,
+                      sb0, sb1,
+                      se0, se1, se2, se3);
 
     ggml_sycl_fa_dpas_sparse_args sp;
     sp.kv_rows       = d_rows;
