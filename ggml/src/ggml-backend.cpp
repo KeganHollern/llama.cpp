@@ -2427,6 +2427,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 // the tensors already in the hash table keep their backend assignment (e.g. ggml_backend_sched_set_tensor_backend) and the backend ids of the previous graph are kept
 // the tensor copies are not kept, the ones created by the split live in the context buffer freed below
 static void ggml_backend_sched_set_graph_size(ggml_backend_sched_t sched, size_t graph_size) {
+    ggml_backend_sched_plan_evict(sched, NULL);
     struct ggml_hash_set hash_set = ggml_hash_set_new(graph_size);
 
     const size_t n_copies = sched->n_backends * sched->n_copies;
