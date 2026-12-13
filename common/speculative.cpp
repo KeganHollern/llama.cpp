@@ -1793,8 +1793,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const int32_t req = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
             max_req = std::max(max_req, req);
         }
-        // dflash2 conv reshapes (n_tokens / n_blocks, n_blocks), so every block in the batch shares one length
-        const int32_t n_draft_batch = (honor_nmax && max_req > 0) ? max_req : params.n_max;
+        // dflash2 conv reshapes (n_tokens / n_blocks, n_blocks), so every block in the batch shares one length.
+        // For n_drafting == 2, single-user confidence early-stop is off, so cap at 6 to avoid fixed-7 over-drafting.
+        int32_t n_draft_batch = (honor_nmax && max_req > 0) ? max_req : params.n_max;
+        if (n_drafting == 2 && n_draft_batch > 6) {
+            n_draft_batch = 6;
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1855,13 +1859,29 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
-            // single-user low-confidence early stop: drop from 6 to 4 draft tokens when cum_p at step 5 < threshold
-            // restricted to n_drafting == 1 so multi-slot batches keep uniform shapes in gf_cache
+            // Single-user confidence-gated early stop: truncate draft to discrete verify batch shapes
+            // when cumulative argmax confidence drops below threshold (restricted to n_drafting == 1 so
+            // multi-slot batches keep uniform shapes in gf_cache and SYCL graphs stay hot).
             static const float low_cum_p = []() {
                 const char * e = std::getenv("LLAMA_DFLASH2_LOW_P");
                 return e ? (float) std::atof(e) : 0.0f;
             }();
-            const bool use_low_p = (n_drafting == 1 && low_cum_p > 0.0f && n_block_tokens >= 7 && params.n_min <= 4);
+            static const int low_p_step = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_LOW_P_STEP");
+                return e ? std::atoi(e) : 5;
+            }();
+            static const float low_p4 = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_LOW_P4");
+                return e ? (float) std::atof(e) : 0.15f;
+            }();
+            static const float low_p6 = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_LOW_P6");
+                return e ? (float) std::atof(e) : 0.25f;
+            }();
+            const bool use_low_p = (n_drafting == 1 && n_block_tokens >= 7 &&
+                                    ((low_cum_p > 0.0f && low_p_step >= 2 && params.n_min <= low_p_step - 1) ||
+                                     (low_p4 > 0.0f && params.n_min <= 3) ||
+                                     (low_p6 > 0.0f && params.n_min <= 5)));
             float cum_p = 1.0f;
 
             int32_t predecessor = 0;
@@ -1891,7 +1911,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
                 if (use_low_p) {
                     cum_p *= step_p;
-                    if (i == 5 && cum_p < low_cum_p) {
+                    if (low_p4 > 0.0f && i == 4 && params.n_min <= 3 && cum_p < low_p4) {
+                        break;
+                    }
+                    if (low_cum_p > 0.0f && i == low_p_step && params.n_min <= low_p_step - 1 && cum_p < low_cum_p) {
+                        break;
+                    }
+                    if (low_p6 > 0.0f && i == 6 && params.n_min <= 5 && cum_p < low_p6) {
                         break;
                     }
                 }

@@ -57,7 +57,7 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
     const bool esimd_pair   = false;
 #endif
 #ifdef GGML_SYCL_HAS_BF16
-    const bool bf16_pair = wu->type == GGML_TYPE_BF16 && wg->type == GGML_TYPE_BF16 && act->ne[1] <= 16;
+    const bool bf16_pair = wu->type == GGML_TYPE_BF16 && wg->type == GGML_TYPE_BF16 && act->ne[1] <= 32;
 #else
     const bool bf16_pair = false;
 #endif
@@ -83,7 +83,7 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
         return false;
     }
     // mat-vec only: one column per decoded token, up to the batch the reorder kernels cover
-    const int max_cols = bf16_pair ? 16 : (xmx_pair ? std::max(MMVQ_MAX_BATCH_SIZE, g_ggml_sycl_xmx_glu_max_cols) : MMVQ_MAX_BATCH_SIZE);
+    const int max_cols = bf16_pair ? 32 : (xmx_pair ? std::max(MMVQ_MAX_BATCH_SIZE, g_ggml_sycl_xmx_glu_max_cols) : MMVQ_MAX_BATCH_SIZE);
     if (act->ne[1] > max_cols) {
         return false;
     }

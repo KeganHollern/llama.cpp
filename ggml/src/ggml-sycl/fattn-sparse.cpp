@@ -645,6 +645,194 @@ bool ggml_sycl_flash_attn_ext_qsa_direct(ggml_backend_sycl_context & ctx, ggml_t
     return ggml_sycl_flash_attn_ext_dpas_sparse(ctx, fa, sp);
 }
 
+
+// Groups NQ (2 or 4) adjacent queries within each Q->ne[3] slice into a single union KV row list
+// plus per-row NQ-bit active mask, using an O(n_top) 4-bit-per-pool SLM bitset.
+// Halves/quarters K/V gathers, SLM staging, and dequantization while filling 16/32-row Xe2 DPAS tiles.
+static void qsa_build_kv_rows_grouped(sycl::queue * stream,
+                                      const int32_t * __restrict__ top_k,
+                                      const float * __restrict__ score,
+                                      const int32_t * __restrict__ blocks,
+                                      const int32_t * __restrict__ extra,
+                                      int32_t * __restrict__ out_rows,
+                                      uint8_t * __restrict__ out_qmask,
+                                      int32_t * __restrict__ out_cnt,
+                                      int64_t q_ne1, int64_t q_ne3, int64_t nq, int64_t nqc,
+                                      int64_t nt, int64_t n_kv,
+                                      int64_t n_top, int64_t n_pick, int64_t n_blk, int64_t n_extra,
+                                      int32_t out_stride,
+                                      int64_t sk0, int64_t sk1,
+                                      int64_t ss0, int64_t ss1,
+                                      int64_t sb0, int64_t sb1,
+                                      int64_t se0, int64_t se1) {
+    constexpr int32_t WG = 256;
+    const int64_t n_lists   = q_ne3 * nqc;
+    const size_t  slm_words = (size_t) ((n_pick + 7) / 8);
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<uint32_t, 1> slm_bits(sycl::range<1>(slm_words), cgh);
+        sycl::local_accessor<int32_t, 1>  wg_cnt(sycl::range<1>(1), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_lists * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const int64_t list_idx = (int64_t) item.get_group(0);
+                const int32_t tid      = (int32_t) item.get_local_id(0);
+                const int64_t seq      = list_idx / nqc;
+                const int64_t chunk    = list_idx % nqc;
+                const int64_t c0       = chunk * nq;
+
+                for (size_t w = (size_t) tid; w < slm_words; w += (size_t) WG) {
+                    slm_bits[w] = 0u;
+                }
+                if (tid == 0) {
+                    wg_cnt[0] = 0;
+                }
+                sycl::group_barrier(item.get_group());
+
+                // Phase 1: OR each query's live top-k pool bit into the 4-bit SLM bitset
+                for (int64_t qa = 0; qa < nq; ++qa) {
+                    const int64_t c_q = c0 + qa;
+                    const int64_t ir  = seq * q_ne1 + c_q;
+                    if (c_q >= q_ne1 || ir >= nt) {
+                        continue;
+                    }
+                    const int32_t * top_k_row = top_k + ir * sk1;
+                    const uint32_t  qbit      = 1u << (uint32_t) qa;
+                    for (int64_t base = 0; base < n_top; base += WG) {
+                        const int64_t i = base + tid;
+                        if (i < n_top) {
+                            const int32_t p = top_k_row[i * sk0];
+                            if (p >= 0 && p < n_pick &&
+                                (!score || !qsa_is_dead_score(score[p * ss0 + ir * ss1]))) {
+                                sycl::atomic_ref<uint32_t,
+                                                 sycl::memory_order::relaxed,
+                                                 sycl::memory_scope::work_group,
+                                                 sycl::access::address_space::local_space> b_ref(slm_bits[(size_t) (p >> 3)]);
+                                b_ref.fetch_or(qbit << ((uint32_t) (p & 7) * 4u));
+                            }
+                        }
+                    }
+                }
+                sycl::group_barrier(item.get_group());
+
+                int32_t * dst_row   = out_rows  + list_idx * (int64_t) out_stride;
+                uint8_t * dst_qmask = out_qmask + list_idx * (int64_t) out_stride;
+                auto      sg        = item.get_sub_group();
+                sycl::atomic_ref<int32_t,
+                                 sycl::memory_order::relaxed,
+                                 sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space> slm_ctr(wg_cnt[0]);
+
+                // Phase 2: Emit each union pool exactly once (owned by its lowest active query qa)
+                for (int64_t qa = 0; qa < nq; ++qa) {
+                    const int64_t c_q = c0 + qa;
+                    const int64_t ir  = seq * q_ne1 + c_q;
+                    if (c_q >= q_ne1 || ir >= nt) {
+                        continue;
+                    }
+                    const int32_t * top_k_row  = top_k + ir * sk1;
+                    const uint32_t  lower_mask = (1u << (uint32_t) qa) - 1u;
+
+                    for (int64_t base = 0; base < n_top; base += WG) {
+                        const int64_t i = base + tid;
+                        int32_t vals[8];
+                        uint8_t my_mask = 0u;
+                        int32_t my_n    = 0;
+
+                        if (i < n_top) {
+                            const int32_t p = top_k_row[i * sk0];
+                            if (p >= 0 && p < n_pick &&
+                                (!score || !qsa_is_dead_score(score[p * ss0 + ir * ss1]))) {
+                                const uint32_t pm = (slm_bits[(size_t) (p >> 3)] >> ((uint32_t) (p & 7) * 4u)) & 0xFu;
+                                if ((pm & lower_mask) == 0u) {
+                                    my_mask = (uint8_t) pm;
+                                    if (!blocks) {
+                                        if (p < n_kv) {
+                                            vals[0] = p;
+                                            my_n    = 1;
+                                        }
+                                    } else {
+                                        for (int64_t k = 0; k < n_blk; ++k) {
+                                            const int32_t c = blocks[k * sb0 + p * sb1];
+                                            if (c >= 0 && c < n_kv) {
+                                                vals[my_n++] = c;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        const int32_t sg_off = sycl::exclusive_scan_over_group(sg, my_n, sycl::plus<int32_t>());
+                        const int32_t sg_tot = sycl::reduce_over_group(sg, my_n, sycl::plus<int32_t>());
+                        int32_t wg_off = 0;
+                        if (sg_tot > 0 && sg.get_local_id()[0] == 0) {
+                            wg_off = slm_ctr.fetch_add(sg_tot);
+                        }
+                        wg_off = sycl::group_broadcast(sg, wg_off, 0);
+
+                        for (int32_t k = 0; k < my_n; ++k) {
+                            const int32_t pos = wg_off + sg_off + k;
+                            if (pos < out_stride) {
+                                dst_row[pos]   = vals[k];
+                                dst_qmask[pos] = my_mask;
+                            }
+                        }
+                    }
+                }
+
+                sycl::group_barrier(item.get_group());
+
+                // Phase 3: Deduplicate and append per-query tail/extra rows
+                if (tid == 0) {
+                    int32_t pos = wg_cnt[0];
+                    if (pos > out_stride) {
+                        pos = out_stride;
+                    }
+                    if (extra && n_extra > 0) {
+                        int32_t seen_c[32];
+                        uint8_t seen_m[32];
+                        int32_t n_seen = 0;
+                        for (int64_t qa = 0; qa < nq; ++qa) {
+                            const int64_t c_q = c0 + qa;
+                            const int64_t ir  = seq * q_ne1 + c_q;
+                            if (c_q >= q_ne1 || ir >= nt) {
+                                continue;
+                            }
+                            const uint8_t qbit = (uint8_t) (1u << (uint32_t) qa);
+                            for (int64_t e = 0; e < n_extra; ++e) {
+                                const int32_t c = extra[e * se0 + ir * se1];
+                                if (c < 0 || c >= n_kv) {
+                                    continue;
+                                }
+                                int32_t found = -1;
+                                for (int32_t s_i = 0; s_i < n_seen; ++s_i) {
+                                    if (seen_c[s_i] == c) {
+                                        found = s_i;
+                                        break;
+                                    }
+                                }
+                                if (found >= 0) {
+                                    seen_m[found] |= qbit;
+                                } else if (n_seen < 32) {
+                                    seen_c[n_seen] = c;
+                                    seen_m[n_seen] = qbit;
+                                    n_seen++;
+                                }
+                            }
+                        }
+                        for (int32_t s_i = 0; s_i < n_seen && pos < out_stride; ++s_i) {
+                            dst_row[pos]   = seen_c[s_i];
+                            dst_qmask[pos] = seen_m[s_i];
+                            pos++;
+                        }
+                    }
+                    out_cnt[list_idx] = pos;
+                }
+            });
+    });
+}
+
 static bool is_internal_top_k_rows(const ggml_tensor * t) {
     if (!t || t->op != GGML_OP_CUSTOM) {
         return false;
@@ -797,6 +985,61 @@ bool ggml_sycl_flash_attn_ext_qsa_rows_direct(ggml_backend_sycl_context & ctx, g
     const int64_t se3 = extra ? extra->nb[3] / si : 0;
 
     dpct::queue_ptr stream = ctx.stream();
+
+    // Pair/group adjacent queries within each Q->ne[3] slice for Q8_0/Q4_0 KV when G <= 16
+    static const int pair_nq_env = ggml_sycl_get_env("GGML_SYCL_QSA_PAIR_NQ", 2);
+    const int64_t    G           = Q->ne[2] / K->ne[2];
+    const int64_t    q_ne1       = Q->ne[1];
+    const int64_t    q_ne3       = Q->ne[3];
+    int64_t          nq_grp      = 1;
+    if ((K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
+        pair_nq_env >= 2 && q_ne1 >= 2 && n_pick > 0 && n_pick <= 65536 && n_extra <= 8) {
+        if (pair_nq_env >= 4 && q_ne1 >= 4 && 4 * G <= 32) {
+            nq_grp = 4;
+        } else if (2 * G <= 16) {
+            nq_grp = 2;
+        }
+    }
+
+    if (nq_grp > 1) {
+        const int64_t nqc       = (q_ne1 + nq_grp - 1) / nq_grp;
+        const int64_t n_lists   = q_ne3 * nqc;
+        const int32_t cap_grp   = (int32_t) std::min<int64_t>(nq_grp * n_sel, n_kv);
+        if (n_lists * (int64_t) cap_grp <= (16LL << 20)) {
+            ggml_sycl_pool_alloc<int32_t> rows_alloc(ctx.pool(), (size_t) n_lists * (size_t) cap_grp);
+            ggml_sycl_pool_alloc<uint8_t> mask_alloc(ctx.pool(), (size_t) n_lists * (size_t) cap_grp);
+            ggml_sycl_pool_alloc<int32_t> cnt_alloc(ctx.pool(),  (size_t) n_lists);
+
+            int32_t * d_rows  = rows_alloc.get();
+            uint8_t * d_qmask = mask_alloc.get();
+            int32_t * d_cnt   = cnt_alloc.get();
+
+            qsa_build_kv_rows_grouped(stream,
+                                      (const int32_t *) top_k->data,
+                                      score ? (const float *) score->data : nullptr,
+                                      blocks ? (const int32_t *) blocks->data : nullptr,
+                                      extra ? (const int32_t *) extra->data : nullptr,
+                                      d_rows, d_qmask, d_cnt,
+                                      q_ne1, q_ne3, nq_grp, nqc,
+                                      nt, n_kv, n_top, n_pick, n_blk, n_extra, cap_grp,
+                                      sk0, sk1, ss0, ss1, sb0, sb1, se0, se1);
+
+            ggml_sycl_fa_dpas_sparse_args sp;
+            sp.kv_rows       = d_rows;
+            sp.kv_cnt        = d_cnt;
+            sp.kv_qmask      = d_qmask;
+            sp.kv_stride     = cap_grp;
+            sp.ne11_cap      = cap_grp;
+            sp.force_nq      = (int) nq_grp;
+            sp.kv_per_chunk  = true;
+            sp.mask_indirect = false;
+            sp.force_nq1     = false;
+            sp.ignore_mask   = true;
+
+            return ggml_sycl_flash_attn_ext_dpas_sparse(ctx, fa, sp);
+        }
+    }
+
     ggml_sycl_pool_alloc<int32_t> rows_alloc(ctx.pool(), (size_t) n_q_slots * (size_t) cap);
     ggml_sycl_pool_alloc<int32_t> cnt_alloc(ctx.pool(), (size_t) n_q_slots);
 

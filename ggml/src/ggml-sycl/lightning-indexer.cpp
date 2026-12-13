@@ -3,6 +3,13 @@
 
 #include <cstdint>
 
+#if defined(__INTEL_LLVM_COMPILER) && defined(GGML_SYCL_MMVQ_HAS_XMX)
+#include "xmx-compat.hpp"
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#define GGML_SYCL_LI_HAS_XMX 1
+#endif
+
 static inline bool li_is_dead_mask(const float v) {
     const uint32_t bits = sycl::bit_cast<uint32_t>(v);
     return bits == 0xFF800000u || (bits & 0x7FFFFFFFu) > 0x7F800000u;
@@ -335,6 +342,247 @@ static void lightning_indexer_f32_sycl_tiled(
         });
 }
 
+#ifdef GGML_SYCL_LI_HAS_XMX
+// Xe2 XMX ESIMD tiled Lightning Indexer for n_embd == 128 (Q8_0, F16, F32 K).
+// Each WG of 8 ESIMD threads computes a BM=32 K-rows x BN=32 Q-tokens output tile:
+//   - Dead-mask tile pre-check skips masked causal tiles with zero K/Q loads or DPAS.
+//   - Loads BM=32 K rows ONCE into 8 KiB SLM in VNNI B-tile layout, reused across all heads and 32 Q tokens.
+//   - Uses native FP16->FP32 Xe2 XMX DPAS (8 DPAS per head per 8x16 subtile, 10-bit mantissa -> ~1.5e-7 NMSE).
+template <ggml_type K_TYPE, bool USE_CONST_W>
+static void lightning_indexer_xmx_esimd(
+        const char * __restrict__ q, const char * __restrict__ k,
+        const int32_t * __restrict__ k_rows,
+        const char * __restrict__ w, const char * __restrict__ m,
+        float * __restrict__ dst,
+        float const_w,
+        int64_t n_head, int64_t n_batch, int64_t n_stream, int64_t n_kv,
+        int64_t nem3,
+        int64_t nbq1, int64_t nbq2, int64_t nbq3,
+        int64_t nbk2, int64_t nbk3,
+        int64_t nbw1, int64_t nbw3,
+        int64_t nbm1, int64_t nbm3,
+        int64_t nb1, int64_t nb3,
+        bool m_aligned4,
+        queue_ptr stream) {
+    using namespace sycl::ext::intel::esimd;
+    namespace xmx = ggml_sycl_xmx::esimd;
+    using half = sycl::half;
+
+    constexpr int BM = 32; // 2 halves of 16 K rows
+    constexpr int BN = 32; // 4 quarters of 8 Q tokens
+    constexpr int WG = 8;  // tid = iq * 2 + ik (iq in 0..3, ik in 0..1)
+
+    const size_t n_b_tiles  = (size_t) ((n_batch + BN - 1) / BN);
+    const size_t n_kv_tiles = (size_t) ((n_kv    + BM - 1) / BM);
+    const int64_t dst_s1    = nb1 / (int64_t) sizeof(float);
+    const int64_t dst_s3    = nb3 / (int64_t) sizeof(float);
+
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<3>(
+                sycl::range<3>((size_t) n_stream, n_b_tiles, n_kv_tiles * (size_t) WG),
+                sycl::range<3>(1, 1, (size_t) WG)),
+            sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<128> },
+            [=](sycl::nd_item<3> it) [[intel::sycl_explicit_simd]] {
+                // SLM_K:    [2 ik][8 kd][8 p][16 r] uint32_t = 8192 B
+                // SLM_LIVE: [8 tid] uint32_t                 =   32 B
+                constexpr uint32_t SLM_K    = 0u;
+                constexpr uint32_t SLM_LIVE = 8192u;
+                slm_init<8256u>();
+
+                const int64_t i_stream = (int64_t) it.get_group(0);
+                const int64_t b0       = (int64_t) it.get_group(1) * BN;
+                const int64_t kv0      = (int64_t) it.get_group(2) * BM;
+                const int     tid      = (int) it.get_local_id(2);
+                const int     ik       = tid & 1;   // 0..1 -> 16 K rows
+                const int     iq       = tid >> 1;  // 0..3 ->  8 Q tokens
+
+                const int64_t kv_base  = kv0 + (int64_t) ik * 16;
+                const bool    full_kv  = (kv_base + 16 <= n_kv);
+                const char *  m_stream = m + (i_stream % nem3) * nbm3;
+
+                simd<float, 128> m_f32 = -INFINITY;
+                uint32_t my_live = 0u;
+
+                // Step 0: load 8x16 mask tile and check if any entry is live
+#pragma unroll
+                for (int qq = 0; qq < 8; ++qq) {
+                    const int64_t ib = b0 + (int64_t) iq * 8 + qq;
+                    if (ib < n_batch) {
+                        const half * m_row = (const half *) (m_stream + ib * nbm1);
+                        simd<half, 16> mh;
+                        if (full_kv && m_aligned4) {
+                            simd<uint32_t, 8> mu = block_load<uint32_t, 8>((const uint32_t *) (m_row + kv_base));
+                            mh = mu.template bit_cast_view<half>();
+                        } else {
+                            mh = half(-INFINITY);
+                            for (int r = 0; r < 16; ++r) {
+                                if (kv_base + r < n_kv) {
+                                    mh[r] = m_row[kv_base + r];
+                                }
+                            }
+                        }
+                        simd<float, 16> mf = convert<float>(mh);
+                        m_f32.template select<16, 1>(qq * 16) = mf;
+                        simd<uint32_t, 16> bits = mf.template bit_cast_view<uint32_t>();
+                        simd_mask<16> dead = (bits == 0xFF800000u) | ((bits & 0x7FFFFFFFu) > 0x7F800000u);
+                        if (!full_kv) {
+                            for (int r = 0; r < 16; ++r) {
+                                if (kv_base + r >= n_kv) {
+                                    dead[r] = 1;
+                                }
+                            }
+                        }
+                        if ((!dead).any()) {
+                            my_live = 1u;
+                        }
+                    }
+                }
+
+                slm_scatter<uint32_t, 1>(simd<uint32_t, 1>(SLM_LIVE + (uint32_t) tid * 4u), simd<uint32_t, 1>(my_live));
+                barrier();
+                simd<uint32_t, 8> live_all = slm_block_load<uint32_t, 8>(SLM_LIVE);
+                if (reduce<uint32_t>(live_all, std::plus<>{}) == 0u) {
+#pragma unroll
+                    for (int qq = 0; qq < 8; ++qq) {
+                        const int64_t ib = b0 + (int64_t) iq * 8 + qq;
+                        if (ib < n_batch) {
+                            float * dst_row = dst + ib * dst_s1 + i_stream * dst_s3 + kv_base;
+                            simd<float, 16> mf = m_f32.template select<16, 1>(qq * 16);
+                            if (full_kv) {
+                                block_store<float, 16>(dst_row, mf);
+                            } else {
+                                for (int r = 0; r < 16; ++r) {
+                                    if (kv_base + r < n_kv) {
+                                        dst_row[r] = mf[r];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                // Step 1: Load BM=32 K rows x 128 dims into SLM_K in VNNI B-tile layout
+                // Each thread loads 4 K rows: kv_base + iq*4 + {0,1,2,3}
+                simd<uint32_t, 64> u_rows[4];
+#pragma unroll
+                for (int rl = 0; rl < 4; ++rl) {
+                    const int64_t i_kv = kv_base + (int64_t) iq * 4 + rl;
+                    if (i_kv < n_kv) {
+                        const int64_t k_idx  = k_rows ? (int64_t) k_rows[i_kv] : i_kv;
+                        const char *  k_base = k + k_idx * nbk2 + i_stream * nbk3;
+                        if constexpr (K_TYPE == GGML_TYPE_F16) {
+                            u_rows[rl] = block_load<uint32_t, 64>((const uint32_t *) k_base);
+                        } else if constexpr (K_TYPE == GGML_TYPE_F32) {
+                            simd<half, 128> kh;
+                            const float * kf = (const float *) k_base;
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                kh.template select<32, 1>(c * 32) = convert<half>(block_load<float, 32>(kf + c * 32));
+                            }
+                            u_rows[rl] = kh.template bit_cast_view<uint32_t>();
+                        } else if constexpr (K_TYPE == GGML_TYPE_Q8_0) {
+                            const uint32_t * kp = (const uint32_t *) k_base;
+                            simd<uint32_t, 32> w0 = block_load<uint32_t, 32>(kp);
+                            simd<uint32_t, 2>  w1 = block_load<uint32_t, 2>(kp + 32);
+                            simd<uint8_t, 136> raw;
+                            raw.template select<128, 1>(0)  = w0.template bit_cast_view<uint8_t>();
+                            raw.template select<8, 1>(128)  = w1.template bit_cast_view<uint8_t>();
+                            simd<half, 128> kh;
+#pragma unroll
+                            for (int blk = 0; blk < 4; ++blk) {
+                                const int off = blk * 34;
+                                const uint16_t db = (uint16_t) raw[off] | ((uint16_t) raw[off + 1] << 8);
+                                const float df = (float) sycl::bit_cast<half>(db);
+                                simd<int8_t, 32> qs = raw.template select<32, 1>(off + 2).template bit_cast_view<int8_t>();
+                                kh.template select<32, 1>(blk * 32) = convert<half>(convert<float>(qs) * df);
+                            }
+                            u_rows[rl] = kh.template bit_cast_view<uint32_t>();
+                        }
+                    } else {
+                        u_rows[rl] = 0u;
+                    }
+                }
+
+#pragma unroll
+                for (int kd = 0; kd < 8; ++kd) {
+#pragma unroll
+                    for (int p = 0; p < 8; ++p) {
+                        const int idx = kd * 8 + p;
+                        simd<uint32_t, 4> col4;
+                        col4[0] = u_rows[0][idx];
+                        col4[1] = u_rows[1][idx];
+                        col4[2] = u_rows[2][idx];
+                        col4[3] = u_rows[3][idx];
+                        const uint32_t slm_off = SLM_K + (uint32_t) (((ik * 8 + kd) * 8 + p) * 64 + iq * 16);
+                        slm_block_store<uint32_t, 4>(slm_off, col4);
+                    }
+                }
+                barrier();
+
+                // Step 2: Accumulate scores over all heads via Xe2 XMX DPAS
+                simd<float, 128> score = 0.0f;
+                if (my_live != 0u) {
+                    const char * q_stream = q + i_stream * nbq3;
+                    const char * w_stream = USE_CONST_W ? nullptr : (w + i_stream * nbw3);
+                    int64_t q_ib[8];
+#pragma unroll
+                    for (int qq = 0; qq < 8; ++qq) {
+                        const int64_t ib = b0 + (int64_t) iq * 8 + qq;
+                        q_ib[qq] = (ib < n_batch) ? ib : (n_batch - 1);
+                    }
+
+                    for (int64_t h = 0; h < n_head; ++h) {
+                        const int64_t h_off = h * nbq1;
+                        simd<float, 128> dot = 0.0f;
+#pragma unroll
+                        for (int kd = 0; kd < 8; ++kd) {
+                            simd<half, 128> A;
+#pragma unroll
+                            for (int qq = 0; qq < 8; ++qq) {
+                                const float * qp = (const float *) (q_stream + q_ib[qq] * nbq2 + h_off) + kd * 16;
+                                A.template select<16, 1>(qq * 16) = convert<half>(block_load<float, 16>(qp));
+                            }
+                            simd<half, 256> B = slm_block_load<half, 256>(SLM_K + (uint32_t) ((ik * 8 + kd) * 512));
+                            dot = xmx::dpas<8, 8, float, float>(dot, B, A);
+                        }
+                        dot.merge(0.0f, dot < 0.0f);
+#pragma unroll
+                        for (int qq = 0; qq < 8; ++qq) {
+                            const float wh = USE_CONST_W ? const_w : ((const float *) (w_stream + q_ib[qq] * nbw1))[h];
+                            score.template select<16, 1>(qq * 16) += dot.template select<16, 1>(qq * 16) * wh;
+                        }
+                    }
+                }
+
+                // Step 3: Masked writeback to dst
+#pragma unroll
+                for (int qq = 0; qq < 8; ++qq) {
+                    const int64_t ib = b0 + (int64_t) iq * 8 + qq;
+                    if (ib < n_batch) {
+                        simd<float, 16> mf   = m_f32.template select<16, 1>(qq * 16);
+                        simd<uint32_t, 16> bits = mf.template bit_cast_view<uint32_t>();
+                        simd_mask<16> dead = (bits == 0xFF800000u) | ((bits & 0x7FFFFFFFu) > 0x7F800000u);
+                        simd<float, 16> out  = score.template select<16, 1>(qq * 16) + mf;
+                        out.merge(mf, dead);
+                        float * dst_row = dst + ib * dst_s1 + i_stream * dst_s3 + kv_base;
+                        if (full_kv) {
+                            block_store<float, 16>(dst_row, out);
+                        } else {
+                            for (int r = 0; r < 16; ++r) {
+                                if (kv_base + r < n_kv) {
+                                    dst_row[r] = out[r];
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+#endif // GGML_SYCL_LI_HAS_XMX
+
 void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
                                     bool use_const_w, float const_w,
                                     const ggml_tensor * k_override,
@@ -393,6 +641,23 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
         auto dispatch_w = [&](auto const_w_tag) {
             constexpr bool CW = decltype(const_w_tag)::value;
             const float cw = CW ? const_w : 0.0f;
+#ifdef GGML_SYCL_LI_HAS_XMX
+            static const int li_xmx           = ggml_sycl_get_env("GGML_SYCL_LI_XMX", 1);
+            static const int li_xmx_min_batch = ggml_sycl_get_env("GGML_SYCL_LI_XMX_MIN_BATCH", 16);
+            if constexpr (KT == GGML_TYPE_Q8_0 || KT == GGML_TYPE_F16 || KT == GGML_TYPE_F32) {
+                const bool k_aligned4 = ((((uintptr_t) k->data) & 3) == 0) && ((nbk2 & 3) == 0) && ((nbk3 & 3) == 0);
+                const bool m_aligned4 = ((((uintptr_t) m->data) & 3) == 0) && ((nbm1 & 3) == 0) && ((nbm3 & 3) == 0);
+                if (li_xmx && g_ggml_sycl_enable_esimd && g_ggml_sycl_enable_xmx_esimd &&
+                    ggml_sycl_xmx_enabled(ctx.device) &&
+                    n_embd == 128 && n_batch >= li_xmx_min_batch && q_aligned16 && k_aligned4) {
+                    lightning_indexer_xmx_esimd<KT, CW>(
+                        (const char *) q->data, (const char *) k->data, krp, wp, (const char *) m->data, (float *) dst->data,
+                        cw, n_head, n_batch, n_stream, n_kv, nem3,
+                        nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, m_aligned4, ctx.stream());
+                    return;
+                }
+            }
+#endif
             if (li_multibatch && n_batch >= 5) {
                 lightning_indexer_f32_sycl_tiled<KT, CW, 8>(
                     (const char *) q->data, (const char *) k->data, krp, wp, (const char *) m->data, (float *) dst->data,

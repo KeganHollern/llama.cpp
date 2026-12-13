@@ -239,6 +239,7 @@ struct fa_dpas_params {
     const float *   sinks;         // per query head softmax sink logit, or null
     const int32_t * kv_rows;       // per-slice or per-q-chunk K/V row list, or null
     const int32_t * kv_cnt;        // optional per-q-chunk active row count, or null
+    const uint8_t * kv_qmask;      // optional per-q-chunk query bitmask (bit q = row active for query q in chunk)
     int             kv_stride;     // stride in int32 elements between row lists
     bool            kv_per_chunk;  // true: index kv_rows/kv_cnt by seq * nqc + chunk_idx
     bool            mask_indirect; // true: mask is in original K->ne[1] coords, read mrow[..., jr]
@@ -353,6 +354,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 const int chunk_idx     = it.get_group(0) % p.nqc;
                 const int list_idx      = p.kv_per_chunk ? (seq * p.nqc + chunk_idx) : seq;
                 const int32_t * rows    = p.kv_rows ? p.kv_rows + (int64_t) list_idx * p.kv_stride : nullptr;
+                const uint8_t * qmask   = p.kv_qmask ? p.kv_qmask + (int64_t) list_idx * p.kv_stride : nullptr;
                 const int actual_n_kv   = p.kv_cnt ? sycl::min(p.kv_cnt[list_idx], p.ne11) : p.ne11;
                 const int ntiles_dyn    = (actual_n_kv + TK - 1) / TK;
                 const int chunk_dyn     = p.kv_cnt ? (ntiles_dyn > 0 ? ((ntiles_dyn + p.nsplit - 1) / p.nsplit) * TK : TK) : p.chunk;
@@ -526,8 +528,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         const int  kg = job % KG;
                         const int  ch = job / KG;
                         const int  j  = t0 + kg * 16 + lane;
-                        const int  jr = rows ? (j < k_end ? rows[j] : -1) : (j < k_end ? j : -1);
-                        const bool jv = jr >= 0;
+                        const int     jr = rows ? (j < k_end ? rows[j] : -1) : (j < k_end ? j : -1);
+                        const bool    jv = jr >= 0;
+                        const uint8_t qm = (qmask && jv) ? qmask[j] : 0xFFu;
                         const char *     kb = Kh + (int64_t) (jv ? jr : (rows ? 0 : k_begin)) * p.nb11;
                         const int        kp = (ST || !ODD) ? 0 : (int) (((uintptr_t) kb >> 1) & 1); // row starts 2 bytes into a dword
                         const uint32_t * kr = (const uint32_t *) (kb - 2 * kp);
@@ -573,7 +576,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                                     const int r = t * 8 + m;
                                     const int c = c0 + r / G;
                                     if (r < R) {
-                                        const bool  ok = jv && c < p.ne01;
+                                        const bool  ok = jv && c < p.ne01 && (((qm >> (r / G)) & 1u) != 0u);
                                         const int   mj = p.mask_indirect ? jr : j;
                                         const float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + mj]) : 0.0f;
                                         sS[r * TK + kg * 16 + lane] = ok ? s[tt][m] + mv : -INFINITY;
@@ -728,13 +731,14 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
     p.sinks         = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
     p.kv_rows       = sp ? sp->kv_rows : (kv_rows ? (const int32_t *) kv_rows->data : nullptr);
     p.kv_cnt        = sp ? sp->kv_cnt : nullptr;
+    p.kv_qmask      = sp ? sp->kv_qmask : nullptr;
     p.kv_stride     = sp ? sp->kv_stride : (kv_rows ? (int) kv_rows->ne[0] : 0);
     p.kv_per_chunk  = sp ? sp->kv_per_chunk : false;
     p.mask_indirect = sp ? sp->mask_indirect : false;
     p.dst           = (float *) dst->data;
     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
     p.G    = Q->ne[2] / K->ne[2];
-    p.nq   = (sp && sp->force_nq1) ? 1 : std::max(1, std::min(ne01, 16 * NR16 / p.G));
+    p.nq   = (sp && sp->force_nq > 0) ? sp->force_nq : ((sp && sp->force_nq1) ? 1 : std::max(1, std::min(ne01, 16 * NR16 / p.G)));
     p.nqc  = (ne01 + p.nq - 1) / p.nq;
     p.ne01 = ne01;
     p.ne02 = Q->ne[2];
@@ -825,12 +829,13 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
     }
 
     const int  nrows  = ne01 * G;
-    const bool rows16 = (sp && sp->force_nq1) ? (G <= 16) : (nrows <= 16);
+    const int  sp_nq  = (sp && sp->force_nq > 0) ? sp->force_nq : ((sp && sp->force_nq1) ? 1 : 0);
+    const bool rows16 = (sp_nq > 0) ? (sp_nq * G <= 16) : (nrows <= 16);
 
     // Single query-chunk launches (nrows <= 32) at D=256 stream K/V once from DRAM:
     // 16-byte coalesced SLM staging (ST=1) keeps all 16 sub-groups busy (KG=8 for NR16=1, KG=4 TC=1 for NR16=2).
     // Single/small query-chunk launches (decode & speculative verify, nrows <= 128) at D=256 use 16-byte coalesced SLM staging (ST=1).
-    if (D == 256 && aligned16 && (nrows <= 128 || (sp && sp->force_nq1))) {
+    if (D == 256 && aligned16 && (nrows <= 128 || sp_nq > 0)) {
         if (rows16) {
             fattn_dpas_case<256, 1, 8, 1, 1, Q8>(ctx, dst, sp);
         } else {
