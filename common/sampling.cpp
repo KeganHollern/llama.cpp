@@ -450,6 +450,199 @@ struct common_sampler * common_sampler_init(
     return result;
 }
 
+static bool common_sampler_chain_params_equal(const common_params_sampling & a, const common_params_sampling & b) {
+    if (a.seed               != b.seed ||
+        a.n_probs            != b.n_probs ||
+        a.min_keep           != b.min_keep ||
+        a.top_k              != b.top_k ||
+        a.top_p              != b.top_p ||
+        a.min_p              != b.min_p ||
+        a.xtc_probability    != b.xtc_probability ||
+        a.xtc_threshold      != b.xtc_threshold ||
+        a.typ_p              != b.typ_p ||
+        a.temp               != b.temp ||
+        a.dynatemp_range     != b.dynatemp_range ||
+        a.dynatemp_exponent  != b.dynatemp_exponent ||
+        a.penalty_last_n     != b.penalty_last_n ||
+        a.penalty_repeat     != b.penalty_repeat ||
+        a.penalty_freq       != b.penalty_freq ||
+        a.penalty_present    != b.penalty_present ||
+        a.dry_multiplier     != b.dry_multiplier ||
+        a.dry_base           != b.dry_base ||
+        a.dry_allowed_length != b.dry_allowed_length ||
+        a.dry_penalty_last_n != b.dry_penalty_last_n ||
+        a.adaptive_target    != b.adaptive_target ||
+        a.adaptive_decay     != b.adaptive_decay ||
+        a.mirostat           != b.mirostat ||
+        a.top_n_sigma        != b.top_n_sigma ||
+        a.mirostat_tau       != b.mirostat_tau ||
+        a.mirostat_eta       != b.mirostat_eta ||
+        a.ignore_eos         != b.ignore_eos ||
+        a.no_perf            != b.no_perf ||
+        a.samplers           != b.samplers ||
+        a.dry_sequence_breakers != b.dry_sequence_breakers ||
+        a.logit_bias.size()  != b.logit_bias.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.logit_bias.size(); ++i) {
+        if (a.logit_bias[i].token != b.logit_bias[i].token ||
+            a.logit_bias[i].bias  != b.logit_bias[i].bias) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool common_sampler_reinit(
+        struct common_sampler * gsmpl,
+        const struct llama_model * model,
+        struct common_params_sampling & params) {
+    if (!gsmpl || !gsmpl->chain || !common_sampler_chain_params_equal(gsmpl->params, params)) {
+        return false;
+    }
+
+    if (!std::isfinite(params.penalty_repeat) ||
+        params.penalty_repeat <= 0.0f ||
+        !std::isfinite(1.0f/params.penalty_repeat)) {
+        throw std::invalid_argument("penalty_repeat must be finite and greater than 0");
+    }
+    if (!std::isfinite(params.penalty_freq)) {
+        throw std::invalid_argument("penalty_freq must be finite");
+    }
+    if (!std::isfinite(params.penalty_present)) {
+        throw std::invalid_argument("penalty_present must be finite");
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const std::string & grammar_str = common_grammar_value(params.grammar);
+    if (!grammar_str.empty()) {
+        for (const auto & b : params.logit_bias) {
+            if (b.bias == -INFINITY && llama_vocab_is_eog(vocab, b.token)) {
+                throw std::invalid_argument("EOG tokens cannot be banned when a grammar is set");
+            }
+        }
+    }
+
+    // Build auxiliary grammar & reasoning-budget samplers into locals first for strong exception safety.
+    llama_sampler * new_grmr    = nullptr;
+    llama_sampler * new_rbudget = nullptr;
+    try {
+        if (grammar_str.compare(0, 11, "%llguidance") == 0) {
+#ifdef LLAMA_USE_LLGUIDANCE
+            new_grmr = llama_sampler_init_llg(vocab, "lark", grammar_str.c_str());
+#else
+            throw std::runtime_error("failed to parse grammar: llguidance is not enabled");
+#endif
+        } else if (!grammar_str.empty()) {
+            std::vector<std::string> trigger_patterns;
+            std::vector<llama_token> trigger_tokens;
+            for (const auto & trigger : params.grammar_triggers) {
+                switch (trigger.type) {
+                    case COMMON_GRAMMAR_TRIGGER_TYPE_WORD:
+                        trigger_patterns.push_back(regex_escape(trigger.value));
+                        break;
+                    case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN:
+                        trigger_patterns.push_back(trigger.value);
+                        break;
+                    case COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL: {
+                        const auto & pattern = trigger.value;
+                        std::string anchored = "^$";
+                        if (!pattern.empty()) {
+                            anchored = (pattern.front() != '^' ? "^" : "") + pattern + (pattern.back() != '$' ? "$" : "");
+                        }
+                        trigger_patterns.push_back(anchored);
+                        break;
+                    }
+                    case COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN:
+                        trigger_tokens.push_back(trigger.token);
+                        break;
+                    default:
+                        throw std::runtime_error("unknown grammar trigger type: " + std::to_string(trigger.type));
+                }
+            }
+            std::vector<const char *> trigger_patterns_c;
+            trigger_patterns_c.reserve(trigger_patterns.size());
+            for (const auto & regex : trigger_patterns) {
+                trigger_patterns_c.push_back(regex.c_str());
+            }
+            if (params.grammar_lazy) {
+                new_grmr = llama_sampler_init_grammar_lazy_patterns(vocab, grammar_str.c_str(), "root",
+                        trigger_patterns_c.data(), trigger_patterns_c.size(),
+                        trigger_tokens.data(), trigger_tokens.size());
+            } else {
+                new_grmr = llama_sampler_init_grammar(vocab, grammar_str.c_str(), "root");
+            }
+        }
+        if (!new_grmr && !grammar_str.empty()) {
+            throw std::runtime_error("failed to parse grammar");
+        }
+
+        std::vector<llama_token> prefill_tokens;
+        if (!params.generation_prompt.empty()) {
+            GGML_ASSERT(vocab != nullptr);
+            auto tokens = common_tokenize(vocab, params.generation_prompt, false, true);
+            for (size_t i = 0; i < tokens.size(); i++) {
+                std::string piece = common_token_to_piece(vocab, tokens[i], true);
+                if (i == 0 && std::isspace(piece[0]) && !std::isspace(params.generation_prompt[0])) {
+                    continue;
+                }
+                prefill_tokens.push_back(tokens[i]);
+            }
+        }
+
+        if (new_grmr && !params.grammar_lazy && common_grammar_needs_prefill(params.grammar)) {
+            for (const auto & token : prefill_tokens) {
+                llama_sampler_accept(new_grmr, token);
+            }
+        }
+
+        if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() &&
+            (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+            new_rbudget = common_reasoning_budget_init(
+                vocab,
+                {params.reasoning_budget_start},
+                params.reasoning_budget_end,
+                params.reasoning_budget_forced,
+                params.reasoning_budget_tokens < 0 ? INT_MAX : params.reasoning_budget_tokens);
+            for (const auto & token : prefill_tokens) {
+                llama_sampler_accept(new_rbudget, token);
+            }
+        }
+    } catch (...) {
+        llama_sampler_free(new_grmr);
+        llama_sampler_free(new_rbudget);
+        throw;
+    }
+
+    if (new_grmr && params.backend_sampling && !llama_sampler_grammar_is_unconstrained(new_grmr)) {
+        params.backend_sampling = false;
+    }
+    if (new_rbudget && params.backend_sampling) {
+        params.backend_sampling = false;
+    }
+
+    llama_sampler_free(gsmpl->grmr);
+    llama_sampler_free(gsmpl->rbudget);
+    gsmpl->grmr    = new_grmr;
+    gsmpl->rbudget = new_rbudget;
+
+    llama_sampler_reset(gsmpl->chain);
+    llama_perf_sampler_reset(gsmpl->chain);
+
+    const size_t cap = std::max(32, params.n_prev);
+    if (gsmpl->prev.capacity != cap) {
+        gsmpl->prev = ring_buffer<llama_token>(cap);
+    } else {
+        gsmpl->prev.clear();
+    }
+    gsmpl->cur.clear();
+    gsmpl->cur_p      = {};
+    gsmpl->t_total_us = 0;
+    gsmpl->rng.seed(llama_sampler_get_seed(gsmpl->chain) ^ 0x9e3779b9u);
+    gsmpl->params     = params;
+
+    return true;
+}
+
 void common_sampler_free(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;

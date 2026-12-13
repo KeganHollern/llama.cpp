@@ -1580,6 +1580,7 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
         auto & sampler = samplers[seq_id];
 
         if (sampler->iface->backend_set_input) {
+            llama_sampler_backend_bind(sampler, graph_key);
             sampler->iface->backend_set_input(sampler);
         }
     }
@@ -1591,7 +1592,8 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
     }
 
     for (const auto & [seq_id, sampler] : params.samplers) {
-        if (samplers[seq_id] != sampler) {
+        auto it = samplers.find(seq_id);
+        if (it == samplers.end() || it->second != sampler) {
             return false;
         }
     }
@@ -4770,7 +4772,7 @@ void llm_graph_context::build_sampling() const {
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
 
-    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
+    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers, res);
     res->add_input(std::move(inp_sampling));
 
     std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
@@ -4793,6 +4795,7 @@ void llm_graph_context::build_sampling() const {
     ggml_tensor * logits_t = res->t_logits->ne[1] > 0 ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
 
     for (const auto & entry : samplers) {
+        llama_sampler_backend_bind(entry.second, res);
         if (entry.second->iface->backend_reset) {
             entry.second->iface->backend_reset(entry.second);
         }

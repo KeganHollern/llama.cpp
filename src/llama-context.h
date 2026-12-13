@@ -319,6 +319,7 @@ public:
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+    bool set_sampler_active(llama_seq_id seq_id, bool active);
 
 private:
     llm_graph_result * get_gf_res_prev();
@@ -327,7 +328,8 @@ private:
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                                    bool   include_all_samplers = false) const;
 
     llm_graph_cb graph_get_cb() const;
 
@@ -404,8 +406,10 @@ private:
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 
     struct sampling_info {
-        // !samplers.empty() to check if any samplers are active
+        // !samplers.empty() to check if any samplers are registered
         std::map<llama_seq_id, llama_sampler *> samplers;
+        // sequences whose registered backend sampler is temporarily paused (e.g. active lazy grammar)
+        std::unordered_set<llama_seq_id> paused;
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};

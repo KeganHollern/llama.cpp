@@ -41,6 +41,13 @@ struct common_sampler * common_sampler_init(
         const struct llama_model * model,
         struct common_params_sampling & params);
 
+// Reinitialize an existing common_sampler in place while preserving its llama_sampler* chain pointer
+// when all chain-affecting parameters match. Returns false (leaving gsmpl unchanged) if the chain must be rebuilt.
+bool common_sampler_reinit(
+        struct common_sampler * gsmpl,
+        const struct llama_model * model,
+        struct common_params_sampling & params);
+
 void common_sampler_free(struct common_sampler * gsmpl);
 
 // if is_generated is true, the token is accepted by the sampling chain, the reasoning budget sampler, and the grammar sampler

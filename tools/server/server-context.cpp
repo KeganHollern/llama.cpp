@@ -428,8 +428,9 @@ struct server_slot {
     json json_schema;
 
     common_sampler_ptr smpl;
-    bool backend_sampling_eligible = false;
-    bool backend_sampling_attached = false;
+    bool backend_sampling_eligible   = false;
+    bool backend_sampling_attached   = false;
+    bool backend_sampling_registered = false;
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
@@ -496,7 +497,8 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        // Keep slot.smpl and its registered backend sampler chain alive across idle periods
+        // so sequential turns with matching chain params reuse cached GPU graphs with zero reallocs.
         backend_sampling_eligible = false;
         backend_sampling_attached = false;
 
@@ -1218,6 +1220,16 @@ private:
                 }
             }
             prompt_cache->flush_to_disk(20000);
+        }
+
+        for (auto & slot : slots) {
+            if (slot.backend_sampling_registered && ctx_tgt) {
+                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+            }
+            slot.backend_sampling_registered = false;
+            slot.backend_sampling_attached   = false;
+            slot.backend_sampling_eligible   = false;
+            slot.smpl.reset();
         }
 
         spec.reset();
@@ -2278,10 +2290,21 @@ private:
             }
         }
 
-        // initialize samplers
+        // initialize samplers (reusing the slot's backend sampler chain in place when chain params match)
         if (task.need_sampling()) {
+            bool reused_smpl = false;
             try {
-                slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                if (slot.smpl) {
+                    reused_smpl = common_sampler_reinit(slot.smpl.get(), model_tgt, task.params.sampling);
+                }
+                if (!reused_smpl) {
+                    if (slot.backend_sampling_registered) {
+                        llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                        slot.backend_sampling_registered = false;
+                        slot.backend_sampling_attached   = false;
+                    }
+                    slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                }
             } catch (std::exception & e) {
                 std::string err_msg = std::string("Failed to initialize samplers: ") + e.what();
                 send_error(task, err_msg, ERROR_TYPE_INVALID_REQUEST);
@@ -2303,19 +2326,30 @@ private:
             slot.backend_sampling_eligible = use_backend_sampling;
             const bool attach_now = use_backend_sampling && !common_sampler_grammar_active(slot.smpl.get());
 
-            // TODO: tmp until backend sampling is fully implemented
             if (attach_now) {
-                const bool attached = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
-                slot.backend_sampling_attached = attached;
-                if (!attached) {
-                    slot.backend_sampling_eligible = false;
+                if (reused_smpl && slot.backend_sampling_registered) {
+                    llama_set_sampler_active(ctx_tgt, slot.id, true);
+                    slot.backend_sampling_attached = true;
+                } else {
+                    const bool attached = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                    slot.backend_sampling_registered = attached;
+                    slot.backend_sampling_attached   = attached;
+                    if (!attached) {
+                        slot.backend_sampling_eligible = false;
+                    }
                 }
+            } else if (reused_smpl && slot.backend_sampling_registered) {
+                llama_set_sampler_active(ctx_tgt, slot.id, false);
+                slot.backend_sampling_attached = false;
             } else {
-                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                if (slot.backend_sampling_registered) {
+                    llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                    slot.backend_sampling_registered = false;
+                }
                 slot.backend_sampling_attached = false;
             }
 
-            SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
+            SLT_TRC(slot, "sampler chain: %s%s\n", common_sampler_print(slot.smpl.get()).c_str(), reused_smpl ? " (reused)" : "");
             SLT_TRC(slot, "sampler params: \n%s\n", task.params.sampling.print().c_str());
 
             if (spec && !common_speculative_get_synth_probs(spec.get()).empty()) {
@@ -2325,6 +2359,12 @@ private:
                 slot.spec_synth_rng.seed(seed);
             }
         } else {
+            if (slot.backend_sampling_registered) {
+                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                slot.backend_sampling_registered = false;
+            }
+            slot.backend_sampling_attached = false;
+            slot.backend_sampling_eligible = false;
             slot.smpl.reset();
         }
 
@@ -4111,10 +4151,16 @@ private:
                         common_sampler_grammar_would_trigger(slot.smpl.get(), slot.spec_draft);
                     const bool want_backend = !active_grmr && !draft_triggers;
                     if (want_backend != slot.backend_sampling_attached) {
-                        const bool attached = llama_set_sampler(ctx_tgt, slot.id, want_backend ? common_sampler_get(slot.smpl.get()) : nullptr);
-                        slot.backend_sampling_attached = want_backend && attached;
-                        if (want_backend && !attached) {
-                            slot.backend_sampling_eligible = false;
+                        if (slot.backend_sampling_registered) {
+                            llama_set_sampler_active(ctx_tgt, slot.id, want_backend);
+                            slot.backend_sampling_attached = want_backend;
+                        } else if (want_backend) {
+                            const bool attached = llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                            slot.backend_sampling_registered = attached;
+                            slot.backend_sampling_attached   = attached;
+                            if (!attached) {
+                                slot.backend_sampling_eligible = false;
+                            }
                         }
                     }
                 }
