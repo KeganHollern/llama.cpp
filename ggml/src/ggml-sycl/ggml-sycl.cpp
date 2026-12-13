@@ -115,6 +115,9 @@ int g_ggml_sycl_fa_onednn = 1;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
 int g_ggml_sycl_enable_mkl_fa = 1;
 int g_ggml_sycl_fa_dpas = 1;
+int g_ggml_sycl_lightning_indexer = 1;
+int g_ggml_sycl_lightning_indexer_xmx_types = GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT;
+int g_ggml_sycl_lightning_indexer_xmx_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
 int g_ggml_sycl_memtrace = 0;
 int g_ggml_sycl_memtrace_step = 64;
 int g_ggml_sycl_enable_vmm = 1;
@@ -464,6 +467,9 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_fa_onednn_max_kv = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_MAX_KV", 0);
         g_ggml_sycl_enable_mkl_fa = ggml_sycl_get_env("GGML_SYCL_ENABLE_MKL_FA", 1);
         g_ggml_sycl_fa_dpas = ggml_sycl_get_env("GGML_SYCL_FA_DPAS", 1);
+        g_ggml_sycl_lightning_indexer = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER", 1);
+        g_ggml_sycl_lightning_indexer_xmx_types = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES", GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT);
+        g_ggml_sycl_lightning_indexer_xmx_shapes = ggml_sycl_get_env("GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES", GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT);
         g_ggml_sycl_memtrace = ggml_sycl_get_env("GGML_SYCL_MEMTRACE", 0);
         g_ggml_sycl_memtrace_step = ggml_sycl_get_env("GGML_SYCL_MEMTRACE_STEP", 64);
         g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
@@ -601,6 +607,9 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_FA_ONEDNN_MAX_KV: %d\n", g_ggml_sycl_fa_onednn_max_kv);
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_MKL_FA: %d\n", g_ggml_sycl_enable_mkl_fa);
         GGML_LOG_INFO("  GGML_SYCL_FA_DPAS: %d\n", g_ggml_sycl_fa_dpas);
+        GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER: %d\n", g_ggml_sycl_lightning_indexer);
+        GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES: %d\n", g_ggml_sycl_lightning_indexer_xmx_types);
+        GGML_LOG_INFO("  GGML_SYCL_LIGHTNING_INDEXER_XMX_SHAPES: %d\n", g_ggml_sycl_lightning_indexer_xmx_shapes);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE: %d\n", g_ggml_sycl_memtrace);
         GGML_LOG_INFO("  GGML_SYCL_MEMTRACE_STEP: %d\n", g_ggml_sycl_memtrace_step);
 #ifdef SYCL_FLASH_ATTN
@@ -13872,6 +13881,43 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
     auto * ctx1 = (ggml_backend_sycl_context *) comm_ctx->backends[1]->context;
     queue_ptr q0 = ctx0->stream();
     queue_ptr q1 = ctx1->stream();
+
+    // Respect GGML_TENSOR_FLAG_COMPUTE: an inactive rank contributes 0 and its buffer must not be read.
+    const bool active0 = (tensors[0]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    const bool active1 = (tensors[1]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+    if (!active0 || !active1) {
+        if (!active0 && !active1) {
+            q0->memset(tensors[0]->data, 0, nbytes);
+            q1->memset(tensors[1]->data, 0, nbytes);
+            return true;
+        }
+        queue_ptr q_src = active0 ? q0 : q1;
+        queue_ptr q_dst = active0 ? q1 : q0;
+        const void * src_data = active0 ? tensors[0]->data : tensors[1]->data;
+        void *       dst_data = active0 ? tensors[1]->data : tensors[0]->data;
+        q_src->wait();
+        q_dst->wait();
+        comm_ctx->prev_h2d_valid[0] = false;
+        comm_ctx->prev_h2d_valid[1] = false;
+        comm_ctx->last_path = 0;
+        if (comm_ctx->p2p_enabled && nelem <= comm_ctx->p2p_max_nelem) {
+            q_src->memcpy(dst_data, src_data, nbytes).wait();
+        } else {
+            if (comm_ctx->host_bytes < nbytes) {
+                comm_ctx->free_host();
+                const int n_slots = comm_ctx->async_host ? 2 : 1;
+                for (int sl = 0; sl < n_slots; ++sl) {
+                    comm_ctx->host_out[sl][0] = sycl::malloc_host<uint8_t>(nbytes, q0->get_context());
+                    comm_ctx->host_out[sl][1] = sycl::malloc_host<uint8_t>(nbytes, q1->get_context());
+                }
+                comm_ctx->host_bytes = nbytes;
+            }
+            uint8_t * hbuf = comm_ctx->host_out[0][active0 ? 0 : 1];
+            q_src->memcpy(hbuf, src_data, nbytes).wait();
+            q_dst->memcpy(dst_data, hbuf, nbytes).wait();
+        }
+        return true;
+    }
 
     // Direct P2P unidirectional fused kernel path for latency-bound decode/verify tensors.
     // q1 signals ready -> q0 reads both tensors, adds, writes both -> q1 waits on q0 kernel.
