@@ -449,6 +449,10 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    bool     sched_reserved_with_sampler  = false;
+    uint32_t sched_reserved_sampler_nodes = 0;
+    size_t   sched_reserved_sampler_count = 0;
+    size_t   sched_reserved_max_nodes     = 0;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
@@ -505,6 +509,7 @@ private:
     llm_graph_result * gf_res_prev_active = nullptr;
 
     void reset_gf_cache();
+    void evict_gf_cache_for_sampler(const llama_sampler * sampler);
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

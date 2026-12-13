@@ -174,7 +174,9 @@ struct server_prompt_cache {
     bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new) const;
 
     // restore the result of find_better (from RAM or Tier-3 disk) into the slot `id_slot`
-    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot);
+    // when evict_on_tgt_fail is true, a target-state restore failure on a Tier-3 disk entry
+    // treats the file as incompatible/corrupt, removes it from disk/index, and falls through to RAM.
+    bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool evict_on_tgt_fail = false);
 
     void update();
 

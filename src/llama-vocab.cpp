@@ -4,6 +4,7 @@
 #include "gguf.h"
 #include "llama-impl.h"
 #include "llama-model-loader.h"
+#include "llama-grammar.h"
 
 #include "unicode.h"
 
@@ -19,6 +20,7 @@
 #include <forward_list>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <set>
 #include <string_view>
@@ -2106,6 +2108,9 @@ struct fragment_buffer_variant {
 
 struct llama_vocab::impl {
     uint32_t n_token_types = 0; // for BERT-style token types
+
+    mutable std::once_flag         utf8_cache_once;
+    mutable llama_vocab_utf8_cache utf8_cache;
 
     std::string tokenizer_model;
     std::string tokenizer_pre;
@@ -4688,6 +4693,39 @@ std::vector<llama_token> llama_vocab::tokenize(
 
 const std::string & llama_vocab::token_to_piece(llama_token token) const {
     return pimpl->token_to_piece(token);
+}
+
+const llama_vocab_utf8_cache & llama_vocab::get_utf8_cache() const {
+    std::call_once(pimpl->utf8_cache_once, [this]() {
+        const uint32_t n = n_tokens();
+        auto & c = pimpl->utf8_cache;
+        c.cp_offsets.resize(n, 0);
+        c.partial_val.resize(n, 0);
+        c.partial_rem.resize(n, 0);
+        c.flags.resize(n, 0);
+        c.cp_data.reserve((size_t) n * 6);
+        for (uint32_t id = 0; id < n; ++id) {
+            const std::string & piece = pimpl->token_to_piece((llama_token) id);
+            uint8_t fl = 0;
+            if (is_eog((llama_token) id)) {
+                fl |= 1u;
+            }
+            if (piece.empty() || piece[0] == 0) {
+                fl |= 2u;
+            }
+            c.flags[id] = fl;
+            c.cp_offsets[id] = (uint32_t) c.cp_data.size();
+            if ((fl & 3u) == 0) {
+                auto decoded = llama_grammar_decode_utf8(piece, { 0, 0 });
+                c.cp_data.insert(c.cp_data.end(), decoded.first.begin(), decoded.first.end());
+                c.partial_val[id] = decoded.second.value;
+                c.partial_rem[id] = decoded.second.n_remain;
+            } else {
+                c.cp_data.push_back(0);
+            }
+        }
+    });
+    return pimpl->utf8_cache;
 }
 
 int32_t llama_vocab::token_to_piece(llama_token token, char * buf, int32_t length, int32_t lstrip, bool special) const {

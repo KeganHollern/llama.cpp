@@ -842,6 +842,20 @@ void llama_context::sched_reserve() {
 
     const size_t max_nodes = this->graph_max_nodes();
 
+    {
+        uint32_t cur_snodes = 0;
+        for (const auto & [sid, s] : sampling.samplers) {
+            GGML_UNUSED(sid);
+            cur_snodes += llama_sampler_backend_n_nodes(s);
+        }
+        if (!sampling.samplers.empty()) {
+            sched_reserved_with_sampler = true;
+        }
+        sched_reserved_sampler_nodes = std::max(sched_reserved_sampler_nodes, cur_snodes);
+        sched_reserved_sampler_count = std::max(sched_reserved_sampler_count, sampling.samplers.size());
+        sched_reserved_max_nodes     = std::max(sched_reserved_max_nodes, max_nodes);
+    }
+
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
@@ -1836,9 +1850,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     auto detach_seq = [&]() {
         auto it = sampling.samplers.find(seq_id);
         if (it != sampling.samplers.end()) {
-            llama_sampler_chain_set_backend_active(it->second, false);
+            llama_sampler * old = it->second;
+            llama_sampler_chain_set_backend_active(old, false);
             sampling.samplers.erase(it);
-            sched_need_reserve = true;
+            evict_gf_cache_for_sampler(old);
+            // Removing a backend sampler strictly reduces graph nodes and compute memory;
+            // keep the existing scheduler and cached non-sampler graphs hot.
         }
     };
 
@@ -1914,7 +1931,9 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && can_offload) {
         auto it = sampling.samplers.find(seq_id);
         if (it != sampling.samplers.end() && it->second != sampler) {
-            llama_sampler_chain_set_backend_active(it->second, false);
+            llama_sampler * old = it->second;
+            llama_sampler_chain_set_backend_active(old, false);
+            evict_gf_cache_for_sampler(old);
         }
 
         auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
@@ -1924,7 +1943,18 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
         sampling.samplers[seq_id] = sampler;
 
-        sched_need_reserve = true;
+        uint32_t cur_snodes = 0;
+        for (const auto & [sid, s] : sampling.samplers) {
+            GGML_UNUSED(sid);
+            cur_snodes += llama_sampler_backend_n_nodes(s);
+        }
+        // Re-reserve only if backend sampling was never reserved before or exceeds reserved capacity.
+        if (!sched_reserved_with_sampler ||
+            graph_max_nodes() > sched_reserved_max_nodes ||
+            cur_snodes > sched_reserved_sampler_nodes ||
+            sampling.samplers.size() > sched_reserved_sampler_count) {
+            sched_need_reserve = true;
+        }
 
         return true;
     }
@@ -2106,9 +2136,28 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
-            LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
-            ret = GGML_STATUS_ALLOC_FAILED;
-            return nullptr;
+            if (!sampling.samplers.empty()) {
+                LLAMA_LOG_WARN("%s: graph alloc failed with active backend samplers; re-reserving scheduler\n", __func__);
+                sched_need_reserve = true;
+                sched_reserve();
+                res = use_cache ? gf_cache[0].get() : get_gf_res_prev();
+                cache_slot = use_cache ? 0 : -1;
+                const auto gparams_retry = graph_params(res, ubatch, mctx, gtype);
+                gf_res_prev_active = nullptr;
+                res->reset();
+                ggml_backend_sched_reset(sched.get());
+                ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+                gf = model.build_graph(gparams_retry);
+                if (!gf || !ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+                    LLAMA_LOG_ERROR("%s: failed to allocate graph after re-reserve\n", __func__);
+                    ret = GGML_STATUS_ALLOC_FAILED;
+                    return nullptr;
+                }
+            } else {
+                LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+                ret = GGML_STATUS_ALLOC_FAILED;
+                return nullptr;
+            }
         }
 
         gf_res_prev_active = res;
@@ -3220,9 +3269,19 @@ uint32_t llama_context::graph_max_nodes() const {
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
+    uint32_t cur_snodes = 0;
     for (const auto & [seq_id, sampler] : sampling.samplers) {
-        res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
+        GGML_UNUSED(seq_id);
+        cur_snodes += llama_sampler_backend_n_nodes(sampler);
     }
+    uint32_t snodes_budget = std::max(cur_snodes, sched_reserved_sampler_nodes);
+    if (!sampling.samplers.empty() || sched_reserved_with_sampler) {
+        const uint32_t per_seq = !sampling.samplers.empty()
+            ? std::max<uint32_t>(64u, (cur_snodes + (uint32_t) sampling.samplers.size() - 1) / (uint32_t) sampling.samplers.size())
+            : 64u;
+        snodes_budget = std::max(snodes_budget, per_seq * cparams.n_seq_max);
+    }
+    res += snodes_budget * cparams.n_outputs_max_per_seq;
 
     if (cparams.training) {
         res *= 4;
@@ -3248,6 +3307,51 @@ void llama_context::reset_gf_cache() {
             gf_cache[ci]->reset();
         }
         gf_cache_lru[ci] = 0;
+    }
+}
+
+void llama_context::evict_gf_cache_for_sampler(const llama_sampler * sampler) {
+    if (sampler == nullptr) {
+        return;
+    }
+    auto uses_sampler = [sampler](const llm_graph_result_ptr & res) {
+        if (!res) {
+            return false;
+        }
+        for (const auto & kv : res->get_params().samplers) {
+            if (kv.second == sampler) {
+                return true;
+            }
+        }
+        return false;
+    };
+    bool synced = false;
+    auto evict_res = [&](llm_graph_result_ptr & res) {
+        if (gf_res_prev_active == res.get()) {
+            if (!synced) {
+                synchronize();
+                synced = true;
+            }
+            gf_res_prev_active = nullptr;
+            if (sched) {
+                ggml_backend_sched_reset(sched.get());
+            }
+        }
+        if (sched) {
+            ggml_backend_sched_plan_evict(sched.get(), res->get_gf());
+        }
+        res->reset();
+    };
+    for (auto & res : gf_res_prev) {
+        if (uses_sampler(res)) {
+            evict_res(res);
+        }
+    }
+    for (int ci = 0; ci < GF_CACHE_SIZE; ++ci) {
+        if (gf_cache_lru[ci] != 0 && uses_sampler(gf_cache[ci])) {
+            evict_res(gf_cache[ci]);
+            gf_cache_lru[ci] = 0;
+        }
     }
 }
 

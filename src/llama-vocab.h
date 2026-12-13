@@ -90,6 +90,14 @@ enum llama_metaspace_prepend_scheme {
 struct LLM_KV;
 struct llama_model_loader;
 
+struct llama_vocab_utf8_cache {
+    std::vector<uint32_t> cp_data;     // flat null-terminated codepoints for all tokens
+    std::vector<uint32_t> cp_offsets;  // start index in cp_data per token id
+    std::vector<uint32_t> partial_val; // llama_partial_utf8::value
+    std::vector<int32_t>  partial_rem; // llama_partial_utf8::n_remain
+    std::vector<uint8_t>  flags;       // bit 0: is_eog, bit 1: empty_or_nul
+};
+
 struct llama_vocab {
     struct token_data {
         std::string      text;
@@ -205,6 +213,7 @@ struct llama_vocab {
 
     // use cached data
     const std::string & token_to_piece(llama_token token) const;
+    const llama_vocab_utf8_cache & get_utf8_cache() const;
 
     int32_t detokenize(
             const llama_token * tokens,

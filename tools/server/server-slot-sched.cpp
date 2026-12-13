@@ -1198,7 +1198,7 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
     return find_better_disk(prompt, tokens_new, lora_new, eff_base, f_keep_base, f_sim_base, lcp, eff_disk) != 0;
 }
 
-bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, bool evict_on_tgt_fail) {
     int lcp_best = 0;
 
     const auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best);
@@ -1428,7 +1428,11 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                             disk_corrupt = true;
                         } else if (n_tgt != hdr.main_bytes) {
                             SRV_ERR("Tier-3 disk prompt cache: failed to restore tgt state with size %zu\n", (size_t) hdr.main_bytes);
-                            return false;
+                            if (evict_on_tgt_fail) {
+                                disk_corrupt = true;
+                            } else {
+                                return false;
+                            }
                         } else {
                             if (!dft_ok) {
                                 SRV_WRN("Tier-3 disk prompt cache: draft state incompatible (size %zu), clearing draft KV and keeping target cache\n", (size_t) hdr.drft_bytes);
@@ -1464,11 +1468,15 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                         const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), data.size(), id_slot, 0);
                         if (n != data.size()) {
                             SRV_ERR("Tier-3 disk prompt cache: failed to restore tgt state with size %zu\n", data.size());
-                            return false;
+                            if (evict_on_tgt_fail) {
+                                disk_corrupt = true;
+                            } else {
+                                return false;
+                            }
                         }
                     }
 
-                    if (!disk_data.drft.empty()) {
+                    if (!disk_corrupt && !disk_data.drft.empty()) {
                         GGML_ASSERT(ctx_dft);
                         const auto & data = disk_data.drft;
                         const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), data.size(), id_slot, 0);
@@ -1482,7 +1490,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                             }
                         }
                     }
-                    disk_restored = true;
+                    if (!disk_corrupt) {
+                        disk_restored = true;
+                    }
                 }
             }
 
@@ -1745,8 +1755,22 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
             const size_t lcp_matched = ret->prompt->tokens.get_common_prefix(task.tokens);
             const size_t n_lost = ret->prompt->tokens.size() > lcp_matched ? (ret->prompt->tokens.size() - lcp_matched) : 0;
 
-            // save the warm slot before truncating it on a partial hit so the other session is never lost
-            if (f_keep < 0.5f || n_lost >= 256) {
+            // If a partial LCP match would discard a warm session (>= 2048 tokens) and an empty slot
+            // is available, preserve the warm slot in VRAM and launch into the empty slot instead
+            // (where warm/live VRAM prefix cloning or Tier-2 restore supplies the shared prefix).
+            if (task.id_slot == -1 && ret->prompt->tokens.size() >= 2048 && (f_keep < 0.5f || n_lost >= 1024)) {
+                const auto free_slots = get_free_slot_infos(slots, 1, -1);
+                if (!free_slots.empty() && free_slots[0]->prompt->n_tokens() == 0) {
+                    const int warm_id = ret->id;
+                    ret = free_slots[0];
+                    SLT_INF(*ret, "redirecting partial match (f_keep = %.3f, n_lost = %zu) to empty slot to preserve warm slot %d\n",
+                            f_keep, n_lost, warm_id);
+                    update_cache = true;
+                } else {
+                    update_cache = true;
+                }
+            } else if (f_keep < 0.5f || n_lost >= 256) {
+                // save the warm slot before truncating it on a partial hit so the other session is never lost
                 update_cache = true;
             }
         }

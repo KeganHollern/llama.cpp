@@ -404,8 +404,8 @@ struct server_slot {
         return true;
     }
 
-    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+    bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new, bool evict_on_tgt_fail = false) {
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, evict_on_tgt_fail);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -1751,7 +1751,7 @@ private:
             };
 
             uint64_t fp = 14695981039346656037ULL;
-            mix_str(fp, "v1");
+            mix_str(fp, "v2");
             mix_file(fp, params_base.model.path);
             mix_u64(fp, (uint64_t) llama_n_ctx(ctx_tgt));
             mix_u64(fp, (uint64_t) llama_model_n_layer(model_tgt));
@@ -1760,8 +1760,22 @@ private:
             mix_u64(fp, (uint64_t) params_base.cache_type_v);
             mix_u64(fp, (uint64_t) params_base.kv_unified);
             mix_u64(fp, (uint64_t) params_base.flash_attn_type);
+            mix_u64(fp, (uint64_t) params_base.split_mode);
+            mix_u64(fp, (uint64_t) llama_n_seq_max(ctx_tgt));
+            mix_u64(fp, (uint64_t) params_base.n_ubatch);
             mix_u64(fp, (uint64_t) (mctx != nullptr));
             mix_u64(fp, (uint64_t) (ctx_dft != nullptr));
+            // Mix empty-sequence serialized state header bytes so any recurrent/KV row-size or format change
+            // automatically isolates incompatible on-disk .kvcache files.
+            {
+                const size_t empty_sz = llama_state_seq_get_size_ext(ctx_tgt, 0, 0);
+                mix_u64(fp, (uint64_t) empty_sz);
+                if (empty_sz > 0 && empty_sz <= 16u * 1024u * 1024u) {
+                    std::vector<uint8_t> empty_buf(empty_sz);
+                    const size_t nw = llama_state_seq_get_data_ext(ctx_tgt, empty_buf.data(), empty_buf.size(), 0, 0);
+                    fnv1a_mix(fp, empty_buf.data(), nw);
+                }
+            }
             if (ctx_dft != nullptr) {
                 mix_file(fp, params_base.speculative.draft.mparams.path);
                 mix_u64(fp, (uint64_t) params_base.speculative.draft.cache_type_k);
@@ -1769,6 +1783,13 @@ private:
                 mix_u64(fp, (uint64_t) llama_n_ctx(ctx_dft));
                 for (auto st : params_base.speculative.types) {
                     mix_u64(fp, (uint64_t) st);
+                }
+                const size_t dft_empty_sz = llama_state_seq_get_size_ext(ctx_dft, 0, 0);
+                mix_u64(fp, (uint64_t) dft_empty_sz);
+                if (dft_empty_sz > 0 && dft_empty_sz <= 16u * 1024u * 1024u) {
+                    std::vector<uint8_t> dft_buf(dft_empty_sz);
+                    const size_t nw = llama_state_seq_get_data_ext(ctx_dft, dft_buf.data(), dft_buf.size(), 0, 0);
+                    fnv1a_mix(fp, dft_buf.data(), nw);
                 }
             }
 
@@ -2028,28 +2049,60 @@ private:
 
         const auto lora = get_task_lora(task);
 
-        if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+        // Check whether unified KV has ample free capacity: if total occupied tokens plus this prompt
+        // are well below n_ctx, a Tier-3 disk restore failure cannot be a KV-cell shortage, so evict
+        // the incompatible/corrupt disk file immediately instead of spilling warm idle slots in a loop.
+        auto has_ample_kv_headroom = [&]() -> bool {
+            if (!params_base.kv_unified) {
+                return true;
+            }
+            int64_t used_other = 0;
+            for (const auto & s : slots) {
+                if (s.id != slot.id && s.prompt.n_tokens() > 0) {
+                    used_other += s.prompt.n_tokens();
+                }
+            }
+            const int64_t n_ctx_total = (int64_t) llama_n_ctx(ctx_tgt);
+            bool any_idle_with_tokens = false;
+            for (const auto & s : slots) {
+                if (s.id != slot.id && !s.is_processing() && s.prompt.n_tokens() > 0) {
+                    any_idle_with_tokens = true;
+                    break;
+                }
+            }
+            if (!any_idle_with_tokens) {
+                return true;
+            }
+            return (used_other + (int64_t) task.tokens.size() + 4096) < n_ctx_total;
+        };
+
+        const bool evict_immediately = has_ample_kv_headroom();
+        if (!slot.prompt_load(*prompt_cache, task.tokens, lora, evict_immediately)) {
             slot.prompt_clear();
 
             // with a unified KV cache, the restore can fail because idle slots still hold the cells it needs
             // the cache entry is kept on failure, so free those slots and retry
-            if (params_base.kv_unified) {
+            if (params_base.kv_unified && !evict_immediately) {
                 if (params_base.cache_idle_slots) {
                     cache_idle_slots(slot.id);
 
                     SLT_INF(slot, "%s", "retrying prompt restore after clearing idle slots\n");
 
-                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                    if (!slot.prompt_load(*prompt_cache, task.tokens, lora, /*evict_on_tgt_fail=*/ true)) {
                         slot.prompt_clear();
                     }
                 } else {
                     while (try_clear_idle_slots(slot.id)) {
                         SLT_INF(slot, "%s", "retrying prompt restore after spilling LRU idle slot\n");
 
-                        if (slot.prompt_load(*prompt_cache, task.tokens, lora)) {
+                        const bool evict_now = has_ample_kv_headroom();
+                        if (slot.prompt_load(*prompt_cache, task.tokens, lora, evict_now)) {
                             break;
                         }
                         slot.prompt_clear();
+                        if (evict_now) {
+                            break;
+                        }
                     }
                 }
             }
@@ -2394,15 +2447,18 @@ private:
                 int32_t best_eff = cur_eff;
 
                 for (auto & cand : slots) {
-                    if (cand.id == slot.id || !cand.task) {
+                    if (cand.id == slot.id) {
                         continue;
                     }
-                    if (cand.state != SLOT_STATE_PROCESSING_PROMPT &&
-                        cand.state != SLOT_STATE_DONE_PROMPT &&
-                        cand.state != SLOT_STATE_GENERATING) {
+                    const bool cand_active = cand.task &&
+                        (cand.state == SLOT_STATE_PROCESSING_PROMPT ||
+                         cand.state == SLOT_STATE_DONE_PROMPT ||
+                         cand.state == SLOT_STATE_GENERATING);
+                    const bool cand_idle_warm = (cand.state == SLOT_STATE_IDLE && cand.prompt.n_tokens() > 0);
+                    if (!cand_active && !cand_idle_warm) {
                         continue;
                     }
-                    if (cand.truncated ||
+                    if ((cand_active && cand.truncated) ||
                         cand.prompt.tokens.empty() ||
                         cand.prompt.tokens.has_media() ||
                         llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), cand.id) < 0 ||
@@ -2410,7 +2466,9 @@ private:
                         continue;
                     }
 
-                    const int32_t safe_len = std::max<int32_t>(0, cand.prompt.n_tokens() - (int32_t) cand.spec_draft.size());
+                    const int32_t safe_len = cand_active
+                        ? std::max<int32_t>(0, cand.prompt.n_tokens() - (int32_t) cand.spec_draft.size())
+                        : cand.prompt.n_tokens();
                     const int32_t lcp = std::min<int32_t>((int32_t) cand.prompt.tokens.get_common_prefix(slot.task->tokens), safe_len);
                     const int32_t max_reusable = std::min<int32_t>(lcp, slot.task->n_tokens() - 1);
                     if (max_reusable < SIBLING_PREFIX_MIN_TOKENS || max_reusable <= best_eff + SIBLING_PREFIX_MIN_GAIN) {
@@ -2471,7 +2529,8 @@ private:
                                 slot.prompt.checkpoints.push_back(ckpt);
                             }
                         }
-                        SLT_INF(slot, "cloned live prefix (%d/%d tokens, pos_max = %d) from active slot %d in %.2f ms\n",
+                        SLT_INF(slot, "cloned %s prefix (%d/%d tokens, pos_max = %d) from slot %d in %.2f ms\n",
+                                best_donor->is_processing() ? "live" : "warm",
                                 (int) best_ckpt->n_tokens, slot.task->n_tokens(), best_ckpt->pos_max,
                                 best_donor->id, (ggml_time_us() - t_clone) / 1000.0);
                     } else {
@@ -3134,11 +3193,22 @@ private:
             slot.prompt.checkpoints.erase(victim);
         }
 
-        // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+        // reuse or replace an existing checkpoint at the same n_tokens instead of appending a duplicate
         {
             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
                 if ((*it)->n_tokens == n_tokens_new) {
+                    const auto & existing = **it;
+                    const bool dft_ready = (ctx_dft == nullptr) || !existing.data_dft.empty();
+                    if (n_tokens_cur == 0 &&
+                        existing.pos_min == pos_min &&
+                        existing.pos_max == pos_max &&
+                        !existing.data_tgt.empty() &&
+                        dft_ready) {
+                        SLT_TRC(slot, "reusing existing context checkpoint at n_tokens = %" PRId64 " (pos_min = %d, pos_max = %d)\n",
+                                existing.n_tokens, existing.pos_min, existing.pos_max);
+                        return;
+                    }
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
                     it = slot.prompt.checkpoints.erase(it);
                 } else {
