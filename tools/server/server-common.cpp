@@ -1749,7 +1749,38 @@ json oaicompat_chat_params_parse(
         } else if (!reasoning_effort.empty()) {
             const auto rejected = caps.at("reasoning_effort_rejected").get<std::vector<std::string>>();
             if (std::find(rejected.begin(), rejected.end(), reasoning_effort) != rejected.end()) {
-                throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
+                std::string mapped;
+                if (opt.reasoning_effort_clamp && !levels.empty()) {
+                    static const std::map<std::string, std::vector<std::string>> fallbacks = {
+                        { "minimal", { "low", "medium", "high" } },
+                        { "low",     { "minimal", "medium", "high" } },
+                        { "medium",  { "high", "low", "xhigh" } },
+                        { "high",    { "medium", "xhigh", "max", "low" } },
+                        { "xhigh",   { "high", "max", "medium" } },
+                        { "max",     { "xhigh", "high", "medium" } },
+                    };
+                    auto it_fb = fallbacks.find(reasoning_effort);
+                    if (it_fb != fallbacks.end()) {
+                        for (const auto & cand : it_fb->second) {
+                            if (std::find(levels.begin(), levels.end(), cand) != levels.end()) {
+                                mapped = cand;
+                                break;
+                            }
+                        }
+                        if (mapped.empty()) {
+                            mapped = (reasoning_effort == "minimal" || reasoning_effort == "low")
+                                ? levels.front()
+                                : levels.back();
+                        }
+                    }
+                }
+                if (!mapped.empty()) {
+                    SRV_INF("clamped unsupported reasoning_effort \"%s\" -> \"%s\"\n",
+                            reasoning_effort.c_str(), mapped.c_str());
+                    reasoning_effort = mapped;
+                } else {
+                    throw std::invalid_argument("reasoning_effort \"" + reasoning_effort + "\" is not supported by the chat template, supported levels: " + string_join(levels, ", "));
+                }
             }
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         }

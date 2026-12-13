@@ -263,6 +263,8 @@ public:
 
     bool empty() const { return tokens.empty(); }
 
+    bool has_media() const { return !map_idx_to_media.empty(); }
+
     void clear() {
         map_idx_to_media.clear();
         tokens.clear();
@@ -404,6 +406,7 @@ struct server_chat_params {
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
     std::string json_schema;
+    bool reasoning_effort_clamp = false;
 };
 
 // used by /completions endpoint

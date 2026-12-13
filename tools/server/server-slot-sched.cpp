@@ -1618,9 +1618,19 @@ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vect
         }
     }
 
+    // Evict empty slots first, then small ephemeral/helper slots (< 2048 tokens),
+    // protecting multi-thousand-token warm agent sessions from being evicted by tiny bursts.
+    static constexpr int32_t SMALL_SLOT_TOKEN_THOLD = 2048;
     std::stable_sort(free_slots.begin(), free_slots.end(), [](const server_slot_info * a, const server_slot_info * b) {
-        if ((a->prompt->n_tokens() == 0) != (b->prompt->n_tokens() == 0)) {
-            return a->prompt->n_tokens() == 0;
+        auto tier = [](int32_t n) -> int {
+            if (n == 0) return 0;
+            if (n < SMALL_SLOT_TOKEN_THOLD) return 1;
+            return 2;
+        };
+        const int ta = tier(a->prompt->n_tokens());
+        const int tb = tier(b->prompt->n_tokens());
+        if (ta != tb) {
+            return ta < tb;
         }
         return a->t_last_used < b->t_last_used;
     });

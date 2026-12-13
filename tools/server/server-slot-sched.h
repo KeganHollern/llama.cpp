@@ -135,6 +135,9 @@ struct server_prompt_cache {
 
     void set_requires_ckpt_for_partial(bool v) { requires_ckpt_for_partial = v; }
 
+    int effective_prefix_len(const server_tokens & cached_tokens, const std::vector<int64_t> & ckpt_n_tokens, int lcp, size_t new_size) const;
+    int effective_prefix_len(const server_prompt & cached_prompt, int lcp, size_t new_size) const;
+
     // Tier-3 disk cache state
     server_prompt_disk_config                disk_cfg;
     mutable std::mutex                       disk_mu;
@@ -181,8 +184,6 @@ private:
     void spill_front_to_disk();
     void prune_obsolete_disk_prefixes(const server_tokens & tokens_new);
     void evict_disk_lru_locked(size_t reserve_bytes);
-    int effective_prefix_len(const server_tokens & cached_tokens, const std::vector<int64_t> & ckpt_n_tokens, int lcp, size_t new_size) const;
-    int effective_prefix_len(const server_prompt & cached_prompt, int lcp, size_t new_size) const;
     uint64_t find_better_disk(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int eff_lcp_best, float f_keep_best, float f_sim_best, int & lcp, int & eff_lcp_out) const;
     bool write_disk_file(const std::string & filepath, uint64_t entry_id, int64_t last_used_us, const server_prompt_cache_state & st, size_t & out_file_size) const;
     bool read_disk_file(const std::string & filepath, server_prompt & out_prompt, server_prompt_data & out_data) const;

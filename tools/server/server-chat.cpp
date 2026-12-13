@@ -297,6 +297,36 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
         }
     }
 
+    if (response_body.contains("tool_choice") && response_body.at("tool_choice").is_object()) {
+        const json & tc = response_body.at("tool_choice");
+        const std::string type = json_value(tc, "type", std::string());
+        if (type == "function" && !tc.contains("function") && tc.contains("name")) {
+            chatcmpl_body["tool_choice"] = {
+                {"type", "function"},
+                {"function", {{"name", tc.at("name")}}},
+            };
+        } else if (type == "allowed_tools" && !tc.contains("allowed_tools") && tc.contains("mode") && tc.contains("tools") && tc.at("tools").is_array()) {
+            json converted_tools = json::array();
+            for (const json & t : tc.at("tools")) {
+                if (t.is_object() && json_value(t, "type", std::string()) == "function" && !t.contains("function") && t.contains("name")) {
+                    converted_tools.push_back({
+                        {"type", "function"},
+                        {"function", {{"name", t.at("name")}}},
+                    });
+                } else {
+                    converted_tools.push_back(t);
+                }
+            }
+            chatcmpl_body["tool_choice"] = {
+                {"type", "allowed_tools"},
+                {"allowed_tools", {
+                    {"mode", tc.at("mode")},
+                    {"tools", converted_tools},
+                }},
+            };
+        }
+    }
+
     if (response_body.contains("max_output_tokens")) {
         chatcmpl_body.erase("max_output_tokens");
         chatcmpl_body["max_tokens"] = response_body["max_output_tokens"];

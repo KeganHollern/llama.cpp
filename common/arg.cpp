@@ -3841,6 +3841,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_EFFORT"));
     add_opt(common_arg(
+        {"--reasoning-effort-clamp"},
+        "clamp unsupported OpenAI reasoning_effort aliases (e.g. minimal, medium, max) to the nearest level supported by the chat template instead of returning 400 (default: false)",
+        [](common_params & params) {
+            params.reasoning_effort_clamp = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_EFFORT_CLAMP"));
+    add_opt(common_arg(
         {"--reasoning-budget"}, "N",
         "token budget for thinking: -1 for unrestricted, 0 for immediate end, N>0 for token budget (default: -1)",
         [](common_params & params, int value) {
