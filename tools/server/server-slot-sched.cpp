@@ -1429,10 +1429,18 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                         } else if (n_tgt != hdr.main_bytes) {
                             SRV_ERR("Tier-3 disk prompt cache: failed to restore tgt state with size %zu\n", (size_t) hdr.main_bytes);
                             return false;
-                        } else if (!dft_ok) {
-                            SRV_WRN("Tier-3 disk prompt cache: failed to restore dft state with size %zu\n", (size_t) hdr.drft_bytes);
-                            return false;
                         } else {
+                            if (!dft_ok) {
+                                SRV_WRN("Tier-3 disk prompt cache: draft state incompatible (size %zu), clearing draft KV and keeping target cache\n", (size_t) hdr.drft_bytes);
+                                if (ctx_dft) {
+                                    if (auto * mem_d = llama_get_memory(ctx_dft)) {
+                                        llama_memory_seq_rm(mem_d, id_slot, -1, -1);
+                                    }
+                                }
+                                for (auto & c : ckpt_vec) {
+                                    c->data_dft.clear();
+                                }
+                            }
                             std::list<std::shared_ptr<const common_prompt_checkpoint>> ckpts;
                             for (auto & c : ckpt_vec) {
                                 ckpts.push_back(std::move(c));
@@ -1465,8 +1473,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
                         const auto & data = disk_data.drft;
                         const size_t n = llama_state_seq_set_data_ext(ctx_dft, data.data(), data.size(), id_slot, 0);
                         if (n != data.size()) {
-                            SRV_WRN("Tier-3 disk prompt cache: failed to restore dft state with size %zu\n", data.size());
-                            return false;
+                            SRV_WRN("Tier-3 disk prompt cache: draft state incompatible (size %zu), clearing draft KV and keeping target cache\n", data.size());
+                            if (auto * mem_d = llama_get_memory(ctx_dft)) {
+                                llama_memory_seq_rm(mem_d, id_slot, -1, -1);
+                            }
+                            for (auto & c : disk_prompt.checkpoints) {
+                                const_cast<common_prompt_checkpoint &>(*c).data_dft.clear();
+                            }
                         }
                     }
                     disk_restored = true;
