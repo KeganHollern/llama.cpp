@@ -1721,6 +1721,148 @@ void llama_grammar_apply_impl(const struct llama_grammar & grammar, llama_token_
     }
 }
 
+static bool llama_grammar_stacks_are_unconstrained(const llama_grammar_stacks & stacks) {
+    if (stacks.empty()) {
+        return false;
+    }
+
+    bool has_empty = false;
+    const llama_grammar_element * tok_not_pos = nullptr;
+    for (const auto & stack : stacks) {
+        if (stack.empty()) {
+            has_empty = true;
+        } else if (stack.back()->type == LLAMA_GRETYPE_TOKEN_NOT && tok_not_pos == nullptr) {
+            tok_not_pos = stack.back();
+        }
+    }
+    if (!has_empty || tok_not_pos == nullptr) {
+        return false;
+    }
+
+    // Collect excluded token IDs from the TOKEN_NOT element (scanning grammars exclude a handful of trigger tokens).
+    std::vector<uint32_t> excluded;
+    const llama_grammar_element * p = tok_not_pos;
+    do {
+        const uint32_t lo = p->value;
+        uint32_t hi = lo;
+        if (p[1].type == LLAMA_GRETYPE_TOKEN_RNG_UPPER) {
+            hi = p[1].value;
+            p += 2;
+        } else {
+            p += 1;
+        }
+        if (hi < lo || (hi - lo) > 64 || excluded.size() + (hi - lo + 1) > 64) {
+            return false;
+        }
+        for (uint32_t id = lo; id <= hi; ++id) {
+            excluded.push_back(id);
+        }
+    } while (p->type == LLAMA_GRETYPE_TOKEN_ALT);
+
+    // Every excluded token ID must be accepted by another token stack so the union covers the entire vocabulary.
+    for (uint32_t id : excluded) {
+        bool covered = false;
+        for (const auto & stack : stacks) {
+            if (!stack.empty() && (stack.back()->type == LLAMA_GRETYPE_TOKEN || stack.back()->type == LLAMA_GRETYPE_TOKEN_NOT)) {
+                if (llama_grammar_match_token(stack.back(), (llama_token) id).first) {
+                    covered = true;
+                    break;
+                }
+            }
+        }
+        if (!covered) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool llama_grammar_is_unconstrained_impl(const struct llama_grammar & grammar) {
+    if (grammar.awaiting_trigger) {
+        return true;
+    }
+    if (grammar.partial_utf8.n_remain != 0) {
+        return false;
+    }
+    return llama_grammar_stacks_are_unconstrained(grammar.stacks);
+}
+
+bool llama_grammar_would_trigger_impl(
+        const struct llama_grammar & grammar,
+                 const llama_token * tokens,
+                              size_t n_tokens) {
+    if (n_tokens == 0) {
+        return false;
+    }
+
+    if (grammar.awaiting_trigger) {
+        std::string buf = grammar.trigger_buffer;
+        for (size_t i = 0; i < n_tokens; ++i) {
+            const llama_token token = tokens[i];
+            if (std::find(grammar.trigger_tokens.begin(), grammar.trigger_tokens.end(), token) != grammar.trigger_tokens.end()) {
+                return true;
+            }
+            if (!grammar.trigger_patterns.empty()) {
+                buf += grammar.vocab->token_to_piece(token);
+                for (const auto & trigger_pattern : grammar.trigger_patterns) {
+                    if (trigger_pattern.find(buf) != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    if (!llama_grammar_is_unconstrained_impl(grammar)) {
+        return false;
+    }
+
+    // Dry-run token transitions on a lightweight copy of stacks to see if any draft token leaves the unconstrained state.
+    llama_grammar_stacks stacks  = grammar.stacks;
+    llama_partial_utf8   partial = grammar.partial_utf8;
+    for (size_t i = 0; i < n_tokens; ++i) {
+        const llama_token token = tokens[i];
+        if (grammar.vocab->is_eog(token)) {
+            return true;
+        }
+        const std::string & piece = grammar.vocab->token_to_piece(token);
+        const auto decoded = llama_grammar_decode_utf8(piece, partial);
+        if (decoded.second.n_remain != 0) {
+            return true;
+        }
+        partial = decoded.second;
+
+        llama_grammar_stacks next_stacks;
+        next_stacks.reserve(stacks.size());
+        for (const auto & stack : stacks) {
+            if (stack.empty()) {
+                continue;
+            }
+            const llama_grammar_element * pos = stack.back();
+            if (pos->type == LLAMA_GRETYPE_TOKEN || pos->type == LLAMA_GRETYPE_TOKEN_NOT) {
+                auto match = llama_grammar_match_token(pos, token);
+                if (match.first) {
+                    llama_grammar_stack ns(stack.begin(), stack.end() - 1);
+                    if (!llama_grammar_is_end_of_sequence(match.second)) {
+                        ns.push_back(match.second);
+                    }
+                    llama_grammar_advance_stack(*grammar.rules, ns, next_stacks);
+                }
+            } else {
+                return true;
+            }
+        }
+        stacks = std::move(next_stacks);
+        if (!llama_grammar_stacks_are_unconstrained(stacks)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token) {
     GGML_ASSERT(grammar.vocab != nullptr);
 
@@ -1797,12 +1939,28 @@ void llama_grammar_accept_str(struct llama_grammar & grammar, const std::string 
 
 void llama_grammar_accept_token(struct llama_grammar & grammar, llama_token token, const std::string & piece) {
     // Note terminating 0 in decoded string
-    const auto   decoded     = llama_grammar_decode_utf8(piece, grammar.partial_utf8);
+    auto         decoded     = llama_grammar_decode_utf8(piece, grammar.partial_utf8);
     const auto & code_points = decoded.first;
 
     // the mask rejects a piece that does not continue a partial character, so accepting one has to fail too
+    // (exception: pure token-level unconstrained scanning states bypass UTF-8 char rules entirely)
     if (decoded.second.n_remain < 0) {
-        throw std::runtime_error("Invalid UTF-8 continuation in piece: " + piece + " (" + std::to_string(token) + ")");
+        bool pure_token_unconstrained = llama_grammar_is_unconstrained_impl(grammar);
+        if (pure_token_unconstrained) {
+            for (const auto & stack : grammar.stacks) {
+                if (!stack.empty() &&
+                    stack.back()->type != LLAMA_GRETYPE_TOKEN &&
+                    stack.back()->type != LLAMA_GRETYPE_TOKEN_NOT) {
+                    pure_token_unconstrained = false;
+                    break;
+                }
+            }
+        }
+        if (pure_token_unconstrained) {
+            decoded.second = { 0, 0 };
+        } else {
+            throw std::runtime_error("Invalid UTF-8 continuation in piece: " + piece + " (" + std::to_string(token) + ")");
+        }
     }
 
     const bool opaque = llama_grammar_is_opaque(grammar, token);

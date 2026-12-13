@@ -1820,6 +1820,15 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
 
     LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
 
+    auto detach_seq = [&]() {
+        auto it = sampling.samplers.find(seq_id);
+        if (it != sampling.samplers.end()) {
+            llama_sampler_chain_set_backend_active(it->second, false);
+            sampling.samplers.erase(it);
+            sched_need_reserve = true;
+        }
+    };
+
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         auto strip_plus = [](const char * nm) -> const char * {
             return (nm && nm[0] == '+') ? nm + 1 : nm;
@@ -1878,10 +1887,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
                 LLAMA_LOG_WARN("%s: backend sampling with SPLIT_MODE_TENSOR requires greedy or top-k first; using CPU\n", __func__);
                 warned = true;
             }
-            if (sampling.samplers.count(seq_id) > 0) {
-                sched_need_reserve = true;
-            }
-            sampling.samplers.erase(seq_id);
+            detach_seq();
             return false;
         }
     }
@@ -1893,9 +1899,15 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         llama_sampler_chain_n(sampler) > 0;
 
     if (sampler && can_offload) {
+        auto it = sampling.samplers.find(seq_id);
+        if (it != sampling.samplers.end() && it->second != sampler) {
+            llama_sampler_chain_set_backend_active(it->second, false);
+        }
+
         auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
 
         sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
+        llama_sampler_chain_set_backend_active(sampler, true);
 
         sampling.samplers[seq_id] = sampler;
 
@@ -1907,18 +1919,12 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (sampler && !can_offload) {
         LLAMA_LOG_WARN("%s: sampler '%s' for seq_id = %d, cannot be offloaded to the backend\n", __func__, llama_sampler_name(sampler), seq_id);
 
-        if (sampling.samplers.count(seq_id) > 0) {
-            sched_need_reserve = true;
-        }
-
-        sampling.samplers.erase(seq_id);
+        detach_seq();
 
         return false;
     }
 
-    sampling.samplers.erase(seq_id);
-
-    sched_need_reserve = true;
+    detach_seq();
 
     return true;
 }

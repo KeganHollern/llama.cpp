@@ -684,7 +684,7 @@ static void llama_sampler_chain_apply(struct llama_sampler * smpl, llama_token_d
 
     time_meas tm(chain->t_sample_us, chain->params.no_perf);
 
-    bool is_backend = chain->is_init;
+    bool is_backend = chain->is_init && chain->is_backend_active;
 
     for (auto & smpl : chain->samplers) {
         if (is_backend && smpl.is_backend) {
@@ -737,9 +737,17 @@ static bool llama_sampler_chain_backend_init(
         uint32_t                     n_outputs_max_per_seq) {
     auto * chain = (llama_sampler_chain *) smpl->ctx;
 
-    GGML_ASSERT(chain->is_init == false && "llama_sampler_chain_backend_init() called twice");
+    if (chain->is_init) {
+        GGML_ASSERT(chain->backend_buft == buft && chain->backend_n_outputs_max == n_outputs_max_per_seq &&
+                    "llama_sampler_chain_backend_init() called with mismatched backend parameters");
+        chain->is_backend_active = true;
+        return chain->backend_ok;
+    }
 
     chain->is_init = true;
+    chain->is_backend_active = true;
+    chain->backend_buft = buft;
+    chain->backend_n_outputs_max = n_outputs_max_per_seq;
 
     bool res = true;
     bool backend_prefix = true;
@@ -767,6 +775,7 @@ static bool llama_sampler_chain_backend_init(
 
     auto probe = llama_sampler_backend_probe_graph(smpl, 128*1024, GGML_DEFAULT_GRAPH_SIZE, false);
     chain->n_nodes = llama_sampler_backend_probe_n_nodes(probe);
+    chain->backend_ok = res;
 
     return res;
 }
@@ -916,12 +925,24 @@ static struct llama_sampler_i llama_sampler_chain_i = {
     /* .copy_state        = */ llama_sampler_chain_copy_state,
 };
 
+void llama_sampler_chain_set_backend_active(struct llama_sampler * smpl, bool active) {
+    if (!smpl || smpl->iface != &llama_sampler_chain_i) {
+        return;
+    }
+    auto * chain = (llama_sampler_chain *) smpl->ctx;
+    chain->is_backend_active = active;
+}
+
 struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_params params) {
     return llama_sampler_init(
         /* .iface = */ &llama_sampler_chain_i,
         /* .ctx   = */ new llama_sampler_chain {
             /* .params               = */ params,
             /* .is_init              = */ false,
+            /* .is_backend_active    = */ false,
+            /* .backend_ok           = */ false,
+            /* .backend_buft         = */ nullptr,
+            /* .backend_n_outputs_max= */ 0,
             /* .n_nodes              = */ 0,
             /* .samplers             = */ {},
             /* .cur                  = */ {},
@@ -2879,6 +2900,28 @@ struct llama_sampler * llama_sampler_init_grammar_lazy_patterns(
                const llama_token * trigger_tokens,
                             size_t num_trigger_tokens) {
     return llama_sampler_init_grammar_impl(vocab, grammar_str, grammar_root, /* lazy= */ true, trigger_tokens, num_trigger_tokens, trigger_patterns, num_trigger_patterns);
+}
+
+bool llama_sampler_grammar_is_unconstrained(const struct llama_sampler * smpl) {
+    if (!smpl || smpl->iface != &llama_sampler_grammar_i) {
+        return false;
+    }
+    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
+    return ctx->grammar != nullptr && llama_grammar_is_unconstrained_impl(*ctx->grammar);
+}
+
+bool llama_sampler_grammar_would_trigger(
+        const struct llama_sampler * smpl,
+                 const llama_token * tokens,
+                              size_t n_tokens) {
+    if (!smpl || smpl->iface != &llama_sampler_grammar_i) {
+        return false;
+    }
+    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
+    if (!ctx->grammar) {
+        return false;
+    }
+    return llama_grammar_would_trigger_impl(*ctx->grammar, tokens, n_tokens);
 }
 
 // penalties

@@ -200,6 +200,14 @@ void llama_grammar_accept_impl(
               struct llama_grammar & grammar,
                        llama_token   token);
 
+bool llama_grammar_is_unconstrained_impl(
+        const struct llama_grammar & grammar);
+
+bool llama_grammar_would_trigger_impl(
+        const struct llama_grammar & grammar,
+                 const llama_token * tokens,
+                              size_t n_tokens);
+
 void llama_grammar_accept_str(
               struct llama_grammar & grammar,
                  const std::string & piece);

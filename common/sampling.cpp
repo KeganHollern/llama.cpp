@@ -423,7 +423,7 @@ struct common_sampler * common_sampler_init(
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if (grmr && params.backend_sampling) {
+    if (grmr && params.backend_sampling && !llama_sampler_grammar_is_unconstrained(grmr)) {
         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
 
         params.backend_sampling = false;
@@ -607,6 +607,20 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+bool common_sampler_grammar_active(const struct common_sampler * gsmpl) {
+    if (!gsmpl || !gsmpl->grmr) {
+        return false;
+    }
+    return !llama_sampler_grammar_is_unconstrained(gsmpl->grmr);
+}
+
+bool common_sampler_grammar_would_trigger(const struct common_sampler * gsmpl, const llama_tokens & tokens) {
+    if (!gsmpl || !gsmpl->grmr || tokens.empty()) {
+        return false;
+    }
+    return llama_sampler_grammar_would_trigger(gsmpl->grmr, tokens.data(), tokens.size());
+}
+
 llama_token common_sampler_sample_from_outputs(common_sampler * gsmpl, const llama_sampling_outputs * outputs, int idx, bool grammar_first) {
     const auto tm = gsmpl->tm();
     const int n_vocab = llama_vocab_n_tokens(outputs->vocab);
@@ -629,7 +643,7 @@ llama_token common_sampler_sample_from_outputs(common_sampler * gsmpl, const lla
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
 
-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
+            GGML_ASSERT((!gsmpl->grmr || llama_sampler_grammar_is_unconstrained(gsmpl->grmr)) && "using active grammar in combination with backend sampling is not supported");
             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
 
             for (size_t i = 0; i < cur_p.size; ++i) {

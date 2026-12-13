@@ -102,6 +102,12 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl);
 
+// returns true if a grammar sampler is present and actively constraining sampling (false when absent or unconstrained)
+bool common_sampler_grammar_active(const struct common_sampler * gsmpl);
+
+// returns true if feeding draft tokens could transition an unconstrained grammar into a constrained state
+bool common_sampler_grammar_would_trigger(const struct common_sampler * gsmpl, const llama_tokens & tokens);
+
 // helpers
 
 // access the internal list of current candidate tokens

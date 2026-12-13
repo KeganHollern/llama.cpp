@@ -1588,6 +1588,16 @@ extern "C" {
                const llama_token * trigger_tokens,
                             size_t num_trigger_tokens);
 
+    // Returns true if smpl is a grammar sampler that currently imposes no token constraints
+    // (either a dormant lazy grammar awaiting its trigger, or a scanning grammar accepting all tokens).
+    LLAMA_API bool llama_sampler_grammar_is_unconstrained(const struct llama_sampler * smpl);
+
+    // Returns true if feeding tokens[0..n_tokens) could leave the unconstrained grammar state.
+    LLAMA_API bool llama_sampler_grammar_would_trigger(
+        const struct llama_sampler * smpl,
+                 const llama_token * tokens,
+                              size_t n_tokens);
+
 
     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
     LLAMA_API struct llama_sampler * llama_sampler_init_penalties(
