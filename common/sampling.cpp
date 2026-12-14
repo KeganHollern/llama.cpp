@@ -13,6 +13,10 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+#include <cstring>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -845,6 +849,206 @@ bool common_sampler_gpu_grammar_optimistic() {
     return enabled;
 }
 
+static inline bool fast_topk_worst_at_top(const llama_token_data & a, const llama_token_data & b) {
+    return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+}
+
+static inline void fast_topk_sift_down(llama_token_data * heap, size_t k, int id, float val) {
+    size_t pos = 0;
+    while (true) {
+        const size_t left = 2 * pos + 1;
+        if (left >= k) {
+            break;
+        }
+        size_t best = left;
+        const size_t right = left + 1;
+        if (right < k && fast_topk_worst_at_top(heap[left], heap[right])) {
+            best = right;
+        }
+        // Scanning ascending ids: id > heap[best].id always, so strict val > heap[best].logit is exact.
+        if (val > heap[best].logit) {
+            heap[pos] = heap[best];
+            pos = best;
+        } else {
+            break;
+        }
+    }
+    heap[pos] = llama_token_data{ id, val, 0.0f };
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+static bool fast_argmax_f32_avx2(const float * logits, int n_vocab, llama_token_data & out_best) {
+    if (n_vocab <= 0 || std::isnan(logits[0])) {
+        return false;
+    }
+    __m256 vmax = _mm256_set1_ps(logits[0]);
+    int i = 0;
+    for (; i + 8 <= n_vocab; i += 8) {
+        __m256 v = _mm256_loadu_ps(logits + i);
+        vmax = _mm256_max_ps(vmax, v);
+    }
+    alignas(32) float lanes[8];
+    _mm256_store_ps(lanes, vmax);
+    float best_v = lanes[0];
+    for (int j = 1; j < 8; ++j) {
+        if (lanes[j] > best_v) {
+            best_v = lanes[j];
+        }
+    }
+    for (; i < n_vocab; ++i) {
+        if (logits[i] > best_v) {
+            best_v = logits[i];
+        }
+    }
+    if (std::isnan(best_v)) {
+        return false;
+    }
+    // Find lowest token id matching best_v
+    __m256 vtarget = _mm256_set1_ps(best_v);
+    int best_id = 0;
+    bool found = false;
+    int j = 0;
+    for (; j + 8 <= n_vocab; j += 8) {
+        int m = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(logits + j), vtarget, _CMP_EQ_OQ));
+        if (m != 0) {
+            best_id = j + __builtin_ctz(m);
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        for (; j < n_vocab; ++j) {
+            if (logits[j] == best_v) {
+                best_id = j;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    out_best = llama_token_data{ best_id, best_v, 0.0f };
+    return true;
+}
+
+__attribute__((target("avx2")))
+static bool fast_top_k_f32_avx2(const float * logits, int n_vocab, int k, std::vector<llama_token_data> & out) {
+    if (k <= 0 || k > n_vocab) {
+        return false;
+    }
+    if (k == 1) {
+        out.resize(1);
+        return fast_argmax_f32_avx2(logits, n_vocab, out[0]);
+    }
+    out.resize((size_t) k);
+    for (int i = 0; i < k; ++i) {
+        const float v = logits[i];
+        if (std::isnan(v)) {
+            return false;
+        }
+        out[(size_t) i] = llama_token_data{ i, v, 0.0f };
+    }
+    std::make_heap(out.begin(), out.end(), fast_topk_worst_at_top);
+
+    llama_token_data * heap = out.data();
+    const size_t kk = (size_t) k;
+    float kth = heap[0].logit;
+    __m256 v_kth = _mm256_set1_ps(kth);
+
+    int i = k;
+    for (; i + 8 <= n_vocab; i += 8) {
+        __m256 v = _mm256_loadu_ps(logits + i);
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, v_kth, _CMP_GT_OQ));
+        if (__builtin_expect(mask != 0, 0)) {
+            while (mask) {
+                const int lane = __builtin_ctz(mask);
+                mask &= mask - 1;
+                const int idx = i + lane;
+                const float val = logits[idx];
+                if (val > kth) {
+                    fast_topk_sift_down(heap, kk, idx, val);
+                    kth = heap[0].logit;
+                    v_kth = _mm256_set1_ps(kth);
+                }
+            }
+        }
+    }
+    for (; i < n_vocab; ++i) {
+        const float val = logits[i];
+        if (val > kth) {
+            fast_topk_sift_down(heap, kk, i, val);
+            kth = heap[0].logit;
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+    });
+    return true;
+}
+#endif
+
+static bool fast_top_k_f32_scalar(const float * logits, int n_vocab, int k, std::vector<llama_token_data> & out) {
+    if (k <= 0 || k > n_vocab) {
+        return false;
+    }
+    out.resize((size_t) k);
+    for (int i = 0; i < k; ++i) {
+        const float v = logits[i];
+        if (std::isnan(v)) {
+            return false;
+        }
+        out[(size_t) i] = llama_token_data{ i, v, 0.0f };
+    }
+    if (k == 1) {
+        float best_v = out[0].logit;
+        int best_id = 0;
+        for (int i = 1; i < n_vocab; ++i) {
+            if (logits[i] > best_v) {
+                best_v = logits[i];
+                best_id = i;
+            }
+        }
+        out[0] = llama_token_data{ best_id, best_v, 0.0f };
+        return true;
+    }
+    std::make_heap(out.begin(), out.end(), fast_topk_worst_at_top);
+    llama_token_data * heap = out.data();
+    const size_t kk = (size_t) k;
+    float kth = heap[0].logit;
+    for (int i = k; i < n_vocab; ++i) {
+        const float val = logits[i];
+        if (val > kth) {
+            fast_topk_sift_down(heap, kk, i, val);
+            kth = heap[0].logit;
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+    });
+    return true;
+}
+
+static bool fast_top_k_f32(const float * logits, int n_vocab, int k, std::vector<llama_token_data> & out) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx2) {
+        return fast_top_k_f32_avx2(logits, n_vocab, k, out);
+    }
+#endif
+    return fast_top_k_f32_scalar(logits, n_vocab, k, out);
+}
+
+static bool common_sampler_fast_cpu_topk_enabled() {
+    static const bool enabled = []() {
+        const char * e = std::getenv("LLAMA_FAST_CPU_TOPK");
+        return e ? (std::atoi(e) != 0) : true;
+    }();
+    return enabled;
+}
+
 llama_token common_sampler_sample_from_outputs(common_sampler * gsmpl, const llama_sampling_outputs * outputs, int idx, bool grammar_first) {
     const auto tm = gsmpl->tm();
     const int n_vocab = llama_vocab_n_tokens(outputs->vocab);
@@ -920,16 +1124,69 @@ llama_token common_sampler_sample_from_outputs(common_sampler * gsmpl, const lla
         }
     }
 
-    gsmpl->set_logits(n_vocab, output);
-
-    // apply reasoning budget first
-    llama_sampler_apply(rbudget, &cur_p);
-
-    if (grammar_first && grammar_should_apply(gsmpl)) {
-        llama_sampler_apply(grmr, &cur_p);
+    // Direct AVX2 1-pass top-k / argmax fast path on raw logits:
+    // avoids writing n_vocab (~3 MiB) llama_token_data entries and calling std::nth_element
+    // when top-k (k <= 256) or greedy is the first active sampler in chain.
+    bool used_fast_topk = false;
+    if (common_sampler_fast_cpu_topk_enabled() &&
+        gsmpl->params.n_probs == 0 &&
+        !grammar_first &&
+        output.probs == nullptr &&
+        output.sampled_logits == nullptr &&
+        output.logits != nullptr &&
+        n_vocab > 64) {
+        bool rbudget_noop = (rbudget == nullptr);
+        if (!rbudget_noop) {
+            const auto st = common_reasoning_budget_get_state(rbudget);
+            rbudget_noop = (st != REASONING_BUDGET_FORCING && st != REASONING_BUDGET_WAITING_UTF8);
+        }
+        if (rbudget_noop) {
+            const int n_stages = llama_sampler_chain_n(chain);
+            int first_active = -1;
+            const char * first_name = nullptr;
+            for (int si = 0; si < n_stages; ++si) {
+                const llama_sampler * sub = llama_sampler_chain_get(chain, si);
+                const char * nm = sub ? llama_sampler_name(sub) : nullptr;
+                if (!nm || nm[0] == '?') {
+                    continue;
+                }
+                first_active = si;
+                first_name   = (nm[0] == '+') ? nm + 1 : nm;
+                break;
+            }
+            if (first_active >= 0 && first_name != nullptr) {
+                if (std::strcmp(first_name, "top-k") == 0 &&
+                    gsmpl->params.top_k > 0 && gsmpl->params.top_k <= 256 &&
+                    n_vocab > gsmpl->params.top_k * 8) {
+                    if (fast_top_k_f32(output.logits, n_vocab, gsmpl->params.top_k, gsmpl->cur)) {
+                        cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, true };
+                        for (int si = first_active + 1; si < n_stages; ++si) {
+                            llama_sampler_apply(llama_sampler_chain_get(chain, si), &cur_p);
+                        }
+                        used_fast_topk = (cur_p.selected >= 0 && (size_t) cur_p.selected < cur_p.size);
+                    }
+                } else if (std::strcmp(first_name, "greedy") == 0 && first_active == n_stages - 1) {
+                    if (fast_top_k_f32(output.logits, n_vocab, 1, gsmpl->cur)) {
+                        cur_p = { gsmpl->cur.data(), 1, 0, true };
+                        used_fast_topk = true;
+                    }
+                }
+            }
+        }
     }
 
-    llama_sampler_apply(chain, &cur_p);
+    if (!used_fast_topk) {
+        gsmpl->set_logits(n_vocab, output);
+
+        // apply reasoning budget first
+        llama_sampler_apply(rbudget, &cur_p);
+
+        if (grammar_first && grammar_should_apply(gsmpl)) {
+            llama_sampler_apply(grmr, &cur_p);
+        }
+
+        llama_sampler_apply(chain, &cur_p);
+    }
 
     id = cur_p.data[cur_p.selected].id;
 
