@@ -209,15 +209,86 @@ static bool lora_is_empty(const std::vector<common_adapter_lora_info> & lora) {
 } // anonymous namespace
 
 server_prompt_cache::~server_prompt_cache() {
-    if (disk_cfg.enabled) {
-        stop_disk_writer(ggml_time_ms() + 5000);
-        if (!disk_cfg.persist) {
-            std::error_code ec;
-            for (const auto & entry : disk_entries) {
-                std::filesystem::remove(entry.filepath, ec);
+    stop_disk_writer(ggml_time_ms() + 5000);
+    if (disk_cfg.enabled && !disk_cfg.persist) {
+        std::error_code ec;
+        for (const auto & entry : disk_entries) {
+            std::filesystem::remove(entry.filepath, ec);
+        }
+    }
+}
+
+void server_prompt_cache::ensure_bg_worker() {
+    if (!disk_writer_thread.joinable()) {
+        disk_stop = false;
+        disk_writer_thread = std::thread(&server_prompt_cache::disk_writer_loop, this);
+    }
+}
+
+void server_prompt_cache::enqueue_unlinks(std::vector<std::string> && paths) {
+    if (paths.empty()) {
+        return;
+    }
+    ensure_bg_worker();
+    bool fallback_sync = false;
+    {
+        std::lock_guard<std::mutex> lk(disk_mu);
+        if (disk_stop) {
+            fallback_sync = true;
+        } else {
+            for (auto & p : paths) {
+                disk_unlink_queue.push_back(std::move(p));
             }
         }
     }
+    if (fallback_sync) {
+        std::error_code ec;
+        for (const auto & p : paths) {
+            std::filesystem::remove(p, ec);
+        }
+    } else {
+        disk_cv.notify_one();
+    }
+}
+
+void server_prompt_cache::defer_free(std::shared_ptr<server_prompt_data> data) {
+    if (!data || data->size() < (4ull << 20)) {
+        return;
+    }
+    ensure_bg_worker();
+    {
+        std::lock_guard<std::mutex> lk(disk_mu);
+        if (disk_stop) {
+            return;
+        }
+        reclaim_data_queue.push_back(std::move(data));
+    }
+    disk_cv.notify_one();
+}
+
+void server_prompt_cache::defer_free(std::shared_ptr<const common_prompt_checkpoint> ckpt) {
+    if (!ckpt || ckpt->size() < (4ull << 20)) {
+        return;
+    }
+    ensure_bg_worker();
+    {
+        std::lock_guard<std::mutex> lk(disk_mu);
+        if (disk_stop) {
+            return;
+        }
+        reclaim_ckpt_queue.push_back(std::move(ckpt));
+    }
+    disk_cv.notify_one();
+}
+
+bool server_prompt_cache::contains_prompt(const server_prompt & prompt) const {
+    for (const auto & st : states) {
+        const int cur_lcp_len = st.prompt.tokens.get_common_prefix(prompt.tokens);
+        if (cur_lcp_len == (int) prompt.tokens.size() && are_lora_equal(st.prompt.lora, prompt.lora)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void server_prompt_cache::init_disk(const server_prompt_disk_config & cfg) {
@@ -361,8 +432,7 @@ void server_prompt_cache::init_disk(const server_prompt_disk_config & cfg) {
         }
     }
 
-    disk_stop = false;
-    disk_writer_thread = std::thread(&server_prompt_cache::disk_writer_loop, this);
+    ensure_bg_worker();
 
     SRV_INF("Tier-3 disk prompt cache initialized at %s (limit: %.1f MiB, persist: %s, restored: %zu entries / %.1f MiB in %.1f ms, cleaned: %zu)\n",
             disk_cfg.dir.c_str(),
@@ -511,27 +581,63 @@ void server_prompt_cache::flush_to_disk(int64_t budget_ms) {
 void server_prompt_cache::disk_writer_loop() {
     while (true) {
         server_prompt_disk_write_job job;
+        bool has_job = false;
         bool skip_obsolete = false;
+        std::vector<std::string> pending_unlinks;
+        std::vector<std::shared_ptr<server_prompt_data>>       free_data;
+        std::vector<std::shared_ptr<const common_prompt_checkpoint>> free_ckpts;
 
         {
             std::unique_lock<std::mutex> lk(disk_mu);
             disk_cv.wait(lk, [&]() {
-                return !disk_write_queue.empty() || disk_stop;
+                return !disk_write_queue.empty() ||
+                       !disk_unlink_queue.empty() ||
+                       !reclaim_data_queue.empty() ||
+                       !reclaim_ckpt_queue.empty() ||
+                       disk_stop;
             });
 
-            if (disk_write_queue.empty() && disk_stop) {
+            while (!disk_unlink_queue.empty()) {
+                pending_unlinks.push_back(std::move(disk_unlink_queue.front()));
+                disk_unlink_queue.pop_front();
+            }
+            while (!reclaim_data_queue.empty()) {
+                free_data.push_back(std::move(reclaim_data_queue.front()));
+                reclaim_data_queue.pop_front();
+            }
+            while (!reclaim_ckpt_queue.empty()) {
+                free_ckpts.push_back(std::move(reclaim_ckpt_queue.front()));
+                reclaim_ckpt_queue.pop_front();
+            }
+
+            if (!disk_write_queue.empty()) {
+                job = std::move(disk_write_queue.front());
+                disk_write_queue.pop_front();
+                has_job = true;
+
+                for (const auto & e : disk_entries) {
+                    if (e.id == job.id && e.obsolete) {
+                        skip_obsolete = true;
+                        break;
+                    }
+                }
+            } else if (disk_stop && pending_unlinks.empty() && free_data.empty() && free_ckpts.empty()) {
                 break;
             }
+        }
 
-            job = std::move(disk_write_queue.front());
-            disk_write_queue.pop_front();
-
-            for (const auto & e : disk_entries) {
-                if (e.id == job.id && e.obsolete) {
-                    skip_obsolete = true;
-                    break;
-                }
+        // Release large RAM buffers and unlink obsolete disk files off the inference thread
+        free_data.clear();
+        free_ckpts.clear();
+        if (!pending_unlinks.empty()) {
+            std::error_code ec;
+            for (const auto & p : pending_unlinks) {
+                std::filesystem::remove(p, ec);
             }
+        }
+
+        if (!has_job) {
+            continue;
         }
 
         const size_t job_bytes = job.state.size();
@@ -619,8 +725,10 @@ bool server_prompt_cache::write_disk_file(const std::string & filepath, uint64_t
     hdr.entry_id      = entry_id;
     hdr.last_used_us  = last_used_us;
     hdr.tokens_bytes  = tok_blob.size();
-    hdr.main_bytes    = st.data.main.size();
-    hdr.drft_bytes    = st.data.drft.size();
+    const auto & main_vec = st.data->main;
+    const auto & drft_vec = st.data->drft;
+    hdr.main_bytes    = main_vec.size();
+    hdr.drft_bytes    = drft_vec.size();
     hdr.n_checkpoints = (uint32_t) st.prompt.checkpoints.size();
     hdr.reserved      = 0;
 
@@ -633,10 +741,10 @@ bool server_prompt_cache::write_disk_file(const std::string & filepath, uint64_t
     bool ok = write_all(fp, &hdr, sizeof(hdr)) &&
               write_all(fp, tok_blob.data(), tok_blob.size()) &&
               (ckpt_offs.empty() || write_all(fp, ckpt_offs.data(), ckpt_offs.size() * sizeof(int64_t))) &&
-              write_all(fp, st.data.main.data(), st.data.main.size()) &&
-              write_all(fp, st.data.drft.data(), st.data.drft.size());
+              write_all(fp, main_vec.data(), main_vec.size()) &&
+              write_all(fp, drft_vec.data(), drft_vec.size());
 
-    size_t total = sizeof(hdr) + tok_blob.size() + ckpt_offs.size() * sizeof(int64_t) + st.data.main.size() + st.data.drft.size();
+    size_t total = sizeof(hdr) + tok_blob.size() + ckpt_offs.size() * sizeof(int64_t) + main_vec.size() + drft_vec.size();
 
     if (ok) {
         for (const auto & ckpt : st.prompt.checkpoints) {
@@ -814,10 +922,7 @@ void server_prompt_cache::prune_obsolete_disk_prefixes(const server_tokens & tok
         }
     }
 
-    std::error_code ec;
-    for (const auto & p : to_unlink) {
-        std::filesystem::remove(p, ec);
-    }
+    enqueue_unlinks(std::move(to_unlink));
 }
 
 void server_prompt_cache::evict_disk_lru_locked(size_t reserve_bytes) {
@@ -825,24 +930,21 @@ void server_prompt_cache::evict_disk_lru_locked(size_t reserve_bytes) {
     (void) reserve_bytes;
 }
 
-void server_prompt_cache::spill_front_to_disk() {
-    if (states.empty()) {
+void server_prompt_cache::enqueue_write_through(const server_prompt_cache_state & st) {
+    static const size_t min_tokens = []() -> size_t {
+        const char * e = std::getenv("LLAMA_SERVER_DISK_WRITE_THROUGH_MIN_TOKENS");
+        return e ? (size_t) std::max(0, std::atoi(e)) : 2048u;
+    }();
+    if (!disk_persist_enabled() || min_tokens == 0 || st.prompt.tokens.size() < min_tokens || !lora_is_empty(st.prompt.lora) || !st.data) {
         return;
     }
 
-    server_prompt_cache_state evicted = std::move(states.front());
-    states.pop_front();
-
-    if (!disk_cfg.enabled || evicted.prompt.tokens.empty() || !lora_is_empty(evicted.prompt.lora)) {
-        return;
-    }
-
-    const size_t est_bytes = evicted.size();
+    const size_t est_bytes = st.size();
     if (disk_cfg.limit_bytes > 0 && est_bytes > disk_cfg.limit_bytes) {
-        SRV_WRN("Tier-3 disk prompt cache: evicted entry (%.1f MiB) exceeds disk limit (%.1f MiB), dropping\n",
-                est_bytes / (1024.0 * 1024.0), disk_cfg.limit_bytes / (1024.0 * 1024.0));
         return;
     }
+
+    ensure_bg_worker();
 
     std::vector<std::string> to_unlink;
     bool enqueued = false;
@@ -854,23 +956,21 @@ void server_prompt_cache::spill_front_to_disk() {
             return;
         }
 
-        // skip if already fully contained on disk
+        // skip if already fully contained on disk or pending
         for (const auto & e : disk_entries) {
-            if (!e.obsolete && !e.failed && e.tokens.get_common_prefix(evicted.prompt.tokens) == evicted.prompt.tokens.size()) {
+            if (!e.obsolete && !e.failed && e.tokens.get_common_prefix(st.prompt.tokens) == st.prompt.tokens.size()) {
                 return;
             }
         }
 
-        // drop backpressure if async queue is already saturated
+        // respect async backpressure so write-through never piles up unbounded jobs
         if (disk_pending_bytes + est_bytes > DISK_CACHE_MAX_PENDING && !disk_write_queue.empty()) {
-            SRV_WRN("Tier-3 disk prompt cache: async write queue full (%.1f MiB pending), dropping spill\n",
-                    disk_pending_bytes / (1024.0 * 1024.0));
             return;
         }
 
-        // prune any disk entry that is a prefix of this spilled state
+        // prune any existing disk entry that is a strict prefix of this longer state
         for (auto it = disk_entries.begin(); it != disk_entries.end(); ) {
-            if (!it->obsolete && !it->failed && it->tokens.get_common_prefix(evicted.prompt.tokens) == it->tokens.size()) {
+            if (!it->obsolete && !it->failed && it->tokens.get_common_prefix(st.prompt.tokens) == it->tokens.size()) {
                 if (it->pending) {
                     it->obsolete = true;
                     ++it;
@@ -891,9 +991,9 @@ void server_prompt_cache::spill_front_to_disk() {
         server_prompt_disk_entry entry;
         entry.id           = new_id;
         entry.filepath     = filepath;
-        entry.tokens       = evicted.prompt.tokens.clone();
-        entry.ckpt_n_tokens.reserve(evicted.prompt.checkpoints.size());
-        for (const auto & ckpt : evicted.prompt.checkpoints) {
+        entry.tokens       = st.prompt.tokens.clone();
+        entry.ckpt_n_tokens.reserve(st.prompt.checkpoints.size());
+        for (const auto & ckpt : st.prompt.checkpoints) {
             entry.ckpt_n_tokens.push_back(ckpt->n_tokens);
         }
         entry.file_size    = 0;
@@ -902,26 +1002,140 @@ void server_prompt_cache::spill_front_to_disk() {
         entry.pending      = true;
         disk_entries.push_back(std::move(entry));
 
+        // zero-copy snapshot: shares immutable data + checkpoints via shared_ptr
+        server_prompt_cache_state snap;
+        snap.prompt.tokens      = st.prompt.tokens.clone();
+        snap.prompt.checkpoints = st.prompt.checkpoints;
+        snap.prompt.lora        = st.prompt.lora;
+        snap.data               = st.data;
+
         disk_write_queue.push_back({
             new_id,
             filepath,
             now_us,
-            std::move(evicted),
+            std::move(snap),
         });
         disk_pending_bytes += est_bytes;
         enqueued = true;
     }
 
     if (enqueued) {
-        SRV_INF("Tier-3 disk prompt cache: spilling evicted RAM entry %llu (%.1f MiB) to NVMe asynchronously\n",
-                (unsigned long long) new_id, est_bytes / (1024.0 * 1024.0));
+        SRV_TRC("Tier-3 disk prompt cache: write-through entry %llu (%zu tokens, %.1f MiB) queued asynchronously\n",
+                (unsigned long long) new_id, st.prompt.tokens.size(), est_bytes / (1024.0 * 1024.0));
         disk_cv.notify_one();
     }
 
-    std::error_code ec;
-    for (const auto & p : to_unlink) {
-        std::filesystem::remove(p, ec);
+    enqueue_unlinks(std::move(to_unlink));
+}
+
+void server_prompt_cache::spill_front_to_disk() {
+    if (states.empty()) {
+        return;
     }
+
+    server_prompt_cache_state evicted = std::move(states.front());
+    states.pop_front();
+
+    auto defer_evicted = [&]() {
+        defer_free(std::move(evicted.data));
+        for (auto & ckpt : evicted.prompt.checkpoints) {
+            defer_free(std::move(ckpt));
+        }
+    };
+
+    if (!disk_cfg.enabled || evicted.prompt.tokens.empty() || !lora_is_empty(evicted.prompt.lora)) {
+        defer_evicted();
+        return;
+    }
+
+    const size_t est_bytes = evicted.size();
+    if (disk_cfg.limit_bytes > 0 && est_bytes > disk_cfg.limit_bytes) {
+        SRV_WRN("Tier-3 disk prompt cache: evicted entry (%.1f MiB) exceeds disk limit (%.1f MiB), dropping\n",
+                est_bytes / (1024.0 * 1024.0), disk_cfg.limit_bytes / (1024.0 * 1024.0));
+        defer_evicted();
+        return;
+    }
+
+    std::vector<std::string> to_unlink;
+    bool enqueued = false;
+    uint64_t new_id = 0;
+
+    {
+        std::lock_guard<std::mutex> lk(disk_mu);
+        bool skip = disk_stop;
+
+        // skip if already fully contained on disk
+        if (!skip) {
+            for (const auto & e : disk_entries) {
+                if (!e.obsolete && !e.failed && e.tokens.get_common_prefix(evicted.prompt.tokens) == evicted.prompt.tokens.size()) {
+                    skip = true;
+                    break;
+                }
+            }
+        }
+
+        // drop backpressure if async queue is already saturated
+        if (!skip && disk_pending_bytes + est_bytes > DISK_CACHE_MAX_PENDING && !disk_write_queue.empty()) {
+            SRV_WRN("Tier-3 disk prompt cache: async write queue full (%.1f MiB pending), dropping spill\n",
+                    disk_pending_bytes / (1024.0 * 1024.0));
+            skip = true;
+        }
+
+        if (!skip) {
+            // prune any disk entry that is a prefix of this spilled state
+            for (auto it = disk_entries.begin(); it != disk_entries.end(); ) {
+                if (!it->obsolete && !it->failed && it->tokens.get_common_prefix(evicted.prompt.tokens) == it->tokens.size()) {
+                    if (it->pending) {
+                        it->obsolete = true;
+                        ++it;
+                    } else {
+                        to_unlink.push_back(it->filepath);
+                        disk_total_bytes = disk_total_bytes >= it->file_size ? (disk_total_bytes - it->file_size) : 0;
+                        it = disk_entries.erase(it);
+                    }
+                } else {
+                    ++it;
+                }
+            }
+
+            new_id = disk_next_id++;
+            const int64_t now_us = disk_now_us();
+            const std::string filepath = disk_entry_filepath(disk_cfg.dir, new_id);
+
+            server_prompt_disk_entry entry;
+            entry.id           = new_id;
+            entry.filepath     = filepath;
+            entry.tokens       = evicted.prompt.tokens.clone();
+            entry.ckpt_n_tokens.reserve(evicted.prompt.checkpoints.size());
+            for (const auto & ckpt : evicted.prompt.checkpoints) {
+                entry.ckpt_n_tokens.push_back(ckpt->n_tokens);
+            }
+            entry.file_size    = 0;
+            entry.est_size     = est_bytes;
+            entry.last_used_us = now_us;
+            entry.pending      = true;
+            disk_entries.push_back(std::move(entry));
+
+            disk_write_queue.push_back({
+                new_id,
+                filepath,
+                now_us,
+                std::move(evicted),
+            });
+            disk_pending_bytes += est_bytes;
+            enqueued = true;
+        }
+    }
+
+    if (enqueued) {
+        SRV_INF("Tier-3 disk prompt cache: spilling evicted RAM entry %llu (%.1f MiB) to NVMe asynchronously\n",
+                (unsigned long long) new_id, est_bytes / (1024.0 * 1024.0));
+        disk_cv.notify_one();
+    } else {
+        defer_evicted();
+    }
+
+    enqueue_unlinks(std::move(to_unlink));
 }
 
 int server_prompt_cache::effective_prefix_len(const server_tokens & cached_tokens, const std::vector<int64_t> & ckpt_n_tokens, int lcp, size_t new_size) const {
@@ -1065,6 +1279,10 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         if (len == (int) it->prompt.tokens.size() && are_lora_equal(it->prompt.lora, prompt.lora)) {
             SRV_TRC(" - removing obsolete cached prompt with length %d\n", len);
 
+            defer_free(std::move(it->data));
+            for (auto & ckpt : it->prompt.checkpoints) {
+                defer_free(std::move(ckpt));
+            }
             it = states.erase(it);
         } else {
             ++it;
@@ -1104,16 +1322,17 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         return nullptr;
     }
 
+    auto state_data = std::make_shared<server_prompt_data>();
+    state_data->main = std::move(state_data_tgt);
+    state_data->drft = std::move(state_data_dft);
+
     states.push_back({
         /*.prompt =*/ {
             /*.tokens      =*/ prompt.tokens.clone(),
             /*.checkpoints =*/ prompt.checkpoints,
             /*.lora        =*/ prompt.lora,
         },
-        /*.data   =*/ {
-            /*.main =*/ std::move(state_data_tgt),
-            /*.drft =*/ std::move(state_data_dft),
-        },
+        /*.data   =*/ std::move(state_data),
     });
 
     return &states.back();
@@ -1547,7 +1766,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         const int64_t t_start = ggml_time_us();
 
         {
-            const auto & data = it_best->data.main;
+            const auto & data = it_best->data->main;
 
             const size_t size = data.size();
             const size_t n = llama_state_seq_set_data_ext(ctx_tgt, data.data(), size, id_slot, 0);
@@ -1559,7 +1778,7 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
         }
 
         {
-            const auto & data = it_best->data.drft;
+            const auto & data = it_best->data->drft;
 
             if (!data.empty()) {
                 GGML_ASSERT(ctx_dft);

@@ -69,10 +69,10 @@ struct server_prompt_data {
 
 struct server_prompt_cache_state {
     server_prompt prompt;
-    server_prompt_data data;
+    std::shared_ptr<server_prompt_data> data = std::make_shared<server_prompt_data>();
 
     size_t size() const {
-        size_t res = data.size();
+        size_t res = data ? data->size() : 0;
 
         for (const auto & ckpt : prompt.checkpoints) {
             res += ckpt->size();
@@ -142,10 +142,13 @@ struct server_prompt_cache {
     server_prompt_disk_config                disk_cfg;
     mutable std::mutex                       disk_mu;
     std::condition_variable                  disk_cv;
-    std::list<server_prompt_disk_entry>      disk_entries;
-    std::deque<server_prompt_disk_write_job> disk_write_queue;
-    std::thread                              disk_writer_thread;
-    bool                                     disk_stop          = false;
+    std::list<server_prompt_disk_entry>                   disk_entries;
+    std::deque<server_prompt_disk_write_job>              disk_write_queue;
+    std::deque<std::string>                               disk_unlink_queue;
+    std::deque<std::shared_ptr<server_prompt_data>>       reclaim_data_queue;
+    std::deque<std::shared_ptr<const common_prompt_checkpoint>> reclaim_ckpt_queue;
+    std::thread                                           disk_writer_thread;
+    bool                                                  disk_stop          = false;
     uint64_t                                 disk_next_id       = 1;
     size_t                                   disk_total_bytes   = 0;
     size_t                                   disk_pending_bytes = 0;
@@ -159,6 +162,16 @@ struct server_prompt_cache {
 
     // drain background writer and (when persist is enabled) flush RAM states MRU-first to disk
     void flush_to_disk(int64_t budget_ms = 20000);
+
+    // zero-copy async write-through to Tier-3 NVMe after a Tier-2 RAM save completes
+    void enqueue_write_through(const server_prompt_cache_state & st);
+
+    // offload large buffer munmap/destructions onto the background worker thread
+    void defer_free(std::shared_ptr<server_prompt_data> data);
+    void defer_free(std::shared_ptr<const common_prompt_checkpoint> ckpt);
+
+    // fast check before calling llama_state_seq_get_size_ext
+    bool contains_prompt(const server_prompt & prompt) const;
 
     size_t size() const;
 
@@ -181,6 +194,8 @@ struct server_prompt_cache {
     void update();
 
 private:
+    void ensure_bg_worker();
+    void enqueue_unlinks(std::vector<std::string> && paths);
     void disk_writer_loop();
     void stop_disk_writer(int64_t deadline_ms);
     void spill_front_to_disk();
