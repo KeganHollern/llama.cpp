@@ -4676,11 +4676,14 @@ private:
                         const int32_t grammar_jump_min = grammar_jump_min_env >= 0
                             ? grammar_jump_min_env
                             : (neural_n_max > 0 ? std::max<int32_t>(2, neural_n_max - 1) : 2);
+                        const int32_t ext_draft_max = std::min<int32_t>(
+                            n_draft_max,
+                            params_base.n_outputs_max_per_seq > 1 ? (int32_t) params_base.n_outputs_max_per_seq - 1 : 0);
                         bool used_external_draft = false;
                         slot.spec_draft_external        = false;
                         slot.spec_draft_from_prediction = false;
-                        if (grammar_jump_min > 0 && slot.smpl && common_sampler_grammar_active(slot.smpl.get())) {
-                            const int32_t jmax = std::min(n_draft_max, grammar_jump_max);
+                        if (grammar_jump_min > 0 && ext_draft_max >= grammar_jump_min && slot.smpl && common_sampler_grammar_active(slot.smpl.get())) {
+                            const int32_t jmax = std::min(ext_draft_max, grammar_jump_max);
                             llama_tokens forced = common_sampler_grammar_get_forced_tokens(slot.smpl.get(), jmax, nullptr);
                             if ((int32_t) forced.size() >= grammar_jump_min) {
                                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
@@ -4693,7 +4696,7 @@ private:
 
                         // Ticket 4: OpenAI Predicted Outputs ("prediction") fast-apply drafter
                         if (!used_external_draft && !slot.prediction_tokens.empty()) {
-                            llama_tokens pred_draft = slot.draft_from_prediction(n_draft_max);
+                            llama_tokens pred_draft = slot.draft_from_prediction(ext_draft_max);
                             if (!pred_draft.empty()) {
                                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
                                 slot.spec_draft                 = std::move(pred_draft);
