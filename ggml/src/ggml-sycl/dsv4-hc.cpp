@@ -1,5 +1,6 @@
 #include "ggml-impl.h"
 #include "dsv4-hc.hpp"
+#include "ggml-sycl/presets.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -360,6 +361,7 @@ static void dsv4_hc_post_f32_sycl(
 // Fused [SCALE(scale_in) ->] SIGMOID -> SCALE(scale_out) -> DSV4_HC_POST(identity) -> RMS_NORM -> MUL(w_norm).
 // One work-group per (ih, it) row of n_embd elements; holds at most 2 float4s per work-item in registers
 // and writes both hc_dst (residual stream) and norm_dst (normed * w_norm) without re-reading hc_dst.
+template <bool EMIT_Q8_SOA = false>
 static void dsv4_hc_post_gate_rms_norm_mul_f32_sycl(
         const float * x, const float * residual, const float * post, const float * w_norm,
         float * hc_dst, float * norm_dst,
@@ -370,7 +372,8 @@ static void dsv4_hc_post_gate_rms_norm_mul_f32_sycl(
         int64_t sh1, int64_t sh2,
         int64_t sd1, int64_t sd2,
         float scale_in, float scale_out, float eps,
-        int wg, queue_ptr stream) {
+        int wg, queue_ptr stream,
+        void * q8_out = nullptr, int kx_q8 = 0, int kx_padded_q8 = 0) {
     const int n4 = n_embd / 4;
     const int nwarps = wg / WARP_SIZE;
     const sycl::range<3> global_dims(1, (size_t) n_tokens, (size_t) hc);
@@ -432,7 +435,36 @@ static void dsv4_hc_post_gate_rms_norm_mul_f32_sycl(
                     const int i = tid + k * wg;
                     if (i < n4) {
                         h4[i] = v[k];
-                        d4[i] = (inv_rms * v[k]) * w4[i];
+                        const sycl::float4 r = (inv_rms * v[k]) * w4[i];
+                        d4[i] = r;
+                        if constexpr (EMIT_Q8_SOA) {
+                            float bsum = r.x() + r.y() + r.z() + r.w();
+                            float bmax = sycl::fmax(sycl::fmax(sycl::fabs(r.x()), sycl::fabs(r.y())),
+                                                    sycl::fmax(sycl::fabs(r.z()), sycl::fabs(r.w())));
+                            const auto sg = item_ct1.get_sub_group();
+                            bsum += sycl::permute_group_by_xor(sg, bsum, 1);
+                            bsum += sycl::permute_group_by_xor(sg, bsum, 2);
+                            bsum += sycl::permute_group_by_xor(sg, bsum, 4);
+                            bmax  = sycl::fmax(bmax, sycl::permute_group_by_xor(sg, bmax, 1));
+                            bmax  = sycl::fmax(bmax, sycl::permute_group_by_xor(sg, bmax, 2));
+                            bmax  = sycl::fmax(bmax, sycl::permute_group_by_xor(sg, bmax, 4));
+                            const float qd = (bmax == 0.0f) ? 1.0f : (bmax / 127.0f);
+                            const sycl::vec<int8_t, 4> q4(
+                                (int8_t) sycl::round(r.x() / qd),
+                                (int8_t) sycl::round(r.y() / qd),
+                                (int8_t) sycl::round(r.z() / qd),
+                                (int8_t) sycl::round(r.w() / qd));
+                            const float  d_out   = (bmax == 0.0f) ? 0.0f : qd;
+                            const int    b_glob  = ih * (n_embd / QK8_1) + (i >> 3);
+                            const int    off     = (i & 7) << 2;
+                            const size_t row_off = (size_t) it * (size_t) (kx_padded_q8 / QK8_1) * sizeof(block_q8_1);
+                            char *       rptr    = (char *) q8_out + row_off;
+                            *reinterpret_cast<sycl::vec<int8_t, 4> *>(rptr + (size_t) b_glob * QK8_1 + off) = q4;
+                            if ((i & 7) == 0) {
+                                *reinterpret_cast<sycl::half2 *>(rptr + (size_t) kx_q8 + (size_t) b_glob * sizeof(sycl::half2)) =
+                                    sycl::half2(sycl::half(d_out), sycl::half(bsum));
+                            }
+                        }
                     }
                 }
             });
@@ -774,7 +806,8 @@ static bool match_hc_post_shape(const ggml_cgraph * cgraph, int node_idx, hc_pos
     return true;
 }
 
-int ggml_sycl_try_fuse_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx) {
+int ggml_sycl_try_fuse_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx,
+                               bool allow_q8_emit, const void ** out_q8_keep_ptr) {
     hc_post_match m;
     if (!match_hc_post_shape(cgraph, node_idx, m)) {
         return 0;
@@ -815,24 +848,95 @@ int ggml_sycl_try_fuse_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cg
             (hc_tensors_overlap(m.mul, residual) && m.mul->data != residual->data);
 
         if (ptrs_ok && !alias_bad) {
-            scope_op_debug_print scope_dbg_print(__func__, m.mul, /*num_src=*/2, " : fused hc_post_gate + rms_norm + mul");
+            static const int enable_norm_q8  = ggml_sycl_get_env("GGML_SYCL_NORM_Q8", 1);
+            static const int enable_q8_cache = ggml_sycl_get_env("GGML_SYCL_Q8_1_CACHE", 1);
+            const int64_t n_embd   = x->ne[0];
+            const int64_t hc       = residual->ne[1];
+            const int64_t n_tokens = x->ne[1];
+            const int64_t kx_q8    = hc * n_embd;
+            const int64_t kx_pad   = GGML_PAD(kx_q8, MATRIX_ROW_PADDING);
+            const size_t  q8_bytes = (size_t) n_tokens * (size_t) kx_pad * sizeof(block_q8_1) / QK8_1;
+            const bool    want_q8  =
+                enable_norm_q8 && enable_q8_cache && allow_q8_emit &&
+                out_q8_keep_ptr != nullptr &&
+                n_tokens > 8 && n_tokens <= g_ggml_sycl_xmx_max_cols &&
+                (n_embd % 64) == 0 && (n4 % WARP_SIZE) == 0 && (wg % WARP_SIZE) == 0 &&
+                (m.mul->nb[1] / sizeof(float)) == (size_t) n_embd &&
+                (m.mul->nb[2] / sizeof(float)) == (size_t) kx_q8 &&
+                q8_bytes > 0 && q8_bytes <= (16ULL * 1024ULL * 1024ULL);
+
+            void * q8_buf = nullptr;
+            if (want_q8) {
+                // Only emit Q8_1_SOA if a nearby consumer MUL_MAT reads m.mul as quantized Q8_0
+                const int scan_end = std::min(cgraph->n_nodes, node_idx + m.skip + 16);
+                bool has_q8_consumer = false;
+                for (int k = node_idx + m.skip + 1; k < scan_end; ++k) {
+                    const ggml_tensor * cn = cgraph->nodes[k];
+                    if (cn->op == GGML_OP_MUL_MAT && cn->src[0]->type == GGML_TYPE_Q8_0) {
+                        const ggml_tensor * s1 = cn->src[1];
+                        if (s1->data == m.mul->data && s1->ne[0] == kx_q8 && s1->ne[1] == n_tokens) {
+                            const auto * ex = static_cast<const ggml_tensor_extra_gpu *>(cn->src[0]->extra);
+                            if (ex && ex->optimized_feature.reorder) {
+                                has_q8_consumer = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (has_q8_consumer) {
+                    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+                    q8_buf = ctx.q8_1_cache.slots[1].ensure_buf(q8_bytes, ctx.stream());
+                }
+            }
+
+            scope_op_debug_print scope_dbg_print(__func__, m.mul, /*num_src=*/2,
+                                                 q8_buf ? " : fused hc_post_gate + rms_norm + mul + q8_1"
+                                                        : " : fused hc_post_gate + rms_norm + mul");
             SYCL_CHECK(ggml_sycl_set_device(ctx.device));
-            dsv4_hc_post_gate_rms_norm_mul_f32_sycl(
-                (const float *) x->data,
-                (const float *) residual->data,
-                (const float *) post_in->data,
-                (const float *) m.w_norm->data,
-                (float *) m.hc_post->data,
-                (float *) m.mul->data,
-                (int) x->ne[0], (int) residual->ne[1], (int) x->ne[1], (int) m.w_norm->ne[1],
-                x->nb[1] / sizeof(float),
-                residual->nb[1] / sizeof(float), residual->nb[2] / sizeof(float),
-                post_in->nb[0] / sizeof(float), post_in->nb[1] / sizeof(float),
-                m.w_norm->nb[1] / sizeof(float),
-                m.hc_post->nb[1] / sizeof(float), m.hc_post->nb[2] / sizeof(float),
-                m.mul->nb[1] / sizeof(float), m.mul->nb[2] / sizeof(float),
-                m.scale_in, m.scale_out, m.eps,
-                wg, ctx.stream());
+            if (q8_buf != nullptr) {
+                dsv4_hc_post_gate_rms_norm_mul_f32_sycl<true>(
+                    (const float *) x->data,
+                    (const float *) residual->data,
+                    (const float *) post_in->data,
+                    (const float *) m.w_norm->data,
+                    (float *) m.hc_post->data,
+                    (float *) m.mul->data,
+                    (int) n_embd, (int) hc, (int) n_tokens, (int) m.w_norm->ne[1],
+                    x->nb[1] / sizeof(float),
+                    residual->nb[1] / sizeof(float), residual->nb[2] / sizeof(float),
+                    post_in->nb[0] / sizeof(float), post_in->nb[1] / sizeof(float),
+                    m.w_norm->nb[1] / sizeof(float),
+                    m.hc_post->nb[1] / sizeof(float), m.hc_post->nb[2] / sizeof(float),
+                    m.mul->nb[1] / sizeof(float), m.mul->nb[2] / sizeof(float),
+                    m.scale_in, m.scale_out, m.eps,
+                    wg, ctx.stream(), q8_buf, (int) kx_q8, (int) kx_pad);
+                auto & slot = ctx.q8_1_cache.slots[1];
+                slot.src1_ptr        = m.mul->data;
+                slot.src1_bytes      = ggml_nbytes(m.mul);
+                slot.ne10            = kx_q8;
+                slot.nrows1          = n_tokens;
+                slot.padded_col_size = kx_pad;
+                slot.valid           = true;
+                ctx.q8_1_cache.slots[0].invalidate_if_overlaps(m.mul->data, ggml_nbytes(m.mul));
+                *out_q8_keep_ptr     = m.mul->data;
+            } else {
+                dsv4_hc_post_gate_rms_norm_mul_f32_sycl<false>(
+                    (const float *) x->data,
+                    (const float *) residual->data,
+                    (const float *) post_in->data,
+                    (const float *) m.w_norm->data,
+                    (float *) m.hc_post->data,
+                    (float *) m.mul->data,
+                    (int) n_embd, (int) hc, (int) n_tokens, (int) m.w_norm->ne[1],
+                    x->nb[1] / sizeof(float),
+                    residual->nb[1] / sizeof(float), residual->nb[2] / sizeof(float),
+                    post_in->nb[0] / sizeof(float), post_in->nb[1] / sizeof(float),
+                    m.w_norm->nb[1] / sizeof(float),
+                    m.hc_post->nb[1] / sizeof(float), m.hc_post->nb[2] / sizeof(float),
+                    m.mul->nb[1] / sizeof(float), m.mul->nb[2] / sizeof(float),
+                    m.scale_in, m.scale_out, m.eps,
+                    wg, ctx.stream());
+            }
             return m.skip;
         }
         // Downgrade cleanly to the 3/4-op hc_post_gate path (skip drops by 2)

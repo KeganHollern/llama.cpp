@@ -19,7 +19,8 @@ void ggml_sycl_op_norm(ggml_backend_sycl_context& ctx, ggml_tensor* dst);
 
 void ggml_sycl_op_rms_norm(ggml_backend_sycl_context& ctx, ggml_tensor* dst);
 
-void ggml_sycl_op_rms_norm_fused(ggml_backend_sycl_context& ctx, ggml_tensor* dst, ggml_tensor* mul);
+bool ggml_sycl_op_rms_norm_fused(ggml_backend_sycl_context& ctx, ggml_tensor* dst, ggml_tensor* mul,
+                                 const ggml_sycl_q8_1_emit_spec * q8_spec = nullptr);
 
 void ggml_sycl_op_rms_norm_mul_silu_fused(ggml_backend_sycl_context & ctx, ggml_tensor * rms_node,
                                           ggml_tensor * mul_w, ggml_tensor * silu_node, ggml_tensor * mul_out);
@@ -40,7 +41,9 @@ void ggml_sycl_op_rms_norm_triple_fused(ggml_backend_sycl_context & ctx,
 bool ggml_sycl_op_add_rms_norm_fused(ggml_backend_sycl_context & ctx,
                                      ggml_tensor *               add,
                                      ggml_tensor *               rms,
-                                     ggml_tensor *               mul);
+                                     ggml_tensor *               mul,
+                                     const ggml_sycl_q8_1_emit_spec * q8_spec = nullptr,
+                                     bool *                      q8_emitted = nullptr);
 
 void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context& ctx, ggml_tensor* dst);
 

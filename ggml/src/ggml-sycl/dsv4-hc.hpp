@@ -10,7 +10,8 @@ void ggml_sycl_op_dsv4_hc_post(ggml_backend_sycl_context & ctx, ggml_tensor * ds
 
 // Fused HC post-gate (+ optional RMS_NORM + MUL) and HC scale (+ optional VIEW) + SiLU.
 // Returns the number of extra cgraph nodes consumed (> 0) on match, or 0 if declined.
-int ggml_sycl_try_fuse_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx);
+int ggml_sycl_try_fuse_hc_post(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx,
+                               bool allow_q8_emit = false, const void ** out_q8_keep_ptr = nullptr);
 int ggml_sycl_try_fuse_hc_scale_silu(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx);
 int ggml_sycl_try_fuse_hc_up_pre(ggml_backend_sycl_context & ctx, ggml_cgraph * cgraph, int node_idx);
 

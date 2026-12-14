@@ -535,6 +535,14 @@ struct sdpa_partition {
 };
 #endif
 
+struct ggml_sycl_q8_1_emit_spec {
+    void *  buf       = nullptr;
+    int     slot_idx  = -1; // 0: plain block_q8_1, 1: quantize_and_reorder_q8_1_soa
+    int64_t kx        = 0;
+    int64_t kx_padded = 0;
+    int64_t nrows     = 0;
+};
+
 struct ggml_backend_sycl_context {
     int device;
     std::string name;
@@ -696,8 +704,31 @@ struct ggml_backend_sycl_context {
         bool          valid           = false;
 
         void invalidate() { valid = false; }
-        void invalidate_if_overlaps(const void * ptr, size_t nbytes) {
+        void * ensure_buf(size_t q8_bytes, sycl::queue * stream) {
+            if (dev_buf_cap < q8_bytes) {
+                if (dev_buf != nullptr && alloc_queue != nullptr) {
+                    try {
+                        alloc_queue->wait();
+                        sycl::free(dev_buf, *alloc_queue);
+                    } catch (...) {}
+                    dev_buf = nullptr;
+                    dev_buf_cap = 0;
+                }
+                const size_t alloc_bytes = std::max(q8_bytes, (size_t) (256 * 1024));
+                void * p = sycl::malloc_device(alloc_bytes, *stream);
+                if (p != nullptr) {
+                    dev_buf     = p;
+                    dev_buf_cap = alloc_bytes;
+                    alloc_queue = stream;
+                }
+            }
+            return (dev_buf != nullptr && dev_buf_cap >= q8_bytes) ? dev_buf : nullptr;
+        }
+        void invalidate_if_overlaps(const void * ptr, size_t nbytes, const void * keep_ptr = nullptr) {
             if (!valid || ptr == nullptr || nbytes == 0) {
+                return;
+            }
+            if (keep_ptr != nullptr && src1_ptr == keep_ptr) {
                 return;
             }
             const uintptr_t a0 = (uintptr_t) src1_ptr;
@@ -732,9 +763,9 @@ struct ggml_backend_sycl_context {
         bool any_valid() const {
             return slots[0].valid || slots[1].valid;
         }
-        void invalidate_if_overlaps(const void * ptr, size_t nbytes) {
-            slots[0].invalidate_if_overlaps(ptr, nbytes);
-            slots[1].invalidate_if_overlaps(ptr, nbytes);
+        void invalidate_if_overlaps(const void * ptr, size_t nbytes, const void * keep_ptr = nullptr) {
+            slots[0].invalidate_if_overlaps(ptr, nbytes, keep_ptr);
+            slots[1].invalidate_if_overlaps(ptr, nbytes, keep_ptr);
         }
         void release() {
             slots[0].release();
