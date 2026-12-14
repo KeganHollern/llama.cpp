@@ -241,6 +241,10 @@ public:
     const llama_tokens & get_tokens() const;
 
     llama_tokens get_text_tokens() const;
+    const llama_tokens & get_text_tokens_view() const {
+        GGML_ASSERT(!has_media());
+        return tokens;
+    }
 
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);

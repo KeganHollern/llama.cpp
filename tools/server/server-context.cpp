@@ -4312,7 +4312,7 @@ private:
 
                 if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id,
-                            slot.prompt.tokens.has_media() ? slot.prompt.tokens.get_text_tokens() : slot.prompt.tokens.get_tokens());
+                            slot.prompt.tokens.has_media() ? slot.prompt.tokens.get_text_tokens() : slot.prompt.tokens.get_text_tokens_view());
                 }
             }
         });
@@ -4490,7 +4490,7 @@ private:
                             const llama_tokens * spec_prompt_ptr = &slot.spec_prompt;
                             if (common_speculative_need_prompt(spec.get())) {
                                 if (!slot.prompt.tokens.has_media()) {
-                                    spec_prompt_ptr = &slot.prompt.tokens.get_tokens();
+                                    spec_prompt_ptr = &slot.prompt.tokens.get_text_tokens_view();
                                 } else {
                                     slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
                                 }
@@ -5671,7 +5671,7 @@ private:
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id,
-                            slot.prompt.tokens.has_media() ? slot.prompt.tokens.get_text_tokens() : slot.prompt.tokens.get_tokens());
+                            slot.prompt.tokens.has_media() ? slot.prompt.tokens.get_text_tokens() : slot.prompt.tokens.get_text_tokens_view());
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;
