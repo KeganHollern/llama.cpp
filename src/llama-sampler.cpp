@@ -2957,6 +2957,24 @@ bool llama_sampler_grammar_would_trigger(
     return llama_grammar_would_trigger_impl(*ctx->grammar, tokens, n_tokens);
 }
 
+int32_t llama_sampler_grammar_get_forced_tokens(
+        const struct llama_sampler * smpl,
+                       llama_token * out_tokens,
+                           int32_t   max_tokens,
+                              bool * has_forced_token) {
+    if (has_forced_token) {
+        *has_forced_token = false;
+    }
+    if (!smpl || smpl->iface != &llama_sampler_grammar_i) {
+        return 0;
+    }
+    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
+    if (!ctx->grammar) {
+        return 0;
+    }
+    return llama_grammar_get_forced_tokens_impl(*ctx->grammar, out_tokens, max_tokens, has_forced_token);
+}
+
 // penalties
 
 struct llama_sampler_penalties : public llama_sampler_backend {

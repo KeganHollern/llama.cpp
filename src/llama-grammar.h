@@ -208,6 +208,12 @@ bool llama_grammar_would_trigger_impl(
                  const llama_token * tokens,
                               size_t n_tokens);
 
+int32_t llama_grammar_get_forced_tokens_impl(
+        const struct llama_grammar & grammar,
+                       llama_token * out_tokens,
+                           int32_t   max_tokens,
+                              bool * has_forced_token);
+
 void llama_grammar_accept_str(
               struct llama_grammar & grammar,
                  const std::string & piece);

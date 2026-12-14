@@ -1599,6 +1599,16 @@ extern "C" {
                  const llama_token * tokens,
                               size_t n_tokens);
 
+    // Extract a deterministic forced token sequence from an active constrained grammar state
+    // (jump-forward syntax/tag tokens). Returns the number of tokens written to out_tokens.
+    // Sets *has_forced_token (if non-null) to true if at least one token came from an exact
+    // LLAMA_GRETYPE_TOKEN rule. Does not mutate the grammar state.
+    LLAMA_API int32_t llama_sampler_grammar_get_forced_tokens(
+        const struct llama_sampler * smpl,
+                       llama_token * out_tokens,
+                           int32_t   max_tokens,
+                              bool * has_forced_token);
+
 
     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
     LLAMA_API struct llama_sampler * llama_sampler_init_penalties(

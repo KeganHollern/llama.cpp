@@ -116,6 +116,9 @@ bool common_sampler_grammar_active(const struct common_sampler * gsmpl);
 // returns true if feeding draft tokens could transition an unconstrained grammar into a constrained state
 bool common_sampler_grammar_would_trigger(const struct common_sampler * gsmpl, const llama_tokens & tokens);
 
+// extract deterministic forced tokens from an active grammar for zero-cost jump-forward drafting
+llama_tokens common_sampler_grammar_get_forced_tokens(const struct common_sampler * gsmpl, int32_t max_tokens, bool * has_forced_token = nullptr);
+
 // helpers
 
 // access the internal list of current candidate tokens

@@ -813,6 +813,19 @@ bool common_sampler_grammar_would_trigger(const struct common_sampler * gsmpl, c
     return llama_sampler_grammar_would_trigger(gsmpl->grmr, tokens.data(), tokens.size());
 }
 
+llama_tokens common_sampler_grammar_get_forced_tokens(const struct common_sampler * gsmpl, int32_t max_tokens, bool * has_forced_token) {
+    if (has_forced_token) {
+        *has_forced_token = false;
+    }
+    if (!gsmpl || !gsmpl->grmr || max_tokens <= 0) {
+        return {};
+    }
+    llama_tokens out((size_t) max_tokens);
+    const int32_t n = llama_sampler_grammar_get_forced_tokens(gsmpl->grmr, out.data(), max_tokens, has_forced_token);
+    out.resize((size_t) std::max(0, n));
+    return out;
+}
+
 llama_token common_sampler_sample_from_outputs(common_sampler * gsmpl, const llama_sampling_outputs * outputs, int idx, bool grammar_first) {
     const auto tm = gsmpl->tm();
     const int n_vocab = llama_vocab_n_tokens(outputs->vocab);

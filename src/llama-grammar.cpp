@@ -1891,6 +1891,179 @@ bool llama_grammar_would_trigger_impl(
     return false;
 }
 
+static void llama_grammar_append_utf8(std::string & out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        out.push_back((char) cp);
+    } else if (cp <= 0x7FFu) {
+        out.push_back((char) (0xC0u | (cp >> 6)));
+        out.push_back((char) (0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        out.push_back((char) (0xE0u | (cp >> 12)));
+        out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back((char) (0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+        out.push_back((char) (0xF0u | (cp >> 18)));
+        out.push_back((char) (0x80u | ((cp >> 12) & 0x3Fu)));
+        out.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+        out.push_back((char) (0x80u | (cp & 0x3Fu)));
+    }
+}
+
+int32_t llama_grammar_get_forced_tokens_impl(
+        const struct llama_grammar & grammar,
+                       llama_token * out_tokens,
+                           int32_t   max_tokens,
+                              bool * has_forced_token) {
+    if (has_forced_token) {
+        *has_forced_token = false;
+    }
+    if (!grammar.vocab || !out_tokens || max_tokens <= 0 ||
+        grammar.awaiting_trigger || grammar.partial_utf8.n_remain != 0 || grammar.stacks.empty()) {
+        return 0;
+    }
+    // Cap initial stack fan-out so dry-run stays O(1) microseconds.
+    if (grammar.stacks.size() > 64) {
+        return 0;
+    }
+
+    int32_t n_out = 0;
+    bool    any_tok = false;
+    std::string literal_utf8;
+
+    auto flush_literal = [&]() -> bool {
+        if (literal_utf8.empty()) {
+            return true;
+        }
+        std::vector<llama_token> toks = grammar.vocab->tokenize(literal_utf8, /* add_special = */ false, /* parse_special = */ false);
+        if (toks.empty()) {
+            literal_utf8.clear();
+            return false;
+        }
+        // Verify exact byte-for-byte round-trip and no EOG/opaque tokens so grammar alignment is guaranteed.
+        std::string recon;
+        recon.reserve(literal_utf8.size());
+        for (const llama_token t : toks) {
+            if (t < 0 || grammar.vocab->is_eog(t) || llama_grammar_is_opaque(grammar, t)) {
+                literal_utf8.clear();
+                return false;
+            }
+            recon += grammar.vocab->token_to_piece(t);
+        }
+        if (recon != literal_utf8) {
+            literal_utf8.clear();
+            return false;
+        }
+        literal_utf8.clear();
+        for (const llama_token t : toks) {
+            if (n_out >= max_tokens) {
+                return false;
+            }
+            out_tokens[n_out++] = t;
+        }
+        return true;
+    };
+
+    llama_grammar_stacks stacks = grammar.stacks;
+    constexpr int MAX_STEPS = 192;
+
+    for (int step = 0; step < MAX_STEPS && n_out < max_tokens; ++step) {
+        if (stacks.empty() || stacks.size() > 64) {
+            break;
+        }
+
+        // Check whether every active stack forces the exact same single CHAR or single TOKEN.
+        bool     all_same_char  = true;
+        bool     all_same_token = true;
+        uint32_t forced_val     = 0;
+        bool     have_first     = false;
+
+        for (const auto & stack : stacks) {
+            if (stack.empty()) {
+                // EOG is allowed at this state -> branching point.
+                all_same_char  = false;
+                all_same_token = false;
+                break;
+            }
+            const llama_grammar_element * pos  = stack.back();
+            const llama_grammar_element * next = pos + 1;
+
+            if (pos->type == LLAMA_GRETYPE_CHAR &&
+                next->type != LLAMA_GRETYPE_CHAR_RNG_UPPER &&
+                next->type != LLAMA_GRETYPE_CHAR_ALT) {
+                all_same_token = false;
+                if (!have_first) {
+                    forced_val = pos->value;
+                    have_first = true;
+                } else if (pos->value != forced_val) {
+                    all_same_char = false;
+                    break;
+                }
+            } else if (pos->type == LLAMA_GRETYPE_TOKEN &&
+                       next->type != LLAMA_GRETYPE_TOKEN_RNG_UPPER &&
+                       next->type != LLAMA_GRETYPE_TOKEN_ALT) {
+                all_same_char = false;
+                if (!have_first) {
+                    forced_val = pos->value;
+                    have_first = true;
+                } else if (pos->value != forced_val) {
+                    all_same_token = false;
+                    break;
+                }
+            } else {
+                all_same_char  = false;
+                all_same_token = false;
+                break;
+            }
+        }
+
+        if (!have_first || (!all_same_char && !all_same_token)) {
+            break;
+        }
+
+        if (all_same_token) {
+            if (!flush_literal()) {
+                break;
+            }
+            const llama_token tok = (llama_token) forced_val;
+            if (tok < 0 || grammar.vocab->is_eog(tok) || n_out >= max_tokens) {
+                break;
+            }
+            out_tokens[n_out++] = tok;
+            any_tok = true;
+        } else {
+            llama_grammar_append_utf8(literal_utf8, forced_val);
+            // Stop once literal bytes would safely fill max_tokens.
+            if ((int32_t) literal_utf8.size() >= max_tokens * 6) {
+                break;
+            }
+        }
+
+        // Advance all stacks past the single forced element.
+        llama_grammar_stacks next_stacks;
+        next_stacks.reserve(stacks.size());
+        for (const auto & stack : stacks) {
+            const llama_grammar_element * pos  = stack.back();
+            const llama_grammar_element * next = pos + 1;
+            llama_grammar_stack ns(stack.begin(), stack.end() - 1);
+            if (!llama_grammar_is_end_of_sequence(next)) {
+                ns.push_back(next);
+            }
+            llama_grammar_advance_stack(*grammar.rules, ns, next_stacks);
+            if (next_stacks.size() > 64) {
+                break;
+            }
+        }
+        stacks = std::move(next_stacks);
+    }
+
+    flush_literal();
+
+    if (has_forced_token) {
+        *has_forced_token = any_tok;
+    }
+    return n_out;
+}
+
 void llama_grammar_accept_impl(struct llama_grammar & grammar, llama_token token) {
     GGML_ASSERT(grammar.vocab != nullptr);
 
