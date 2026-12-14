@@ -3095,13 +3095,19 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             sinfo.i_last = cur_len - n;
         }
 
-        result.resize(n + params.n_max);
+        const int lim = dparams.n_max > 0 ? std::min<int>(params.n_max, dparams.n_max) : params.n_max;
+        if (lim < params.n_min) {
+            result.clear();
+            return;
+        }
+
+        result.resize(n + lim);
         for (size_t i = 0; i < n - 1; ++i) {
             result[i] = prompt.at(cur_len - n + 1 + i);
         }
         result[n - 1] = dparams.id_last;
 
-        for (int i = 0; i < params.n_max; ++i) {
+        for (int i = 0; i < lim; ++i) {
             const llama_token token = mod.get(result.data() + i);
             if (token == common_ngram_mod::EMPTY) {
                 if (i < params.n_min) {
@@ -3120,6 +3126,17 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             result[i] = result[n + i];
         }
         result.resize(result.size() - n);
+
+        // Bucket long ngram-mod drafts to multiple-of-16 verification shapes (1 + n_draft in {48, 64})
+        // so repeated prompt-lookup bursts reuse cached backend scheduler plans with zero graph reallocs.
+        static const bool ngram_bucket = []() {
+            const char * e = std::getenv("LLAMA_NGRAM_BUCKET");
+            return e ? (std::atoi(e) != 0) : true;
+        }();
+        if (ngram_bucket && result.size() >= 47) {
+            const size_t snapped = result.size() >= 63 ? 63 : 47;
+            result.resize(snapped);
+        }
 
         // store length of drafted n-gram for later acceptance analysis
         sinfo.n_draft_last = result.size();
