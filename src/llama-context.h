@@ -60,9 +60,13 @@ struct llama_sampling_outputs {
     // An invalid index returns an empty row.
     LLAMA_API llama_sampling_output_view get_sampling_ith(int32_t i) const;
 
+    // On-demand single-row raw logit readback (used for optimistic GPU grammar rejection fallback).
+    LLAMA_API const float * fetch_logits_ith(int32_t i) const;
+
 private:
     friend struct llama_context;
 
+    llama_context * ctx = nullptr;
     std::vector<llama_sampling_output_view> sampling;
     const std::vector<int32_t> * output_ids = nullptr;
 };
@@ -110,6 +114,7 @@ struct llama_context {
 
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    const float * fetch_logits_ith(int32_t i);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -389,6 +394,13 @@ private:
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    // Deferred single-row logit readback state when GPU backend sampling skips the full D2H logit copy
+    ggml_tensor *        last_t_logits        = nullptr;
+    int64_t              last_t_logits_rows   = 0;
+    bool                 last_t_logits_copied = false;
+    std::vector<int32_t> last_t_logits_phys_row;
+    std::vector<float>   logits_row_scratch;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE

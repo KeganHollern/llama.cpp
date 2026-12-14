@@ -436,9 +436,10 @@ struct server_slot {
     json json_schema;
 
     common_sampler_ptr smpl;
-    bool backend_sampling_eligible   = false;
-    bool backend_sampling_attached   = false;
-    bool backend_sampling_registered = false;
+    bool backend_sampling_eligible           = false;
+    bool backend_sampling_attached           = false;
+    bool backend_sampling_registered         = false;
+    bool backend_sampling_optimistic_grammar = false;
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
@@ -2329,11 +2330,19 @@ private:
 
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
-            use_backend_sampling &= task.params.sampling.grammar.empty() || !common_sampler_grammar_active(slot.smpl.get());
+            const bool opt_gpu_grammar = common_sampler_gpu_grammar_optimistic() &&
+                task.params.sampling.n_probs == 0 &&
+                !task.params.sampling.reasoning_control &&
+                !slot.use_spec_rejection();
+            use_backend_sampling &= task.params.sampling.grammar.empty() ||
+                !common_sampler_grammar_active(slot.smpl.get()) ||
+                opt_gpu_grammar;
             use_backend_sampling &= !task.params.sampling.reasoning_control;
 
-            slot.backend_sampling_eligible = use_backend_sampling;
-            const bool attach_now = use_backend_sampling && !common_sampler_grammar_active(slot.smpl.get());
+            slot.backend_sampling_eligible           = use_backend_sampling;
+            slot.backend_sampling_optimistic_grammar = use_backend_sampling && opt_gpu_grammar;
+            const bool attach_now = use_backend_sampling &&
+                (opt_gpu_grammar || !common_sampler_grammar_active(slot.smpl.get()));
 
             if (attach_now) {
                 if (reused_smpl && slot.backend_sampling_registered) {
@@ -2344,7 +2353,8 @@ private:
                     slot.backend_sampling_registered = attached;
                     slot.backend_sampling_attached   = attached;
                     if (!attached) {
-                        slot.backend_sampling_eligible = false;
+                        slot.backend_sampling_eligible           = false;
+                        slot.backend_sampling_optimistic_grammar = false;
                     }
                 }
             } else if (reused_smpl && slot.backend_sampling_registered) {
@@ -2367,9 +2377,10 @@ private:
             }
         } else {
             llama_set_sampler(ctx_tgt, slot.id, nullptr);
-            slot.backend_sampling_registered = false;
-            slot.backend_sampling_attached   = false;
-            slot.backend_sampling_eligible = false;
+            slot.backend_sampling_registered         = false;
+            slot.backend_sampling_attached           = false;
+            slot.backend_sampling_eligible           = false;
+            slot.backend_sampling_optimistic_grammar = false;
             slot.smpl.reset();
         }
 
@@ -4160,8 +4171,10 @@ private:
                     if (!slot.is_processing() || !slot.backend_sampling_eligible || !slot.smpl) {
                         continue;
                     }
-                    const bool active_grmr = common_sampler_grammar_active(slot.smpl.get());
-                    const bool draft_triggers = !active_grmr && !slot.spec_draft.empty() &&
+                    const bool active_grmr = !slot.backend_sampling_optimistic_grammar &&
+                        common_sampler_grammar_active(slot.smpl.get());
+                    const bool draft_triggers = !slot.backend_sampling_optimistic_grammar &&
+                        !active_grmr && !slot.spec_draft.empty() &&
                         common_sampler_grammar_would_trigger(slot.smpl.get(), slot.spec_draft);
                     const bool want_backend = !active_grmr && !draft_triggers;
                     if (want_backend != slot.backend_sampling_attached) {

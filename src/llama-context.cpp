@@ -40,6 +40,13 @@ llama_sampling_output_view llama_sampling_outputs::get_sampling_ith(int32_t i) c
     return row >= 0 && (size_t) row < sampling.size() ? sampling[row] : llama_sampling_output_view{};
 }
 
+const float * llama_sampling_outputs::fetch_logits_ith(int32_t i) const {
+    if (ctx) {
+        return ctx->fetch_logits_ith(i);
+    }
+    return get_sampling_ith(i).logits;
+}
+
 //
 // llama_context
 //
@@ -1158,6 +1165,7 @@ const llama_sampling_outputs * llama_context::get_sampling_outputs() {
     synchronize();
     output_reorder();
 
+    sampling_outputs.ctx = this;
     sampling_outputs.vocab = &model.vocab;
     sampling_outputs.output_ids = &output_ids;
 
@@ -1229,6 +1237,36 @@ float * llama_context::get_logits_ith(int32_t i) {
 #else
         return nullptr;
 #endif
+    }
+}
+
+const float * llama_context::fetch_logits_ith(int32_t i) {
+    synchronize();
+    output_reorder();
+
+    try {
+        const int64_t j = output_resolve_row(i);
+        const uint64_t n_vocab = model.vocab.n_tokens();
+
+        if (last_t_logits_copied && logits.data != nullptr) {
+            return logits.data + j*n_vocab;
+        }
+        if (last_t_logits == nullptr) {
+            return logits.data != nullptr ? (logits.data + j*n_vocab) : nullptr;
+        }
+
+        const int64_t phys_row = (size_t) j < last_t_logits_phys_row.size()
+            ? (int64_t) last_t_logits_phys_row[j]
+            : j;
+        GGML_ASSERT(phys_row >= 0 && phys_row < last_t_logits_rows);
+
+        logits_row_scratch.resize(n_vocab);
+        ggml_backend_tensor_get(last_t_logits, logits_row_scratch.data(),
+                (size_t) phys_row * n_vocab * sizeof(float), (size_t) n_vocab * sizeof(float));
+        return logits_row_scratch.data();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
+        return nullptr;
     }
 }
 
@@ -1870,26 +1908,32 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     }
 
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        static const bool allow_tp_stochastic = []() {
+            const char * e = std::getenv("LLAMA_TP_BACKEND_SAMPLING_STOCHASTIC");
+            return e ? (std::atoi(e) != 0) : false;
+        }();
         auto strip_plus = [](const char * nm) -> const char * {
             return (nm && nm[0] == '+') ? nm + 1 : nm;
         };
         bool tp_ok = false;
         const char * root_nm = strip_plus(llama_sampler_name(sampler));
-        if (root_nm && (strcmp(root_nm, "greedy") == 0 || strcmp(root_nm, "top-k") == 0)) {
+        if (root_nm && (strcmp(root_nm, "greedy") == 0 || (allow_tp_stochastic && strcmp(root_nm, "top-k") == 0))) {
             tp_ok = true;
         } else if (root_nm && strcmp(root_nm, "chain") == 0) {
             const int n_smpl = llama_sampler_chain_n(sampler);
-            for (int i = 0; i < n_smpl; ++i) {
-                const llama_sampler * sub = llama_sampler_chain_get(sampler, i);
-                const char * nm = sub ? llama_sampler_name(sub) : nullptr;
-                if (nm && nm[0] == '?') {
-                    continue;
+            if (allow_tp_stochastic) {
+                for (int i = 0; i < n_smpl; ++i) {
+                    const llama_sampler * sub = llama_sampler_chain_get(sampler, i);
+                    const char * nm = sub ? llama_sampler_name(sub) : nullptr;
+                    if (nm && nm[0] == '?') {
+                        continue;
+                    }
+                    const char * bnm = strip_plus(nm);
+                    if (bnm && (strcmp(bnm, "greedy") == 0 || strcmp(bnm, "top-k") == 0)) {
+                        tp_ok = true;
+                    }
+                    break;
                 }
-                const char * bnm = strip_plus(nm);
-                if (bnm && (strcmp(bnm, "greedy") == 0 || strcmp(bnm, "top-k") == 0)) {
-                    tp_ok = true;
-                }
-                break;
             }
             if (!tp_ok && n_smpl > 0) {
                 const llama_sampler * last = llama_sampler_chain_get(sampler, n_smpl - 1);
@@ -1924,7 +1968,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         if (!tp_ok) {
             static bool warned = false;
             if (!warned) {
-                LLAMA_LOG_WARN("%s: backend sampling with SPLIT_MODE_TENSOR requires greedy or top-k first; using CPU\n", __func__);
+                LLAMA_LOG_INFO("%s: SPLIT_MODE_TENSOR backend sampling uses GPU for greedy chains and CPU for stochastic chains (set LLAMA_TP_BACKEND_SAMPLING_STOCHASTIC=1 to override)\n", __func__);
                 warned = true;
             }
             detach_seq();
@@ -2320,12 +2364,17 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     auto * t_embd_span = ubatch.span ? res->get_embd_span() : nullptr;
 
     // extract logits
+    last_t_logits        = nullptr;
+    last_t_logits_rows   = 0;
+    last_t_logits_copied = false;
+    last_t_logits_phys_row.clear();
     if (logits.data && t_logits) {
         ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
         GGML_ASSERT(backend_res != nullptr);
         GGML_ASSERT(logits.data != nullptr);
 
         ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+        last_t_logits_copied = true;
     }
 
     // extract embeddings
@@ -2605,6 +2654,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     output_swaps.clear();
     embd_batch_idxs.clear();
+    last_t_logits        = nullptr;
+    last_t_logits_rows   = 0;
+    last_t_logits_copied = false;
+    last_t_logits_phys_row.clear();
 
     sched_reserve();
 
@@ -2777,18 +2830,31 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
-        // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers, sampling.paused)) {
-            ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
-            GGML_ASSERT(backend_res != nullptr);
-            GGML_ASSERT(logits.data != nullptr);
+        // extract logits (or defer to on-demand single-row readback when all outputs live in this ubatch and use GPU samplers)
+        if (logits.data && t_logits && n_outputs > 0) {
+            const bool copy_raw = needs_raw_logits(ubatch, sampling.samplers, sampling.paused) || (n_outputs < n_outputs_all);
+            if (copy_raw) {
+                ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+                GGML_ASSERT(backend_res != nullptr);
+                GGML_ASSERT(logits.data != nullptr);
 
-            float * logits_out = logits.data + n_outputs_prev*n_vocab;
+                float * logits_out = logits.data + n_outputs_prev*n_vocab;
 
-            if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                last_t_logits        = nullptr;
+                last_t_logits_rows   = 0;
+                last_t_logits_copied = true;
+                last_t_logits_phys_row.clear();
+            } else {
+                last_t_logits        = t_logits;
+                last_t_logits_rows   = n_outputs;
+                last_t_logits_copied = false;
+                last_t_logits_phys_row.resize(n_outputs);
+                for (uint32_t r = 0; r < (uint32_t) n_outputs; ++r) {
+                    last_t_logits_phys_row[r] = r;
+                }
             }
         }
 
@@ -3201,10 +3267,13 @@ void llama_context::output_reorder() {
         const uint64_t i0 = output_swaps[s].i0;
         const uint64_t i1 = output_swaps[s].i1;
 
-        if (logits.size > 0) {
+        if (logits.size > 0 && last_t_logits_copied) {
             for (uint64_t k = 0; k < n_vocab; k++) {
                 std::swap(logits.data[i0*n_vocab + k], logits.data[i1*n_vocab + k]);
             }
+        }
+        if (!last_t_logits_phys_row.empty()) {
+            std::swap(last_t_logits_phys_row[i0], last_t_logits_phys_row[i1]);
         }
 
         if (embd.size > 0) {
@@ -3330,6 +3399,10 @@ llm_graph_result * llama_context::get_gf_res_prev() {
 }
 
 void llama_context::reset_gf_cache() {
+    last_t_logits        = nullptr;
+    last_t_logits_rows   = 0;
+    last_t_logits_copied = false;
+    last_t_logits_phys_row.clear();
     if (sched) {
         ggml_backend_sched_plan_evict(sched.get(), nullptr);
     }

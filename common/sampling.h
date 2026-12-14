@@ -119,6 +119,9 @@ bool common_sampler_grammar_would_trigger(const struct common_sampler * gsmpl, c
 // extract deterministic forced tokens from an active grammar for zero-cost jump-forward drafting
 llama_tokens common_sampler_grammar_get_forced_tokens(const struct common_sampler * gsmpl, int32_t max_tokens, bool * has_forced_token = nullptr);
 
+// returns true if optimistic GPU backend sampling with on-demand grammar fallback is enabled
+bool common_sampler_gpu_grammar_optimistic();
+
 // helpers
 
 // access the internal list of current candidate tokens
