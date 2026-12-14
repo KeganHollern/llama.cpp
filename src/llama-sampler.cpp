@@ -1211,13 +1211,19 @@ struct llama_sampler_dist : public llama_sampler_backend {
     //       https://github.com/ggml-org/llama.cpp/pull/25532/changes#r3749906719
     // use a temporary RNG for multi-output sampling so rejected tokens do not advance rng
     bool backend_transactional;
+    uint32_t backend_n_outputs_max;
     std::mt19937 rng_backend;
     size_t n_backend_draws_generated;
     size_t n_backend_draws_committed;
 
+    struct graph_uniforms {
+        ggml_tensor * buf = nullptr;
+        size_t        n   = 0;
+    };
+
     // per-graph inputs keyed by llm_graph_result* (nullptr for probes)
     const void * cur_graph_key = nullptr;
-    std::unordered_map<const void *, std::vector<ggml_tensor *>> inp_uniforms_by_graph;
+    std::unordered_map<const void *, graph_uniforms> inp_uniforms_by_graph;
 
     void copy_state(const llama_sampler_dist & src) {
         // note: inp_uniforms and backend_transactional belong to the current sampling graph
@@ -1351,6 +1357,7 @@ static bool llama_sampler_dist_backend_init(
 
     sctx->init(res);
     sctx->backend_transactional = n_outputs_max_per_seq > 1;
+    sctx->backend_n_outputs_max = std::max<uint32_t>(1, n_outputs_max_per_seq);
     sctx->rng_backend = sctx->rng;
     sctx->n_backend_draws_generated = 0;
     sctx->n_backend_draws_committed = 0;
@@ -1367,11 +1374,27 @@ static void llama_sampler_dist_backend_apply(
 
     auto * sctx = (llama_sampler_dist *) smpl->ctx;
 
-    auto & inp_uniforms = sctx->inp_uniforms_by_graph[sctx->cur_graph_key];
-    ggml_tensor * inp_uniform = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
-    ggml_format_name(inp_uniform, "uniform_%zu", inp_uniforms.size());
-    ggml_set_input(inp_uniform);
-    inp_uniforms.push_back(inp_uniform);
+    auto & gu = sctx->inp_uniforms_by_graph[sctx->cur_graph_key];
+    ggml_tensor * inp_uniform = nullptr;
+    if (sctx->cur_graph_key == nullptr) {
+        inp_uniform = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_set_name(inp_uniform, "uniform_probe");
+        ggml_set_input(inp_uniform);
+        gu.buf = inp_uniform;
+        gu.n   = 1;
+    } else {
+        if (gu.buf == nullptr) {
+            const uint32_t cap = std::max<uint32_t>(1, sctx->backend_n_outputs_max);
+            gu.buf = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, cap);
+            ggml_set_name(gu.buf, "uniforms");
+            ggml_set_input(gu.buf);
+            gu.n = 0;
+        }
+        GGML_ASSERT((int64_t) gu.n < gu.buf->ne[0]);
+        inp_uniform = ggml_view_1d(ctx, gu.buf, 1, gu.n * sizeof(float));
+        ggml_format_name(inp_uniform, "uniform_%zu", gu.n);
+        gu.n++;
+    }
 
     // flatten
     struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
@@ -1427,7 +1450,7 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_dist *) smpl->ctx;
 
     auto it = sctx->inp_uniforms_by_graph.find(sctx->cur_graph_key);
-    GGML_ASSERT(it != sctx->inp_uniforms_by_graph.end() && !it->second.empty());
+    GGML_ASSERT(it != sctx->inp_uniforms_by_graph.end() && it->second.buf != nullptr && it->second.n > 0);
 
     // We sample in double precision and cast to float to match rnd numbers of
     // llama_sampler_dist which uses double precision (sampling from
@@ -1438,21 +1461,22 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
 
     auto & rng = sctx->backend_transactional ? sctx->rng_backend : sctx->rng;
 
-    for (auto * inp_uniform : it->second) {
-        GGML_ASSERT(inp_uniform != nullptr);
-
-        const float rnd = dist(rng);
-        ggml_backend_tensor_set(inp_uniform, &rnd, 0, sizeof(float));
-
+    const size_t n = it->second.n;
+    std::vector<float> rnds(n);
+    for (size_t i = 0; i < n; ++i) {
+        rnds[i] = (float) dist(rng);
         if (sctx->backend_transactional) {
             ++sctx->n_backend_draws_generated;
         }
     }
+    ggml_backend_tensor_set(it->second.buf, rnds.data(), 0, n * sizeof(float));
 }
 
 static void llama_sampler_dist_backend_reset(struct llama_sampler * smpl) {
     auto * sctx = (llama_sampler_dist *) smpl->ctx;
-    sctx->inp_uniforms_by_graph[sctx->cur_graph_key].clear();
+    auto & gu = sctx->inp_uniforms_by_graph[sctx->cur_graph_key];
+    gu.buf = nullptr;
+    gu.n   = 0;
 }
 
 static void llama_sampler_dist_accept(struct llama_sampler * smpl, llama_token token) {
@@ -1495,6 +1519,7 @@ struct llama_sampler * llama_sampler_init_dist(uint32_t seed) {
             /* .seed_cur                  = */ seed_cur,
             /* .rng                       = */ std::mt19937(seed_cur),
             /* .backend_transactional     = */ false,
+            /* .backend_n_outputs_max     = */ 1,
             /* .rng_backend               = */ std::mt19937(seed_cur),
             /* .n_backend_draws_generated = */ 0,
             /* .n_backend_draws_committed = */ 0,
