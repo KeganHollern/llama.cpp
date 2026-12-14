@@ -320,9 +320,177 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
-    bool spec_is_replay          = false;
-    bool spec_draft_from_grammar = false;
+    bool spec_is_replay             = false;
+    bool spec_draft_external        = false; // drafted by grammar jump-forward or OpenAI prediction (skip ctx_dft & spec accept)
+    bool spec_draft_from_prediction = false;
     std::mt19937 spec_synth_rng;
+
+    // OpenAI Predicted Outputs fast-apply drafter state
+    llama_tokens                                        prediction_tokens;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> prediction_index;
+    llama_tokens                                        prediction_gen;
+    size_t                                              prediction_cursor          = 0;
+    size_t                                              prediction_accepted_tokens = 0;
+    size_t                                              prediction_last_draft_len  = 0;
+    size_t                                              prediction_last_anchor_pos = SIZE_MAX;
+    int                                                 prediction_fail_streak     = 0;
+
+    static uint64_t prediction_hash4(llama_token t0, llama_token t1, llama_token t2, llama_token t3) {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](uint32_t v) {
+            h ^= (uint64_t) v;
+            h *= 1099511628211ULL;
+        };
+        mix((uint32_t) t0);
+        mix((uint32_t) t1);
+        mix((uint32_t) t2);
+        mix((uint32_t) t3);
+        return h;
+    }
+
+    void init_prediction(const llama_vocab * vocab, const std::string & content) {
+        prediction_tokens.clear();
+        prediction_index.clear();
+        prediction_gen.clear();
+        prediction_cursor          = 0;
+        prediction_accepted_tokens = 0;
+        prediction_last_draft_len  = 0;
+        prediction_last_anchor_pos = SIZE_MAX;
+        prediction_fail_streak     = 0;
+        if (!vocab || content.empty()) {
+            return;
+        }
+        prediction_tokens = common_tokenize(vocab, content, false, true);
+        const size_t max_idx = std::min<size_t>(prediction_tokens.size(), 65536);
+        if (max_idx >= 4) {
+            prediction_index.reserve(max_idx);
+            for (size_t i = 0; i + 4 <= max_idx; ++i) {
+                const uint64_t h = prediction_hash4(
+                    prediction_tokens[i], prediction_tokens[i + 1],
+                    prediction_tokens[i + 2], prediction_tokens[i + 3]);
+                auto & vec = prediction_index[h];
+                if (vec.size() < 16) {
+                    vec.push_back((uint32_t) i);
+                }
+            }
+        }
+    }
+
+    // Draft continuation from OpenAI prediction buffer using cursor tracking + 4-gram anchor re-sync.
+    // Returns empty if the model is writing novel/edited content so DFlash2 takes over seamlessly.
+    llama_tokens draft_from_prediction(int32_t n_draft_max) {
+        llama_tokens out;
+        if (prediction_tokens.empty() || n_draft_max < 2 || prediction_gen.empty()) {
+            return out;
+        }
+
+        const size_t n_pred = prediction_tokens.size();
+        const size_t n_gen  = prediction_gen.size();
+        const llama_token last_tok = prediction_gen.back();
+
+        auto emit_from = [&](size_t pos) {
+            if (pos >= n_pred) {
+                return;
+            }
+            const size_t rem = std::min<size_t>((size_t) n_draft_max, n_pred - pos);
+            if (rem < 2) {
+                return;
+            }
+            // Snap to gf_cache-friendly multiple-of-16 buckets (1 + len in {8, 16, 24, 32, 48, 64})
+            static constexpr size_t buckets[] = { 63, 47, 31, 23, 15, 7 };
+            size_t len = rem;
+            if (rem >= 7) {
+                for (size_t b : buckets) {
+                    if (rem >= b) {
+                        len = b;
+                        break;
+                    }
+                }
+            }
+            prediction_cursor         = pos;
+            prediction_last_draft_len = len;
+            out.assign(prediction_tokens.begin() + pos, prediction_tokens.begin() + pos + len);
+        };
+
+        // 1) Start-of-generation exact match on token 0
+        if (n_gen == 1) {
+            if (last_tok == prediction_tokens[0] && n_pred > 1) {
+                prediction_accepted_tokens += 1;
+                prediction_last_anchor_pos  = 0;
+                prediction_fail_streak      = 0;
+                emit_from(1);
+            }
+            return out;
+        }
+
+        // 2) Cursor continuation: if previous prediction draft matched all the way up to cursor
+        //    and the bonus token also matches prediction_tokens[cursor], advance immediately.
+        if (prediction_cursor > 0 && prediction_cursor < n_pred &&
+            prediction_fail_streak == 0 && last_tok == prediction_tokens[prediction_cursor]) {
+            if (prediction_gen[n_gen - 2] == prediction_tokens[prediction_cursor - 1]) {
+                prediction_accepted_tokens += 1;
+                prediction_last_anchor_pos  = prediction_cursor;
+                emit_from(prediction_cursor + 1);
+                return out;
+            }
+        }
+
+        // 3) 4-gram anchor re-sync (handles markdown fences, thinking blocks, and resuming after edits)
+        if (n_gen < 4) {
+            return out;
+        }
+        const uint64_t h = prediction_hash4(
+            prediction_gen[n_gen - 4], prediction_gen[n_gen - 3],
+            prediction_gen[n_gen - 2], prediction_gen[n_gen - 1]);
+        const auto it = prediction_index.find(h);
+        if (it == prediction_index.end()) {
+            return out;
+        }
+
+        // Pick best matching anchor: maximize suffix match (up to 8 tokens), prefer nearest pos >= cursor
+        size_t best_pos   = SIZE_MAX;
+        int    best_score = -1;
+        for (uint32_t cand_u32 : it->second) {
+            const size_t p = (size_t) cand_u32;
+            if (p + 4 >= n_pred) {
+                continue;
+            }
+            if (prediction_tokens[p]     != prediction_gen[n_gen - 4] ||
+                prediction_tokens[p + 1] != prediction_gen[n_gen - 3] ||
+                prediction_tokens[p + 2] != prediction_gen[n_gen - 2] ||
+                prediction_tokens[p + 3] != prediction_gen[n_gen - 1]) {
+                continue;
+            }
+            if (prediction_fail_streak > 0 && p == prediction_last_anchor_pos) {
+                continue;
+            }
+            if (prediction_fail_streak >= 2 && p < prediction_cursor) {
+                continue;
+            }
+            int suffix_match = 4;
+            const int max_ext = (int) std::min<size_t>({ (size_t) 4, p, n_gen - 4 });
+            for (int e = 1; e <= max_ext; ++e) {
+                if (prediction_tokens[p - e] == prediction_gen[n_gen - 4 - e]) {
+                    suffix_match++;
+                } else {
+                    break;
+                }
+            }
+            const bool is_forward = (p + 4 >= prediction_cursor);
+            const int  score      = (is_forward ? 100 : 0) + suffix_match * 10;
+            if (score > best_score ||
+                (score == best_score && is_forward && p < best_pos) ||
+                (score == best_score && !is_forward && best_pos == SIZE_MAX)) {
+                best_score = score;
+                best_pos   = p;
+            }
+        }
+        if (best_pos != SIZE_MAX) {
+            prediction_last_anchor_pos = best_pos;
+            emit_from(best_pos + 4);
+        }
+        return out;
+    }
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -472,8 +640,17 @@ struct server_slot {
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
-        spec_is_replay          = false;
-        spec_draft_from_grammar = false;
+        spec_is_replay             = false;
+        spec_draft_external        = false;
+        spec_draft_from_prediction = false;
+        prediction_tokens.clear();
+        prediction_index.clear();
+        prediction_gen.clear();
+        prediction_cursor          = 0;
+        prediction_accepted_tokens = 0;
+        prediction_last_draft_len  = 0;
+        prediction_last_anchor_pos = SIZE_MAX;
+        prediction_fail_streak     = 0;
 
         last_nl_pos    = 0;
         generated      = {};
@@ -2387,6 +2564,12 @@ private:
         // the per-request limit takes priority over the global one
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
+        if (task.params.has_prediction && !task.params.prediction_content.empty()) {
+            slot.init_prediction(vocab, task.params.prediction_content);
+        } else {
+            slot.init_prediction(nullptr, {});
+        }
+
         slot.task = std::make_unique<const server_task>(std::move(task));
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
@@ -2612,6 +2795,9 @@ private:
         slot.generated.append(token_str, result.tok);
         if (slot.task->params.return_tokens) {
             slot.generated_tokens.push_back(result.tok);
+        }
+        if (!slot.prediction_tokens.empty()) {
+            slot.prediction_gen.push_back(result.tok);
         }
         slot.has_next_token = true;
 
@@ -2904,6 +3090,13 @@ private:
         res->n_prompt_tokens       = slot.task->n_tokens();
         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
         res->n_tokens_cached       = slot.prompt.n_tokens();
+        if (slot.task->params.has_prediction) {
+            res->has_prediction = true;
+            const int32_t n_pred_toks = (int32_t) slot.prediction_tokens.size();
+            const int32_t acc = std::min<int32_t>((int32_t) slot.prediction_accepted_tokens, std::min<int32_t>(n_pred_toks, slot.stats.n_gen));
+            res->n_prediction_accepted_tokens = acc;
+            res->n_prediction_rejected_tokens = std::max<int32_t>(0, n_pred_toks - acc);
+        }
         res->has_new_line          = slot.has_new_line;
         res->stopping_word         = slot.stopping_word;
         res->stop                  = slot.stop;
@@ -4483,21 +4676,35 @@ private:
                         const int32_t grammar_jump_min = grammar_jump_min_env >= 0
                             ? grammar_jump_min_env
                             : (neural_n_max > 0 ? std::max<int32_t>(2, neural_n_max - 1) : 2);
-                        bool used_grammar_jump = false;
+                        bool used_external_draft = false;
+                        slot.spec_draft_external        = false;
+                        slot.spec_draft_from_prediction = false;
                         if (grammar_jump_min > 0 && slot.smpl && common_sampler_grammar_active(slot.smpl.get())) {
                             const int32_t jmax = std::min(n_draft_max, grammar_jump_max);
                             llama_tokens forced = common_sampler_grammar_get_forced_tokens(slot.smpl.get(), jmax, nullptr);
                             if ((int32_t) forced.size() >= grammar_jump_min) {
                                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
-                                slot.spec_draft              = std::move(forced);
-                                slot.spec_draft_from_grammar = true;
-                                used_grammar_jump            = true;
+                                slot.spec_draft          = std::move(forced);
+                                slot.spec_draft_external = true;
+                                used_external_draft      = true;
                                 drafting.push_back(&slot);
                             }
                         }
 
-                        if (!used_grammar_jump) {
-                            slot.spec_draft_from_grammar = false;
+                        // Ticket 4: OpenAI Predicted Outputs ("prediction") fast-apply drafter
+                        if (!used_external_draft && !slot.prediction_tokens.empty()) {
+                            llama_tokens pred_draft = slot.draft_from_prediction(n_draft_max);
+                            if (!pred_draft.empty()) {
+                                common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
+                                slot.spec_draft                 = std::move(pred_draft);
+                                slot.spec_draft_external        = true;
+                                slot.spec_draft_from_prediction = true;
+                                used_external_draft             = true;
+                                drafting.push_back(&slot);
+                            }
+                        }
+
+                        if (!used_external_draft) {
 
                             // avoid an O(n_ctx) copy per step when no drafter reads the prompt or when prompt has no media
                             const llama_tokens * spec_prompt_ptr = &slot.spec_prompt;
@@ -4573,7 +4780,7 @@ private:
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-            if (ctx_dft && !slot.spec_draft_from_grammar) {
+            if (ctx_dft && !slot.spec_draft_external) {
                 if (use_ckpt_dft) {
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                 }
@@ -5437,8 +5644,9 @@ private:
             victim->spec_draft_q.clear();
             victim->spec_i_batch.clear();
             victim->spec_ckpt.clear();
-            victim->spec_is_replay          = false;
-            victim->spec_draft_from_grammar = false;
+            victim->spec_is_replay             = false;
+            victim->spec_draft_external        = false;
+            victim->spec_draft_from_prediction = false;
         }
 
         if (victim->state != SLOT_STATE_PREEMPTED) {
@@ -5832,10 +6040,10 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                if (!slot.spec_draft_from_grammar) {
+                if (!slot.spec_draft_external) {
                     common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
                 }
-                slot.spec_draft_from_grammar = false;
+                slot.spec_draft_external = false;
 
                 slot.spec_draft = std::move(accepted);
             }
@@ -5847,6 +6055,17 @@ private:
                 n_accepted--;
             }
             slot.spec_is_replay = false;
+
+            if (slot.spec_draft_from_prediction) {
+                slot.prediction_accepted_tokens += n_accepted;
+                slot.prediction_cursor          += n_accepted;
+                if (n_accepted == 0) {
+                    slot.prediction_fail_streak++;
+                } else {
+                    slot.prediction_fail_streak = 0;
+                }
+                slot.spec_draft_from_prediction = false;
+            }
 
             slot.stats.update_gen_last();
 

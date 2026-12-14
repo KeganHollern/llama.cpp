@@ -476,6 +476,45 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
             }
         }));
 
+    add((new field_json("prediction"))
+        ->set_desc("OpenAI Predicted Outputs object: {type: 'content', content: string | [{type: 'text', text: string}]}")
+        ->set_handler([&](field_eval_context & ctx, const json & data) {
+            const auto & pred = data.at("prediction");
+            if (pred.is_null()) {
+                return;
+            }
+            if (!pred.is_object()) {
+                throw std::runtime_error("prediction must be an object");
+            }
+            const std::string ptype = json_value(pred, "type", std::string());
+            if (ptype != "content") {
+                throw std::runtime_error("prediction.type must be 'content'");
+            }
+            if (!pred.contains("content")) {
+                throw std::runtime_error("prediction.content is required");
+            }
+            const auto & content = pred.at("content");
+            std::string text;
+            if (content.is_string()) {
+                text = content.get<std::string>();
+            } else if (content.is_array()) {
+                for (const auto & part : content) {
+                    if (!part.is_object()) {
+                        throw std::runtime_error("prediction.content array items must be objects");
+                    }
+                    const std::string part_type = json_value(part, "type", std::string());
+                    if (part_type != "text" || !part.contains("text") || !part.at("text").is_string()) {
+                        throw std::runtime_error("prediction.content array items must have type='text' and string text");
+                    }
+                    text += part.at("text").get<std::string>();
+                }
+            } else {
+                throw std::runtime_error("prediction.content must be a string or an array of text parts");
+            }
+            ctx.params.has_prediction     = true;
+            ctx.params.prediction_content = std::move(text);
+        }));
+
     return fields;
 }
 
