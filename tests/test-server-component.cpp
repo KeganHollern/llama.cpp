@@ -1197,6 +1197,67 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
+static void test_openai_prediction_schema_and_usage(testing & t) {
+    common_params base;
+    std::vector<llama_logit_bias> eog;
+
+    // 1. String content
+    {
+        json body = {
+            {"prediction", {{"type", "content"}, {"content", "def foo():\n    return 1\n"}}}
+        };
+        const auto params = server_schema::eval_llama_cmpl_schema(nullptr, base, eog, body);
+        t.assert_true("string has_prediction", params.has_prediction);
+        t.assert_true("string prediction_content", params.prediction_content == "def foo():\n    return 1\n");
+    }
+
+    // 2. Array of text content parts
+    {
+        json body = {
+            {"prediction", {
+                {"type", "content"},
+                {"content", json::array({
+                    {{"type", "text"}, {"text", "line1\n"}},
+                    {{"type", "text"}, {"text", "line2\n"}},
+                })}
+            }}
+        };
+        const auto params = server_schema::eval_llama_cmpl_schema(nullptr, base, eog, body);
+        t.assert_true("array has_prediction", params.has_prediction);
+        t.assert_true("array prediction_content", params.prediction_content == "line1\nline2\n");
+    }
+
+    // 3. Invalid prediction type throws
+    {
+        bool threw = false;
+        try {
+            json body = {{"prediction", {{"type", "other"}, {"content", "abc"}}}};
+            (void) server_schema::eval_llama_cmpl_schema(nullptr, base, eog, body);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        t.assert_true("invalid prediction.type throws", threw);
+    }
+
+    // 4. usage_json_oaicompat includes completion_tokens_details only when has_prediction
+    {
+        server_task_result_cmpl_final res{};
+        res.n_decoded             = 120;
+        res.n_prompt_tokens       = 50;
+        res.n_prompt_tokens_cache = 20;
+        const auto u_no = res.usage_json_oaicompat();
+        t.assert_true("no prediction omits details", !u_no.contains("completion_tokens_details"));
+
+        res.has_prediction               = true;
+        res.n_prediction_accepted_tokens = 95;
+        res.n_prediction_rejected_tokens = 15;
+        const auto u_yes = res.usage_json_oaicompat();
+        t.assert_true("with prediction has details", u_yes.contains("completion_tokens_details"));
+        t.assert_true("accepted_prediction_tokens", u_yes.at("completion_tokens_details").at("accepted_prediction_tokens") == 95);
+        t.assert_true("rejected_prediction_tokens", u_yes.at("completion_tokens_details").at("rejected_prediction_tokens") == 15);
+    }
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1234,6 +1295,7 @@ int main(int argc, char ** argv) {
     t.test("responses_truncated_tool",        [](testing & t) { test_responses_tool_output_items(t, STOP_TYPE_LIMIT_TOKEN, 1); });
     t.test("responses_truncated_item_status", test_responses_truncated_item_status);
     t.test("responses_time_limit",            test_responses_time_limit);
+    t.test("openai_prediction",               test_openai_prediction_schema_and_usage);
 
     return t.summary();
 }
