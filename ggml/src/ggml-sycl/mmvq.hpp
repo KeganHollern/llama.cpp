@@ -43,16 +43,56 @@ bool ggml_sycl_mul_mat_vec_q_id(
     int                n_experts_used,
     int                n_tokens,
     size_t             expert_weight_stride, // bytes between experts in vx_base
-    size_t             dst_row_stride,       // bytes between dst rows (nb1)
-    size_t             dst_token_stride,     // bytes between dst tokens (nb2)
-    size_t             src1_row_stride,      // 0 = shared src1, else per-expert stride in bytes
-    size_t             src1_token_stride,    // bytes between tokens in quantized vy
-    size_t             ids_token_stride,     // bytes between tokens in ids_dev (ids->nb[1])
-    dpct::queue_ptr    stream);
+    size_t             ids_token_stride,     // bytes between token rows in ids_dev
+    size_t             dst_row_stride,       // bytes between expert rows in dst_base
+    size_t             dst_token_stride,     // bytes between token slices in dst_base
+    size_t             src1_row_stride,      // 0 = shared src1 per expert, else bytes between expert rows
+    size_t             src1_token_stride,    // bytes between token slices in vy
+    dpct::queue_ptr    stream,
+    ggml_sycl_scale_args scale = {});
+
+// Fused BF16 MoE expert GEMV (ne12 == 1): reads BF16 expert weights and F32 src1 directly without Q8_1 quantization.
+void ggml_sycl_mul_mat_vec_bf16_id(
+    const void *       vx_base,
+    const float *      vy,
+    const int32_t *    ids_dev,
+    float *            dst_base,
+    int                ncols,
+    int                nrows,
+    int                n_experts_used,
+    int                n_tokens,
+    size_t             expert_weight_stride,
+    size_t             ids_token_stride,
+    size_t             dst_row_stride,
+    size_t             dst_token_stride,
+    size_t             src1_row_stride,
+    size_t             src1_token_stride,
+    dpct::queue_ptr    stream,
+    ggml_sycl_scale_args scale = {});
 
 // Reorder (SoA) variant of the fused MoE expert GEMV.
 // vx_base: each expert slice (stride expert_weight_stride == src0->nb[2]) is a self-contained reorder/SoA layout.
 // vy: src1 quantized with quantize_and_reorder_q8_1_soa (per-row SoA). Returns false if src0_type isn't handled.
+bool ggml_sycl_mul_mat_vec_q_id_glu_reorder(
+    enum ggml_type     src0_type,
+    enum ggml_glu_op   glu_op,
+    const void *       vgate_base,
+    const void *       vup_base,
+    const void *       vy,
+    const int32_t *    ids_dev,
+    float *            dst_base,
+    int                ncols,
+    int                nrows,
+    int                n_experts_used,
+    int                n_tokens,
+    size_t             expert_weight_stride,
+    size_t             ids_token_stride,
+    size_t             dst_row_stride,
+    size_t             dst_token_stride,
+    size_t             src1_row_stride,
+    size_t             src1_token_stride,
+    dpct::queue_ptr    stream);
+
 bool ggml_sycl_mul_mat_vec_q_id_reorder(
     enum ggml_type     src0_type,
     const void *       vx_base,
@@ -64,12 +104,13 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder(
     int                n_experts_used,
     int                n_tokens,
     size_t             expert_weight_stride,
+    size_t             ids_token_stride,
     size_t             dst_row_stride,
     size_t             dst_token_stride,
     size_t             src1_row_stride,
     size_t             src1_token_stride,
-    size_t             ids_token_stride,
-    dpct::queue_ptr    stream);
+    dpct::queue_ptr    stream,
+    ggml_sycl_scale_args scale = {});
 
 // Fused dense-FFN GEMV: writes glu(gate . y, up . y) instead of the two mat-vec results.
 // vx / vgate must share shape, stride and reorder layout. Returns false if unhandled.
@@ -127,5 +168,103 @@ bool ggml_sycl_mul_mat_vec_q_glu_plain(
 
 bool ggml_sycl_mul_mat_vec_q_id_supports_type(enum ggml_type src0_type);
 bool ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(enum ggml_type src0_type);
+
+bool ggml_sycl_mul_mat_vec_q_id_xmx(
+    ggml_backend_sycl_context & ctx,
+    enum ggml_type     src0_type,
+    const void *       vx_base,
+    const void *       vy,
+    const int32_t *    ids_dev,
+    float *            dst_base,
+    int                ncols,
+    int                nrows,
+    int                n_experts,
+    int                n_experts_used,
+    int                n_tokens,
+    size_t             expert_weight_stride,
+    size_t             ids_token_stride,
+    size_t             dst_row_stride,
+    size_t             dst_token_stride,
+    size_t             src1_row_stride,
+    size_t             src1_token_stride,
+    int                stride_y_bytes,
+    dpct::queue_ptr    stream);
+
+bool ggml_sycl_mul_mat_vec_q_id_glu_xmx(
+    ggml_backend_sycl_context & ctx,
+    enum ggml_type     src0_type,
+    enum ggml_glu_op   glu_op,
+    const void *       vgate_base,
+    const void *       vup_base,
+    const void *       vy,
+    const int32_t *    ids_dev,
+    float *            dst_base,
+    int                ncols,
+    int                nrows,
+    int                n_experts,
+    int                n_experts_used,
+    int                n_tokens,
+    size_t             expert_weight_stride,
+    size_t             ids_token_stride,
+    size_t             dst_row_stride,
+    size_t             dst_token_stride,
+    size_t             src1_row_stride,
+    size_t             src1_token_stride,
+    int                stride_y_bytes,
+    dpct::queue_ptr    stream,
+    bool               split_gate_up = false,
+    bool               swapped       = false);
+
+bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_xmx(
+    int                device,
+    const void *       vx,
+    const void *       vy,
+    float *            scale_dst,
+    float *            silu_dst,
+    int                ncols,
+    int                nrows,
+    int                ncols_dst,
+    int                stride_col_y_bytes,
+    int                ldd,
+    int                lds,
+    float              hc_scale,
+    int                view_col_off,
+    int                view_ne0,
+    bool               write_scale,
+    dpct::queue_ptr    stream);
+
+bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_int8_prefill_xmx(
+    int                device,
+    const void *       vx,
+    const float *      vy,
+    float *            scale_dst,
+    float *            silu_dst,
+    int                ncols,
+    int                nrows,
+    int                ncols_dst,
+    int                ldd,
+    int                lds,
+    float              hc_scale,
+    int                view_col_off,
+    int                view_ne0,
+    bool               write_scale,
+    dpct::queue_ptr    stream);
+
+bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_bf16_xmx(
+    int                device,
+    const void *       vx,
+    const float *      vy,
+    float *            scale_dst,
+    float *            silu_dst,
+    int                ncols,
+    int                nrows,
+    int                ncols_dst,
+    int                ldd,
+    int                lds,
+    float              hc_scale,
+    int                view_col_off,
+    int                view_ne0,
+    bool               write_scale,
+    dpct::queue_ptr    stream);
 
 #endif // GGML_SYCL_MMVQ_HPP

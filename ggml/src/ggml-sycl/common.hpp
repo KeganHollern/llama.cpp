@@ -280,12 +280,16 @@ typedef sycl::float2 dfloat2;
 
 static inline bool ggml_sycl_xmx_supports_type(ggml_type type) {
     switch (type) {
+        case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
             return true;
         default:
             return false;
@@ -300,7 +304,7 @@ static inline bool ggml_sycl_xmx_supports_arch(gpu_arch arch) {
 
 // fewest columns for which the XMX kernel is faster than the other kernels
 static inline int ggml_sycl_xmx_min_cols(ggml_type type) {
-    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ? 1 : 2;
+    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 1 : 2;
 }
 
 static int g_all_sycl_device_count = -1;
@@ -482,6 +486,16 @@ struct mmid_row_mapping {
     int32_t i2;
 };
 
+struct ggml_sycl_scale_args {
+    const char * data       = nullptr;
+    size_t       ch_stride  = 0;
+    size_t       exp_stride = 0;
+
+    inline float load(int64_t ch, int32_t expert) const {
+        return *(const float *) (data + ch * ch_stride + (int64_t) expert * exp_stride);
+    }
+};
+
 struct ggml_sycl_grouped_gemm_tile {
     int32_t expert;
     int32_t n0;
@@ -504,6 +518,7 @@ struct ggml_sycl_graph {
     std::unique_ptr<sycl_ex::command_graph<sycl_ex::graph_state::executable>> exec_graph = nullptr;
     std::vector<node_properties> node_props;
     bool     warmup_complete = false;
+    int      stable_calls    = 0;   // consecutive calls with unchanged node properties, capped at GGML_SYCL_GRAPH_WARMUP
     uint64_t uid             = 0;
     int64_t  last_used_time  = 0;
 
@@ -525,6 +540,14 @@ struct sdpa_partition {
     bool   ok = false;
 };
 #endif
+
+struct ggml_sycl_q8_1_emit_spec {
+    void *  buf       = nullptr;
+    int     slot_idx  = -1; // 0: plain block_q8_1, 1: quantize_and_reorder_q8_1_soa
+    int64_t kx        = 0;
+    int64_t kx_padded = 0;
+    int64_t nrows     = 0;
+};
 
 struct ggml_backend_sycl_context {
     int device;
@@ -622,14 +645,14 @@ struct ggml_backend_sycl_context {
     }
 
 #ifdef GGML_SYCL_GRAPH
-    // Map from first node pointer to graph - allows multiple graphs per context when the
-    // computation is split across CPU/GPU (e.g. with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_sycl_graph>> sycl_graphs;
+    // Map from structural graph key (first node pointer + node count + compute node shapes) to
+    // cached SYCL graph, allowing speculative draft (n=1) and verify (n=k) graphs to coexist.
+    std::unordered_map<uint64_t, std::unique_ptr<ggml_sycl_graph>> sycl_graphs;
 
     int64_t last_graph_eviction_sweep = 0;
     std::optional<bool> graph_compatible;
 
-    ggml_sycl_graph * sycl_graph(const void * first_node_ptr) {
+    ggml_sycl_graph * sycl_graph(uint64_t key) {
         const int64_t time_now = ggml_time_us();
         const int64_t eviction_timeout_us = g_ggml_sycl_graph_eviction_timeout * 1'000'000LL;
 
@@ -645,9 +668,19 @@ struct ggml_backend_sycl_context {
             }
         }
 
-        auto it = sycl_graphs.find(first_node_ptr);
+        auto it = sycl_graphs.find(key);
         if (it == sycl_graphs.end()) {
-            it = sycl_graphs.emplace(first_node_ptr, std::make_unique<ggml_sycl_graph>()).first;
+            constexpr size_t max_cached_graphs = 512;
+            if (sycl_graphs.size() >= max_cached_graphs) {
+                auto oldest = sycl_graphs.begin();
+                for (auto cur = sycl_graphs.begin(); cur != sycl_graphs.end(); ++cur) {
+                    if (cur->second->last_used_time < oldest->second->last_used_time) {
+                        oldest = cur;
+                    }
+                }
+                sycl_graphs.erase(oldest);
+            }
+            it = sycl_graphs.emplace(key, std::make_unique<ggml_sycl_graph>()).first;
         }
         it->second->last_used_time = time_now;
         return it->second.get();
@@ -662,6 +695,93 @@ struct ggml_backend_sycl_context {
     }
 
     ggml_sycl_pool & host_pool() { return host_pool(device); }
+
+    bool in_comm_group = false;
+
+    struct q8_1_cache_slot {
+        void *        dev_buf         = nullptr;
+        size_t        dev_buf_cap     = 0;
+        sycl::queue * alloc_queue     = nullptr;
+        const void *  src1_ptr        = nullptr;
+        size_t        src1_bytes      = 0;
+        int64_t       ne10            = 0;
+        int64_t       nrows1          = 0;
+        int64_t       padded_col_size = 0;
+        bool          valid           = false;
+
+        void invalidate() { valid = false; }
+        void * ensure_buf(size_t q8_bytes, sycl::queue * stream) {
+            if (dev_buf_cap < q8_bytes) {
+                if (dev_buf != nullptr && alloc_queue != nullptr) {
+                    try {
+                        alloc_queue->wait();
+                        sycl::free(dev_buf, *alloc_queue);
+                    } catch (...) {}
+                    dev_buf = nullptr;
+                    dev_buf_cap = 0;
+                }
+                const size_t alloc_bytes = std::max(q8_bytes, (size_t) (256 * 1024));
+                void * p = sycl::malloc_device(alloc_bytes, *stream);
+                if (p != nullptr) {
+                    dev_buf     = p;
+                    dev_buf_cap = alloc_bytes;
+                    alloc_queue = stream;
+                }
+            }
+            return (dev_buf != nullptr && dev_buf_cap >= q8_bytes) ? dev_buf : nullptr;
+        }
+        void invalidate_if_overlaps(const void * ptr, size_t nbytes, const void * keep_ptr = nullptr) {
+            if (!valid || ptr == nullptr || nbytes == 0) {
+                return;
+            }
+            if (keep_ptr != nullptr && src1_ptr == keep_ptr) {
+                return;
+            }
+            const uintptr_t a0 = (uintptr_t) src1_ptr;
+            const uintptr_t a1 = a0 + src1_bytes;
+            const uintptr_t b0 = (uintptr_t) ptr;
+            const uintptr_t b1 = b0 + nbytes;
+            if (a0 < b1 && b0 < a1) {
+                valid = false;
+            }
+        }
+        void release() {
+            if (dev_buf != nullptr && alloc_queue != nullptr) {
+                try {
+                    alloc_queue->wait();
+                    sycl::free(dev_buf, *alloc_queue);
+                } catch (...) {}
+            }
+            dev_buf = nullptr;
+            dev_buf_cap = 0;
+            alloc_queue = nullptr;
+            valid = false;
+        }
+    };
+
+    struct q8_1_cache_state {
+        // slot 0: plain quantize_q8_1, slot 1: quantize_and_reorder_q8_1_soa
+        q8_1_cache_slot slots[2];
+        void invalidate() {
+            slots[0].invalidate();
+            slots[1].invalidate();
+        }
+        bool any_valid() const {
+            return slots[0].valid || slots[1].valid;
+        }
+        void invalidate_if_overlaps(const void * ptr, size_t nbytes, const void * keep_ptr = nullptr) {
+            slots[0].invalidate_if_overlaps(ptr, nbytes, keep_ptr);
+            slots[1].invalidate_if_overlaps(ptr, nbytes, keep_ptr);
+        }
+        void release() {
+            slots[0].release();
+            slots[1].release();
+        }
+    } q8_1_cache;
+
+    ~ggml_backend_sycl_context() {
+        q8_1_cache.release();
+    }
 };
 
 // common device functions
@@ -1218,6 +1338,7 @@ static T block_reduce(T val, T * shared_vals, int block_size_template) {
 static __dpct_inline__ float ggml_sycl_ue4m3_to_fp32(uint8_t x) {
     // UE4M3 is unsigned: 4 exp bits (bias 7), 3 mantissa bits, no sign, no NaN.
     // exp == 0xF is a valid exponent (256-448 range), not NaN.
+    // Includes the 0.5f scale factor: biased FP32 exponent is (exp - 7 - 1) + 127 = exp + 119.
     if (x == 0 || x == 0x7F) {
         return 0.0f;
     }

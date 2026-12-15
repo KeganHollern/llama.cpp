@@ -315,6 +315,28 @@ template <ggml_type type> inline float iq4_group_scale(const uint8_t * tail, con
     return block_t::group_scale(tail + g / groups * block_t::record_size, (int) (g % groups));
 }
 
+template <> struct block_q_t<GGML_TYPE_Q5_0> {
+    struct traits {
+        static constexpr uint32_t qk       = QK5_0; // 32
+        static constexpr uint32_t qi       = QI5_0; // 4
+        static constexpr uint32_t qr       = QR5_0; // 2
+        static constexpr uint32_t vdr_mmvq = 2;
+    };
+
+    // Reordered layout: [qs (16B/blk)][qh (4B/blk)][d (2B/blk)]
+    static constexpr std::pair<int, int> get_block_offset(const int block_index, const int /* nblocks */) {
+        return { block_index * (QK5_0 / 2), 0 };
+    }
+
+    static constexpr std::pair<int, int> get_d_offset(int nrows, int ncols, const int block_index) {
+        const int nblocks = nrows * (ncols / QK5_0);
+        return { nblocks * (QK5_0 / 2) + block_index * (int) sizeof(uint32_t),
+                 nblocks * (QK5_0 / 2 + (int) sizeof(uint32_t)) + block_index * (int) sizeof(ggml_half) };
+    }
+
+    static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; } // 1
+};
+
 using iq2_xxs_layout = ggml_sycl_layout<block_iq2_xxs>;
 using iq2_xs_layout  = ggml_sycl_layout<block_iq2_xs>;
 using iq2_s_layout   = ggml_sycl_layout<block_iq2_s>;
@@ -347,6 +369,27 @@ template <> struct block_q_t<GGML_TYPE_Q8_0> {
     }
 
     static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; }  // 1
+};
+
+template <> struct block_q_t<GGML_TYPE_NVFP4> {
+    struct traits {
+        static constexpr uint32_t qk       = QK_NVFP4; // 64
+        static constexpr uint32_t qi       = QI_NVFP4; // 8
+        static constexpr uint32_t qr       = QR_NVFP4; // 2
+        static constexpr uint32_t vdr_mmvq = 4;
+    };
+
+    // NVFP4 reorder layout: [qs (32B/blk)][d (4B/blk)]
+    static constexpr std::pair<int, int> get_block_offset(const int block_index, const int /* nblocks */) {
+        return { block_index * (QK_NVFP4 / 2), 0 };
+    }
+
+    static constexpr std::pair<int, int> get_d_offset(int nrows, int ncols, const int block_index) {
+        const int nblocks = nrows * (ncols / QK_NVFP4);
+        return { nblocks * (QK_NVFP4 / 2) + block_index * (QK_NVFP4 / QK_NVFP4_SUB), 0 };
+    }
+
+    static constexpr int block_to_q8_1_ratio() { return traits::qk / QK8_1; } // 2
 };
 
 template <> struct block_q_t<GGML_TYPE_MXFP4> {

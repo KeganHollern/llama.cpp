@@ -1098,6 +1098,127 @@ void ggml_sycl_op_add_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tens
     dispatch_fused_unary_op(ggml_get_unary_op(unary_node), dispatch_op);
 }
 
+void ggml_sycl_op_situ_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * g, const ggml_tensor * u,
+                             ggml_tensor * dst, float s0, float s1, float s2, float s3) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && u->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(g->nb[0] == sizeof(float) && u->nb[0] == sizeof(float));
+
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    const int64_t total = ne0 * ne1 * ne2 * ne3;
+    if (total == 0) {
+        return;
+    }
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    queue_ptr stream = ctx.stream();
+
+    const char * g_data = (const char *) g->data;
+    const char * u_data = (const char *) u->data;
+    float *      d_data = (float *) dst->data;
+
+    const size_t g_nb1 = g->nb[1], g_nb2 = g->nb[2], g_nb3 = g->nb[3];
+    const size_t u_nb1 = u->nb[1], u_nb2 = u->nb[2], u_nb3 = u->nb[3];
+
+    constexpr int64_t block_size = 256;
+    const int64_t n_blocks = (total + block_size - 1) / block_size;
+
+    const bool g_rows_cont = (ne2 == 1 || g_nb2 == (size_t) ne1 * g_nb1) && (ne3 == 1 || g_nb3 == (size_t) ne2 * g_nb2);
+    const bool u_rows_cont = (ne2 == 1 || u_nb2 == (size_t) ne1 * u_nb1) && (ne3 == 1 || u_nb3 == (size_t) ne2 * u_nb2);
+
+    if (g_rows_cont && u_rows_cont) {
+        const float * g_f = (const float *) g_data;
+        const float * u_f = (const float *) u_data;
+        const size_t  g_rs = g_nb1 / sizeof(float);
+        const size_t  u_rs = u_nb1 / sizeof(float);
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i = (int64_t) item.get_global_id(0);
+                if (i >= total) {
+                    return;
+                }
+                const int64_t row = i / ne0;
+                const int64_t col = i - row * ne0;
+                const float gv = g_f[row * g_rs + col];
+                const float uv = u_f[row * u_rs + col];
+                const float act = (s1 * op_tanh(gv * s0)) * op_sigmoid(gv);
+                const float up  = s3 * op_tanh(uv * s2);
+                d_data[i] = act * up;
+            });
+    } else {
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i = (int64_t) item.get_global_id(0);
+                if (i >= total) {
+                    return;
+                }
+                const int64_t i0 = i % ne0;
+                const int64_t i1 = (i / ne0) % ne1;
+                const int64_t i2 = (i / (ne0 * ne1)) % ne2;
+                const int64_t i3 = i / (ne0 * ne1 * ne2);
+                const float gv = *((const float *) (g_data + i1 * g_nb1 + i2 * g_nb2 + i3 * g_nb3) + i0);
+                const float uv = *((const float *) (u_data + i1 * u_nb1 + i2 * u_nb2 + i3 * u_nb3) + i0);
+                const float act = (s1 * op_tanh(gv * s0)) * op_sigmoid(gv);
+                const float up  = s3 * op_tanh(uv * s2);
+                d_data[i] = act * up;
+            });
+    }
+}
+
+void ggml_sycl_op_scale_tanh_scale_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * src,
+                                         ggml_tensor * dst, float s0, float s1) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(src->nb[0] == sizeof(float));
+
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    const int64_t total = ne0 * ne1 * ne2 * ne3;
+    if (total == 0) {
+        return;
+    }
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    queue_ptr stream = ctx.stream();
+    float * d_data = (float *) dst->data;
+
+    constexpr int64_t block_size = 256;
+    const int64_t n_blocks = (total + block_size - 1) / block_size;
+
+    if (ggml_is_contiguous(src)) {
+        const float * x_data = (const float *) src->data;
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i = (int64_t) item.get_global_id(0);
+                if (i >= total) {
+                    return;
+                }
+                d_data[i] = s1 * op_tanh(x_data[i] * s0);
+            });
+    } else {
+        const char * x_data = (const char *) src->data;
+        const size_t x_nb1 = src->nb[1], x_nb2 = src->nb[2], x_nb3 = src->nb[3];
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i = (int64_t) item.get_global_id(0);
+                if (i >= total) {
+                    return;
+                }
+                const int64_t i0 = i % ne0;
+                const int64_t i1 = (i / ne0) % ne1;
+                const int64_t i2 = (i / (ne0 * ne1)) % ne2;
+                const int64_t i3 = i / (ne0 * ne1 * ne2);
+                const float xv = *((const float *) (x_data + i1 * x_nb1 + i2 * x_nb2 + i3 * x_nb3) + i0);
+                d_data[i] = s1 * op_tanh(xv * s0);
+            });
+    }
+}
+
 __dpct_inline__ float ggml_sycl_op_swiglu_oai_single(float x, float g, float alpha = 1.702f, float limit = 7.0f) {
     x = sycl::fmin(x, limit);
     g = sycl::fmax(sycl::fmin(g, limit), -limit);
@@ -1497,4 +1618,961 @@ void ggml_sycl_round(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
 void ggml_sycl_trunc(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
     ggml_sycl_op_trunc(ctx, dst);
+}
+
+void ggml_sycl_op_unary_mul_bin_fused(ggml_backend_sycl_context & ctx, ggml_unary_op op, int sub_mode,
+                                      const ggml_tensor * x, const ggml_tensor * scale, const ggml_tensor * acc,
+                                      ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3, " : fused UNARY+MUL+ADD/SUB");
+    const int64_t n = ggml_nelements(dst);
+    const float * xp = (const float *) x->data;
+    const float * sp = (const float *) scale->data;
+    const float * ap = (const float *) acc->data;
+    float *       dp = (float *) dst->data;
+    dpct::queue_ptr stream = ctx.stream();
+
+    const auto apply_u = [](ggml_unary_op uo, float v) -> float {
+        if (uo == GGML_UNARY_OP_TANH) {
+            return sycl::tanh(v);
+        } else if (uo == GGML_UNARY_OP_SIGMOID) {
+            return 1.0f / (1.0f + sycl::exp(-v));
+        } else {
+            return v / (1.0f + sycl::exp(-v));
+        }
+    };
+
+    const bool vec4 = (n % 4 == 0) &&
+                      (((uintptr_t) xp | (uintptr_t) sp | (uintptr_t) ap | (uintptr_t) dp) & 15) == 0;
+    constexpr int wg = 256;
+    if (vec4) {
+        const int64_t n4 = n / 4;
+        const size_t  gs = (size_t) ((n4 + wg - 1) / wg) * wg;
+        const sycl::float4 * xv = (const sycl::float4 *) xp;
+        const sycl::float4 * sv = (const sycl::float4 *) sp;
+        const sycl::float4 * av = (const sycl::float4 *) ap;
+        sycl::float4 *       dv = (sycl::float4 *) dp;
+        stream->parallel_for(sycl::nd_range<1>(gs, wg), [=](sycl::nd_item<1> it) {
+            const int64_t idx = (int64_t) it.get_global_id(0);
+            if (idx >= n4) return;
+            const sycl::float4 x4 = xv[idx];
+            const sycl::float4 s4 = sv[idx];
+            const sycl::float4 a4 = av[idx];
+            sycl::float4 u4(apply_u(op, x4.x()), apply_u(op, x4.y()), apply_u(op, x4.z()), apply_u(op, x4.w()));
+            const sycl::float4 p4 = u4 * s4;
+            dv[idx] = (sub_mode == 0) ? (a4 + p4) : (sub_mode == 1 ? (a4 - p4) : (p4 - a4));
+        });
+    } else {
+        const size_t gs = (size_t) ((n + wg - 1) / wg) * wg;
+        stream->parallel_for(sycl::nd_range<1>(gs, wg), [=](sycl::nd_item<1> it) {
+            const int64_t idx = (int64_t) it.get_global_id(0);
+            if (idx >= n) return;
+            const float p = apply_u(op, xp[idx]) * sp[idx];
+            const float a = ap[idx];
+            dp[idx] = (sub_mode == 0) ? (a + p) : (sub_mode == 1 ? (a - p) : (p - a));
+        });
+    }
+}
+
+void ggml_sycl_op_moe_weighted_sum_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * experts,
+                                         const ggml_tensor * weights, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/weights ? 2 : 1, " : fused MoE weighted sum");
+    const int64_t n_embd   = experts->ne[0];
+    const int     n_exp    = (int) experts->ne[1];
+    const int64_t n_tokens = experts->ne[2];
+
+    const float * ep = (const float *) experts->data;
+    const float * wp = weights ? (const float *) weights->data : nullptr;
+    float *       dp = (float *) dst->data;
+
+    const int64_t e_exp_st = (int64_t) (experts->nb[1] / sizeof(float));
+    const int64_t e_tok_st = (int64_t) (experts->nb[2] / sizeof(float));
+    const int64_t w_exp_st = weights ? (int64_t) (weights->nb[1] / sizeof(float)) : 0;
+    const int64_t w_tok_st = (weights && weights->ne[2] > 1) ? (int64_t) (weights->nb[2] / sizeof(float)) : 0;
+    const int64_t d_tok_st = (int64_t) (dst->nb[1] / sizeof(float));
+
+    dpct::queue_ptr stream = ctx.stream();
+    const bool vec4 = (n_embd % 4 == 0) && (e_exp_st % 4 == 0) && (e_tok_st % 4 == 0) && (d_tok_st % 4 == 0) &&
+                      (((uintptr_t) ep | (uintptr_t) dp) & 15) == 0;
+    constexpr int wg = 256;
+    if (vec4) {
+        const int64_t n4  = n_embd / 4;
+        const size_t  gs1 = (size_t) ((n4 + wg - 1) / wg) * wg;
+        const sycl::float4 * ev = (const sycl::float4 *) ep;
+        sycl::float4 *       dv = (sycl::float4 *) dp;
+        const int64_t e_exp_v = e_exp_st / 4;
+        const int64_t e_tok_v = e_tok_st / 4;
+        const int64_t d_tok_v = d_tok_st / 4;
+        stream->parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, gs1), sycl::range<2>(1, wg)), [=](sycl::nd_item<2> it) {
+            const int64_t c4  = (int64_t) it.get_global_id(1);
+            if (c4 >= n4) return;
+            const int64_t tok = (int64_t) it.get_group(0);
+            const sycl::float4 * eb = ev + tok * e_tok_v + c4;
+            const float *        wb = wp ? (wp + tok * w_tok_st) : nullptr;
+            sycl::float4 acc(0.0f);
+            for (int e = 0; e < n_exp; ++e) {
+                const float w = wb ? wb[e * w_exp_st] : 1.0f;
+                acc += eb[e * e_exp_v] * w;
+            }
+            dv[tok * d_tok_v + c4] = acc;
+        });
+    } else {
+        const size_t gs1 = (size_t) ((n_embd + wg - 1) / wg) * wg;
+        stream->parallel_for(sycl::nd_range<2>(sycl::range<2>((size_t) n_tokens, gs1), sycl::range<2>(1, wg)), [=](sycl::nd_item<2> it) {
+            const int64_t c   = (int64_t) it.get_global_id(1);
+            if (c >= n_embd) return;
+            const int64_t tok = (int64_t) it.get_group(0);
+            const float * eb  = ep + tok * e_tok_st + c;
+            const float * wb  = wp ? (wp + tok * w_tok_st) : nullptr;
+            float acc = 0.0f;
+            for (int e = 0; e < n_exp; ++e) {
+                const float w = wb ? wb[e * w_exp_st] : 1.0f;
+                acc += eb[e * e_exp_st] * w;
+            }
+            dp[tok * d_tok_st + c] = acc;
+        });
+    }
+}
+
+
+// Fused depth-attention mix kernel for Inkling-2-Mini mix():
+// Optionally absorbs RMS_NORM(cur) and CONCAT(blocks, last) on input and PERMUTE(0,2,1,3)+CONT on output.
+// One work-group of 256 threads (16 sub-groups of 16) processes one (t, q) output slice with coalesced float4 stores.
+void ggml_sycl_op_depth_mix_fused(ggml_backend_sycl_context & ctx,
+                                  const ggml_tensor * states_a, const ggml_tensor * states_b,
+                                  bool norm_b, float norm_eps,
+                                  const ggml_tensor * queries, ggml_tensor * dst, float scale, bool out_dtq) {
+    constexpr int WG    = 256;
+    constexpr int NSG   = 16;
+    constexpr int MAX_B = 64;
+
+    const ggml_tensor * ref = states_a ? states_a : states_b;
+    GGML_ASSERT(ref != nullptr);
+    const int D   = (int) ref->ne[0];
+    const int B_a = states_a ? (int) states_a->ne[1] : 0;
+    const int B_b = states_b ? (int) states_b->ne[1] : 0;
+    const int B   = B_a + B_b;
+    const int T   = (int) ref->ne[2];
+    const int Q   = (int) queries->ne[1];
+    const int Tq  = (int) queries->ne[2];
+    GGML_ASSERT(B > 0 && B <= MAX_B && D > 0 && (D % 4) == 0 && D <= 4096);
+    GGML_ASSERT(!norm_b || (states_b != nullptr && B_b == 1));
+
+    const float * states_a_p = states_a ? (const float *) states_a->data : nullptr;
+    const float * states_b_p = states_b ? (const float *) states_b->data : nullptr;
+    const float * queries_p  = (const float *) queries->data;
+    float *       dst_p      = (float *) dst->data;
+
+    const int D4 = D / 4;
+    dpct::queue_ptr stream = ctx.stream();
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> sdot(sycl::range<1>(MAX_B * NSG), cgh);
+        sycl::local_accessor<float, 1> sprob(sycl::range<1>(MAX_B), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) T * Q * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int wg   = (int) it.get_group(0);
+                const int q    = wg % Q;
+                const int t    = wg / Q;
+                const int tq   = (Tq == 1) ? 0 : t;
+                const int tid  = (int) it.get_local_id(0);
+                auto      sg   = it.get_sub_group();
+                const int sgid = tid / 16;
+                const int lane = tid % 16;
+
+                const sycl::float4 * st_a4 = states_a_p ? reinterpret_cast<const sycl::float4 *>(states_a_p + (size_t) t * B_a * D) : nullptr;
+                const sycl::float4 * st_b4 = states_b_p ? reinterpret_cast<const sycl::float4 *>(states_b_p + (size_t) t * B_b * D) : nullptr;
+                const sycl::float4 * qr4   = reinterpret_cast<const sycl::float4 *>(queries_p + ((size_t) tq * Q + q) * D);
+
+                // Cache this thread's slice of queries[:, q, tq] (and optionally normalized cur) in registers.
+                sycl::float4 qv[4];
+                sycl::float4 cv[4];
+                int n_iter = 0;
+                float cur_sq = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int v = tid + k * WG;
+                    if (v < D4) {
+                        qv[k] = qr4[v];
+                        if (norm_b) {
+                            const sycl::float4 c = st_b4[v];
+                            cv[k] = c;
+                            cur_sq += c.x() * c.x() + c.y() * c.y() + c.z() * c.z() + c.w() * c.w();
+                        }
+                        n_iter = k + 1;
+                    } else {
+                        qv[k] = sycl::float4(0.0f);
+                        cv[k] = sycl::float4(0.0f);
+                    }
+                }
+
+                if (norm_b) {
+                    const float sg_sq = sycl::reduce_over_group(sg, cur_sq, sycl::plus<float>());
+                    if (lane == 0) {
+                        sdot[sgid] = sg_sq;
+                    }
+                    sycl::group_barrier(it.get_group());
+                    if (sgid == 0) {
+                        const float v = sdot[lane];
+                        const float tot = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                        if (lane == 0) {
+                            sprob[0] = sycl::rsqrt(tot / (float) D + norm_eps);
+                        }
+                    }
+                    sycl::group_barrier(it.get_group());
+                    const float inv_rms = sprob[0];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        cv[k] *= inv_rms;
+                    }
+                }
+
+                // Pass 1: dot products dot(states[:, b, t], queries[:, q, tq]) for all b in [0, B)
+                for (int b = 0; b < B; ++b) {
+                    sycl::float4 acc(0.0f);
+                    if (b < B_a) {
+                        const sycl::float4 * sb = st_a4 + (size_t) b * D4;
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const int v = tid + k * WG;
+                            if (v < D4) {
+                                acc += sb[v] * qv[k];
+                            }
+                        }
+                    } else if (norm_b) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            acc += cv[k] * qv[k];
+                        }
+                    } else {
+                        const sycl::float4 * sb = st_b4 + (size_t) (b - B_a) * D4;
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            const int v = tid + k * WG;
+                            if (v < D4) {
+                                acc += sb[v] * qv[k];
+                            }
+                        }
+                    }
+                    const float sum = sycl::reduce_over_group(sg, acc.x() + acc.y() + acc.z() + acc.w(), sycl::plus<float>());
+                    if (lane == 0) {
+                        sdot[b * NSG + sgid] = sum;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+
+                // Reduce 16 subgroup partials per b and compute softmax across b in [0, B)
+                if (tid < B) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int g = 0; g < NSG; ++g) {
+                        s += sdot[tid * NSG + g];
+                    }
+                    sprob[tid] = s * scale;
+                }
+                sycl::group_barrier(it.get_group());
+
+                if (sgid == 0) {
+                    float m = -INFINITY;
+                    for (int b = lane; b < B; b += 16) {
+                        m = sycl::fmax(m, sprob[b]);
+                    }
+                    m = sycl::reduce_over_group(sg, m, sycl::maximum<float>());
+                    float l = 0.0f;
+                    for (int b = lane; b < B; b += 16) {
+                        const float e = sycl::exp(sprob[b] - m);
+                        sprob[b] = e;
+                        l += e;
+                    }
+                    l = sycl::reduce_over_group(sg, l, sycl::plus<float>());
+                    const float inv_l = 1.0f / l;
+                    for (int b = lane; b < B; b += 16) {
+                        sprob[b] *= inv_l;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+
+                // Pass 2: weighted sum out = sum_b sprob[b] * states[:, b, t] with coalesced float4 store
+                sycl::float4 * out4_p = out_dtq
+                    ? reinterpret_cast<sycl::float4 *>(dst_p + ((size_t) q * T + t) * D)
+                    : reinterpret_cast<sycl::float4 *>(dst_p + ((size_t) t * Q + q) * D);
+                for (int k = 0; k < n_iter; ++k) {
+                    const int v = tid + k * WG;
+                    sycl::float4 out4(0.0f);
+                    for (int b = 0; b < B_a; ++b) {
+                        out4 += st_a4[(size_t) b * D4 + v] * sprob[b];
+                    }
+                    if (norm_b) {
+                        out4 += cv[k] * sprob[B_a];
+                    } else {
+                        for (int b = 0; b < B_b; ++b) {
+                            out4 += st_b4[(size_t) b * D4 + v] * sprob[B_a + b];
+                        }
+                    }
+                    out4_p[v] = out4;
+                }
+            });
+    });
+}
+
+
+// Fused 8-op Inkling loop controller:
+//   out[d, t] = (cur[d, t] - tanh(dot(w_forget[d], gate[t])) * cur[d, t]) + tanh(dot(w_gain[d], gate[t])) * msg[d, t]
+// Each 16-lane sub-group computes one row d for token t; 16 sub-groups (256 threads) per WG share gate[:, t] in SLM.
+// Fused Inkling loop controller pre-projection:
+//   gate[r, t] = inv_rms(cur[:, t]) * dot(w_down[r, 0:D], cur[:, t])
+//              + inv_rms(msg[:, t]) * dot(w_down[r, D:2D], msg[:, t])
+// Each WG handles one token t and NSG=8 output rows, staging cur and msg once in SLM.
+void ggml_sycl_op_loop_ctrl_pre_fused(ggml_backend_sycl_context & ctx,
+                                      const ggml_tensor * w_down, const ggml_tensor * cur,
+                                      const ggml_tensor * msg, ggml_tensor * dst, float eps) {
+    constexpr int NSG = 8;
+    constexpr int WG  = NSG * 16;
+
+    const int D  = (int) cur->ne[0];
+    const int T  = (int) dst->ne[1];
+    const int R  = (int) w_down->ne[1];
+    const int D4 = D / 4;
+    GGML_ASSERT(D > 0 && (D % 4) == 0 && D <= 4096 && R > 0 && T > 0);
+
+    const uint16_t *     w_p   = (const uint16_t *) w_down->data;
+    const sycl::float4 * cur4  = (const sycl::float4 *) cur->data;
+    const sycl::float4 * msg4  = (const sycl::float4 *) msg->data;
+    float *              dst_p = (float *) dst->data;
+
+    const int n_row_tiles = (R + NSG - 1) / NSG;
+    dpct::queue_ptr stream = ctx.stream();
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<sycl::float4, 1> svec(sycl::range<1>((size_t) 2 * D4), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) T, (size_t) n_row_tiles * WG),
+                              sycl::range<2>(1, WG)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int t    = (int) it.get_group(0);
+                const int rblk = (int) it.get_group(1);
+                const int tid  = (int) it.get_local_id(1);
+                const int sgid = tid / 16;
+                const int lane = tid % 16;
+                auto      grp  = it.get_group();
+                auto      sg   = it.get_sub_group();
+
+                const sycl::float4 * c_row = cur4 + (size_t) t * D4;
+                const sycl::float4 * m_row = msg4 + (size_t) t * D4;
+                float sq_c = 0.0f;
+                float sq_m = 0.0f;
+                for (int k4 = tid; k4 < D4; k4 += WG) {
+                    const sycl::float4 cv = c_row[k4];
+                    const sycl::float4 mv = m_row[k4];
+                    svec[k4]      = cv;
+                    svec[D4 + k4] = mv;
+                    sq_c = sycl::fma(cv.x(), cv.x(), sycl::fma(cv.y(), cv.y(), sycl::fma(cv.z(), cv.z(), sycl::fma(cv.w(), cv.w(), sq_c))));
+                    sq_m = sycl::fma(mv.x(), mv.x(), sycl::fma(mv.y(), mv.y(), sycl::fma(mv.z(), mv.z(), sycl::fma(mv.w(), mv.w(), sq_m))));
+                }
+                sq_c = sycl::reduce_over_group(grp, sq_c, sycl::plus<float>());
+                sq_m = sycl::reduce_over_group(grp, sq_m, sycl::plus<float>());
+                sycl::group_barrier(grp);
+
+                const float inv_c = sycl::rsqrt(sq_c / (float) D + eps);
+                const float inv_m = sycl::rsqrt(sq_m / (float) D + eps);
+
+                const int r = rblk * NSG + sgid;
+                if (r >= R) {
+                    return;
+                }
+                const sycl::uint2 * wc = reinterpret_cast<const sycl::uint2 *>(w_p + (size_t) r * (2 * D));
+                const sycl::uint2 * wm = reinterpret_cast<const sycl::uint2 *>(w_p + (size_t) r * (2 * D) + D);
+                auto bf16_to_f32 = [](uint16_t h) -> float {
+                    return sycl::bit_cast<float>((uint32_t) h << 16);
+                };
+
+                float ac = 0.0f;
+                float am = 0.0f;
+                for (int k4 = lane; k4 < D4; k4 += 16) {
+                    const sycl::float4 cv = svec[k4];
+                    const sycl::uint2  uc = wc[k4];
+                    ac = sycl::fma(bf16_to_f32((uint16_t) (uc.x() & 0xFFFFu)), cv.x(), ac);
+                    ac = sycl::fma(bf16_to_f32((uint16_t) (uc.x() >> 16)),      cv.y(), ac);
+                    ac = sycl::fma(bf16_to_f32((uint16_t) (uc.y() & 0xFFFFu)), cv.z(), ac);
+                    ac = sycl::fma(bf16_to_f32((uint16_t) (uc.y() >> 16)),      cv.w(), ac);
+
+                    const sycl::float4 mv = svec[D4 + k4];
+                    const sycl::uint2  um = wm[k4];
+                    am = sycl::fma(bf16_to_f32((uint16_t) (um.x() & 0xFFFFu)), mv.x(), am);
+                    am = sycl::fma(bf16_to_f32((uint16_t) (um.x() >> 16)),      mv.y(), am);
+                    am = sycl::fma(bf16_to_f32((uint16_t) (um.y() & 0xFFFFu)), mv.z(), am);
+                    am = sycl::fma(bf16_to_f32((uint16_t) (um.y() >> 16)),      mv.w(), am);
+                }
+                const float sum = sycl::reduce_over_group(sg, ac * inv_c + am * inv_m, sycl::plus<float>());
+                if (lane == 0) {
+                    dst_p[(size_t) t * R + r] = sum;
+                }
+            });
+    });
+}
+
+void ggml_sycl_op_dspark_rnn_step_fused(ggml_backend_sycl_context & ctx,
+                                        const ggml_tensor * w_joint, const ggml_tensor * b_joint,
+                                        const ggml_tensor * state, const ggml_tensor * w1_prev,
+                                        const ggml_tensor * hidden_i, const ggml_tensor * f_rnn,
+                                        ggml_tensor * out_state, ggml_tensor * out_markov) {
+    constexpr int NSG = 4;
+    constexpr int WG  = NSG * 16;
+
+    const int R  = (int) state->ne[0];
+    const int B  = (int) state->ne[1];
+    const int D  = (int) hidden_i->ne[0];
+    const int K  = (int) w_joint->ne[0];
+    const int R4 = R / 4;
+    const int D4 = D / 4;
+    const int K4 = K / 4;
+    const bool has_frnn  = (f_rnn != nullptr);
+    const bool has_state = (out_state != nullptr);
+    GGML_ASSERT(R > 0 && (R % 4) == 0 && D > 0 && (D % 4) == 0 && B > 0);
+    GGML_ASSERT(K == 2 * R + D + (has_frnn ? D : 0) && K <= 8192);
+    GGML_ASSERT(w_joint->ne[1] == 3 * R && b_joint->ne[0] == 3 * R);
+
+    const uint16_t *     w_p   = (const uint16_t *) w_joint->data;
+    const float *        b_p   = (const float *) b_joint->data;
+    const sycl::float4 * st4   = (const sycl::float4 *) state->data;
+    const sycl::float4 * w14   = (const sycl::float4 *) w1_prev->data;
+    const char *         hid_b = (const char *) hidden_i->data;
+    const char *         frn_b = has_frnn ? (const char *) f_rnn->data : nullptr;
+    const size_t         st_nb = state->nb[1];
+    const size_t         w1_nb = w1_prev->nb[1];
+    const size_t         hi_nb = hidden_i->nb[1];
+    const size_t         fr_nb = has_frnn ? f_rnn->nb[1] : 0;
+    float *              os_p  = has_state ? (float *) out_state->data : nullptr;
+    float *              om_p  = (float *) out_markov->data;
+
+    const int n_row_tiles = (R + NSG - 1) / NSG;
+    dpct::queue_ptr stream = ctx.stream();
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<sycl::float4, 1> svec(sycl::range<1>((size_t) K4), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) B, (size_t) n_row_tiles * WG),
+                              sycl::range<2>(1, WG)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int b    = (int) it.get_group(0);
+                const int rblk = (int) it.get_group(1);
+                const int tid  = (int) it.get_local_id(1);
+                const int sgid = tid / 16;
+                const int lane = tid % 16;
+                auto      grp  = it.get_group();
+                auto      sg   = it.get_sub_group();
+
+                const sycl::float4 * st_row = reinterpret_cast<const sycl::float4 *>(reinterpret_cast<const char *>(st4) + (size_t) b * st_nb);
+                const sycl::float4 * w1_row = reinterpret_cast<const sycl::float4 *>(reinterpret_cast<const char *>(w14) + (size_t) b * w1_nb);
+                const sycl::float4 * hi_row = reinterpret_cast<const sycl::float4 *>(hid_b + (size_t) b * hi_nb);
+                const sycl::float4 * fr_row = has_frnn ? reinterpret_cast<const sycl::float4 *>(frn_b + (size_t) b * fr_nb) : nullptr;
+
+                for (int k4 = tid; k4 < K4; k4 += WG) {
+                    sycl::float4 v;
+                    if (k4 < R4) {
+                        v = st_row[k4];
+                    } else if (k4 < 2 * R4) {
+                        v = w1_row[k4 - R4];
+                    } else if (k4 < 2 * R4 + D4) {
+                        v = hi_row[k4 - 2 * R4];
+                    } else {
+                        v = fr_row[k4 - 2 * R4 - D4];
+                    }
+                    svec[k4] = v;
+                }
+                sycl::group_barrier(grp);
+
+                const int r = rblk * NSG + sgid;
+                if (r >= R) {
+                    return;
+                }
+                auto bf16_to_f32 = [](uint16_t h) -> float {
+                    return sycl::bit_cast<float>((uint32_t) h << 16);
+                };
+
+                const sycl::uint2 * wm = reinterpret_cast<const sycl::uint2 *>(w_p + (size_t) (r + 2 * R) * K);
+                if (!has_state) {
+                    float am = 0.0f;
+                    for (int k4 = lane; k4 < K4; k4 += 16) {
+                        const sycl::float4 xv = svec[k4];
+                        const sycl::uint2  um = wm[k4];
+                        am = sycl::fma(bf16_to_f32((uint16_t) (um.x() & 0xFFFFu)), xv.x(), am);
+                        am = sycl::fma(bf16_to_f32((uint16_t) (um.x() >> 16)),      xv.y(), am);
+                        am = sycl::fma(bf16_to_f32((uint16_t) (um.y() & 0xFFFFu)), xv.z(), am);
+                        am = sycl::fma(bf16_to_f32((uint16_t) (um.y() >> 16)),      xv.w(), am);
+                    }
+                    am = sycl::reduce_over_group(sg, am, sycl::plus<float>()) + b_p[r + 2 * R];
+                    if (lane == 0) {
+                        om_p[(size_t) b * R + r] = sycl::tanh(am);
+                    }
+                    return;
+                }
+
+                const sycl::uint2 * wg_w = reinterpret_cast<const sycl::uint2 *>(w_p + (size_t) r * K);
+                const sycl::uint2 * wc_w = reinterpret_cast<const sycl::uint2 *>(w_p + (size_t) (r + R) * K);
+                float ag = 0.0f;
+                float ac = 0.0f;
+                float am = 0.0f;
+                for (int k4 = lane; k4 < K4; k4 += 16) {
+                    const sycl::float4 xv = svec[k4];
+                    const sycl::uint2  ug = wg_w[k4];
+                    ag = sycl::fma(bf16_to_f32((uint16_t) (ug.x() & 0xFFFFu)), xv.x(), ag);
+                    ag = sycl::fma(bf16_to_f32((uint16_t) (ug.x() >> 16)),      xv.y(), ag);
+                    ag = sycl::fma(bf16_to_f32((uint16_t) (ug.y() & 0xFFFFu)), xv.z(), ag);
+                    ag = sycl::fma(bf16_to_f32((uint16_t) (ug.y() >> 16)),      xv.w(), ag);
+
+                    const sycl::uint2  uc = wc_w[k4];
+                    ac = sycl::fma(bf16_to_f32((uint16_t) (uc.x() & 0xFFFFu)), xv.x(), ac);
+                    ac = sycl::fma(bf16_to_f32((uint16_t) (uc.x() >> 16)),      xv.y(), ac);
+                    ac = sycl::fma(bf16_to_f32((uint16_t) (uc.y() & 0xFFFFu)), xv.z(), ac);
+                    ac = sycl::fma(bf16_to_f32((uint16_t) (uc.y() >> 16)),      xv.w(), ac);
+
+                    const sycl::uint2  um = wm[k4];
+                    am = sycl::fma(bf16_to_f32((uint16_t) (um.x() & 0xFFFFu)), xv.x(), am);
+                    am = sycl::fma(bf16_to_f32((uint16_t) (um.x() >> 16)),      xv.y(), am);
+                    am = sycl::fma(bf16_to_f32((uint16_t) (um.y() & 0xFFFFu)), xv.z(), am);
+                    am = sycl::fma(bf16_to_f32((uint16_t) (um.y() >> 16)),      xv.w(), am);
+                }
+                ag = sycl::reduce_over_group(sg, ag, sycl::plus<float>()) + b_p[r];
+                ac = sycl::reduce_over_group(sg, ac, sycl::plus<float>()) + b_p[r + R];
+                am = sycl::reduce_over_group(sg, am, sycl::plus<float>()) + b_p[r + 2 * R];
+                if (lane == 0) {
+                    const float gate = 1.0f / (1.0f + sycl::exp(-ag));
+                    const float cand = sycl::tanh(ac);
+                    const float st0  = reinterpret_cast<const float *>(st_row)[r];
+                    os_p[(size_t) b * R + r] = cand + gate * (st0 - cand);
+                    om_p[(size_t) b * R + r] = sycl::tanh(am);
+                }
+            });
+    });
+}
+
+void ggml_sycl_op_loop_ctrl_fused(ggml_backend_sycl_context & ctx,
+                                  const ggml_tensor * w_forget, const ggml_tensor * w_gain,
+                                  const ggml_tensor * gate, const ggml_tensor * cur,
+                                  const ggml_tensor * msg, ggml_tensor * dst) {
+    constexpr int MAX_R = 256;
+    constexpr int NSG   = 8;
+    constexpr int WG    = NSG * 16;
+
+    const int R = (int) gate->ne[0];
+    const int T = (int) gate->ne[1];
+    const int D = (int) w_forget->ne[1];
+    GGML_ASSERT(R > 0 && R <= MAX_R && (R % 4) == 0 && D > 0 && T > 0);
+
+    const uint16_t * wf_p  = (const uint16_t *) w_forget->data;
+    const uint16_t * wg_p  = (const uint16_t *) w_gain->data;
+    const float *    g_p   = (const float *) gate->data;
+    const float *    cur_p = (const float *) cur->data;
+    const float *    msg_p = (const float *) msg->data;
+    float *          dst_p = (float *) dst->data;
+
+    const int n_row_tiles = (D + NSG - 1) / NSG;
+    const int R4          = R / 4;
+    dpct::queue_ptr stream = ctx.stream();
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> sgate(sycl::range<1>(MAX_R), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) T, (size_t) n_row_tiles * WG),
+                              sycl::range<2>(1, WG)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int t    = (int) it.get_group(0);
+                const int rblk = (int) it.get_group(1);
+                const int tid  = (int) it.get_local_id(1);
+                const int sgid = tid / 16;
+                const int lane = tid % 16;
+                auto      sg   = it.get_sub_group();
+
+                for (int idx = tid; idx < R; idx += WG) {
+                    sgate[idx] = g_p[(size_t) t * R + idx];
+                }
+                sycl::group_barrier(it.get_group());
+
+                const int d = rblk * NSG + sgid;
+                if (d >= D) {
+                    return;
+                }
+                const sycl::uint2 * wf_row = reinterpret_cast<const sycl::uint2 *>(wf_p + (size_t) d * R);
+                const sycl::uint2 * wg_row = reinterpret_cast<const sycl::uint2 *>(wg_p + (size_t) d * R);
+                auto bf16_to_f32 = [](uint16_t h) -> float {
+                    return sycl::bit_cast<float>((uint32_t) h << 16);
+                };
+
+                float sf     = 0.0f;
+                float sg_acc = 0.0f;
+                for (int k4 = lane; k4 < R4; k4 += 16) {
+                    const int   k  = k4 * 4;
+                    const float g0 = sgate[k + 0];
+                    const float g1 = sgate[k + 1];
+                    const float g2 = sgate[k + 2];
+                    const float g3 = sgate[k + 3];
+
+                    const sycl::uint2 uf = wf_row[k4];
+                    sf = sycl::fma(bf16_to_f32((uint16_t) (uf.x() & 0xFFFFu)), g0, sf);
+                    sf = sycl::fma(bf16_to_f32((uint16_t) (uf.x() >> 16)),      g1, sf);
+                    sf = sycl::fma(bf16_to_f32((uint16_t) (uf.y() & 0xFFFFu)), g2, sf);
+                    sf = sycl::fma(bf16_to_f32((uint16_t) (uf.y() >> 16)),      g3, sf);
+
+                    const sycl::uint2 ug = wg_row[k4];
+                    sg_acc = sycl::fma(bf16_to_f32((uint16_t) (ug.x() & 0xFFFFu)), g0, sg_acc);
+                    sg_acc = sycl::fma(bf16_to_f32((uint16_t) (ug.x() >> 16)),      g1, sg_acc);
+                    sg_acc = sycl::fma(bf16_to_f32((uint16_t) (ug.y() & 0xFFFFu)), g2, sg_acc);
+                    sg_acc = sycl::fma(bf16_to_f32((uint16_t) (ug.y() >> 16)),      g3, sg_acc);
+                }
+                sf     = sycl::reduce_over_group(sg, sf, sycl::plus<float>());
+                sg_acc = sycl::reduce_over_group(sg, sg_acc, sycl::plus<float>());
+                if (lane == 0) {
+                    const size_t idx = (size_t) t * D + d;
+                    const float  c   = cur_p[idx];
+                    const float  m   = msg_p[idx];
+                    const float  fv  = sycl::tanh(sf);
+                    const float  gv  = sycl::tanh(sg_acc);
+                    dst_p[idx] = (c - fv * c) + gv * m;
+                }
+            });
+    });
+}
+
+// Direct SLM-tiled float4 F32 MUL_MAT for small K (K <= 32, K % 4 == 0, contiguous broadcast src0).
+// Fused BF16 GEMV + two biases + optional softcap (used by DSpark Markov markov_w2 + w2_b + base_i + softcap).
+void ggml_sycl_op_bf16_mv_add2_softcap(ggml_backend_sycl_context & ctx,
+                                       const ggml_tensor * w, const ggml_tensor * x,
+                                       const ggml_tensor * b1, const ggml_tensor * b2,
+                                       ggml_tensor * dst, bool has_softcap, float k0, float k1) {
+    constexpr int NSG = 8;
+    constexpr int WG  = NSG * 16;
+
+    const int K  = (int) w->ne[0];
+    const int M  = (int) w->ne[1];
+    const int N  = (int) x->ne[1];
+    const int K4 = K / 4;
+    GGML_ASSERT(K > 0 && (K % 4) == 0 && K <= 512 && M > 0 && N > 0);
+
+    const uint16_t * w_p   = (const uint16_t *) w->data;
+    const float *    x_p   = (const float *) x->data;
+    const float *    b1_p  = b1 ? (const float *) b1->data : nullptr;
+    const float *    b2_p  = b2 ? (const float *) b2->data : nullptr;
+    const size_t     b1_st = (b1 && b1->ne[1] == N) ? (size_t) M : 0;
+    const size_t     b2_st = (b2 && b2->ne[1] == N) ? (size_t) M : 0;
+    float *          dst_p = (float *) dst->data;
+
+    const int n_row_tiles = (M + NSG - 1) / NSG;
+    dpct::queue_ptr stream = ctx.stream();
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> sx(sycl::range<1>((size_t) K), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) N, (size_t) n_row_tiles * WG),
+                              sycl::range<2>(1, WG)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int n    = (int) it.get_group(0);
+                const int rblk = (int) it.get_group(1);
+                const int tid  = (int) it.get_local_id(1);
+                const int sgid = tid / 16;
+                const int lane = tid % 16;
+                auto      sg   = it.get_sub_group();
+
+                const float * xn = x_p + (size_t) n * K;
+                for (int idx = tid; idx < K; idx += WG) {
+                    sx[idx] = xn[idx];
+                }
+                sycl::group_barrier(it.get_group());
+
+                const int m = rblk * NSG + sgid;
+                if (m >= M) {
+                    return;
+                }
+                const sycl::uint2 * w_row = reinterpret_cast<const sycl::uint2 *>(w_p + (size_t) m * K);
+                auto bf16_to_f32 = [](uint16_t h) -> float {
+                    return sycl::bit_cast<float>((uint32_t) h << 16);
+                };
+
+                float acc = 0.0f;
+                for (int k4 = lane; k4 < K4; k4 += 16) {
+                    const int         k = k4 * 4;
+                    const sycl::uint2 u = w_row[k4];
+                    acc = sycl::fma(bf16_to_f32((uint16_t) (u.x() & 0xFFFFu)), sx[k + 0], acc);
+                    acc = sycl::fma(bf16_to_f32((uint16_t) (u.x() >> 16)),      sx[k + 1], acc);
+                    acc = sycl::fma(bf16_to_f32((uint16_t) (u.y() & 0xFFFFu)), sx[k + 2], acc);
+                    acc = sycl::fma(bf16_to_f32((uint16_t) (u.y() >> 16)),      sx[k + 3], acc);
+                }
+                acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                if (lane == 0) {
+                    if (b1_p != nullptr) {
+                        acc += b1_p[(size_t) n * b1_st + m];
+                    }
+                    if (b2_p != nullptr) {
+                        acc += b2_p[(size_t) n * b2_st + m];
+                    }
+                    if (has_softcap) {
+                        acc = k1 * sycl::tanh(k0 * acc);
+                    }
+                    dst_p[(size_t) n * M + m] = acc;
+                }
+            });
+    });
+}
+
+bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
+                                   const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                   int64_t pad_rows, const ggml_tensor * sub_src) {
+    static const int enable_small_k = ggml_sycl_get_env("GGML_SYCL_F32_SMALL_K", 1);
+    if (!enable_small_k) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (src0->ne[2] != 1 || src0->ne[3] != 1 || pad_rows < 0) {
+        return false;
+    }
+    const int64_t K     = src0->ne[0];
+    const int64_t M_src = src0->ne[1];
+    const int64_t M     = M_src + pad_rows;
+    const int64_t N     = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    if (K < 4 || K > 32 || (K % 4) != 0 || M_src < 1 || M != dst->ne[0] || N < 1 || N > 4096) {
+        return false;
+    }
+    if (sub_src != nullptr) {
+        if (sub_src->type != GGML_TYPE_F32 || !ggml_is_contiguous(sub_src) ||
+            sub_src->ne[0] != 1 || sub_src->ne[1] != dst->ne[1] ||
+            sub_src->ne[2] != dst->ne[2] || sub_src->ne[3] != dst->ne[3]) {
+            return false;
+        }
+    }
+    if (((uintptr_t) src0->data % 16) != 0 || ((uintptr_t) src1->data % 16) != 0) {
+        return false;
+    }
+
+    const int K4     = (int) (K / 4);
+    const int Mi_src = (int) M_src;
+    const int Mi     = (int) M;
+    const int Ni     = (int) N;
+    const sycl::float4 * a4    = (const sycl::float4 *) src0->data;
+    const sycl::float4 * b4    = (const sycl::float4 *) src1->data;
+    const float *        sub_p = sub_src ? (const float *) sub_src->data : nullptr;
+    float *              dst_p = (float *) dst->data;
+
+    constexpr int TM = 16;
+    constexpr int TN = 16;
+    const int gm = (Mi + TM - 1) / TM;
+    const int gn = (Ni + TN - 1) / TN;
+
+    dpct::queue_ptr stream = ctx.stream();
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<sycl::float4, 1> sA(sycl::range<1>(TM * 8), cgh);
+        sycl::local_accessor<sycl::float4, 1> sB(sycl::range<1>(TN * 8), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) gm * TM, (size_t) gn * TN),
+                              sycl::range<2>(TM, TN)),
+            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int lr   = (int) it.get_local_id(0);
+                const int lc   = (int) it.get_local_id(1);
+                const int tid  = lr * TN + lc;
+                const int row0 = (int) it.get_group(0) * TM;
+                const int col0 = (int) it.get_group(1) * TN;
+
+                if (tid < TM * K4) {
+                    const int r  = tid / K4;
+                    const int k4 = tid % K4;
+                    const int gr = row0 + r;
+                    sA[r * 8 + k4] = (gr < Mi_src) ? a4[(size_t) gr * K4 + k4] : sycl::float4(0.0f);
+                }
+                if (tid < TN * K4) {
+                    const int c  = tid / K4;
+                    const int k4 = tid % K4;
+                    const int gc = col0 + c;
+                    sB[c * 8 + k4] = (gc < Ni) ? b4[(size_t) gc * K4 + k4] : sycl::float4(0.0f);
+                }
+                sycl::group_barrier(it.get_group());
+
+                const int gr = row0 + lr;
+                const int gc = col0 + lc;
+                if (gr < Mi && gc < Ni) {
+                    float acc = 0.0f;
+                    for (int k4 = 0; k4 < K4; ++k4) {
+                        const sycl::float4 av = sA[lr * 8 + k4];
+                        const sycl::float4 bv = sB[lc * 8 + k4];
+                        acc = sycl::fma(av.x(), bv.x(),
+                              sycl::fma(av.y(), bv.y(),
+                              sycl::fma(av.z(), bv.z(),
+                              sycl::fma(av.w(), bv.w(), acc))));
+                    }
+                    if (sub_p != nullptr) {
+                        acc -= sub_p[gc];
+                    }
+                    dst_p[(size_t) gc * Mi + gr] = acc;
+                }
+            });
+    });
+    return true;
+}
+
+void ggml_sycl_op_gdn_beta_alpha_fused(ggml_backend_sycl_context & ctx,
+                                       const ggml_tensor * alpha, const ggml_tensor * dt,
+                                       const ggml_tensor * ssm_a, ggml_tensor * gate_out,
+                                       const ggml_tensor * beta, ggml_tensor * beta_out) {
+    scope_op_debug_print scope_dbg_print(__func__, gate_out, /*num_src=*/beta_out ? 4 : 3,
+                                         beta_out ? " : fused gdn_beta_alpha" : " : fused gdn_alpha_strided");
+    GGML_ASSERT(alpha->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32 &&
+                ssm_a->type == GGML_TYPE_F32 && gate_out->type == GGML_TYPE_F32);
+    GGML_ASSERT(alpha->nb[0] == sizeof(float) && ggml_is_contiguous(gate_out));
+    const int64_t H = alpha->ne[0];
+    const int64_t T = alpha->ne[1];
+    const int64_t S = alpha->ne[2];
+    const int64_t total = H * T * S;
+    if (total == 0) {
+        return;
+    }
+
+    const float * ap = (const float *) alpha->data;
+    const float * dp = (const float *) dt->data;
+    const float * sp = (const float *) ssm_a->data;
+    float *       gp = (float *) gate_out->data;
+    const int64_t a_s1 = (int64_t) (alpha->nb[1] / sizeof(float));
+    const int64_t a_s2 = (int64_t) (alpha->nb[2] / sizeof(float));
+
+    const bool has_beta = (beta != nullptr && beta_out != nullptr);
+    const float * bp = has_beta ? (const float *) beta->data : nullptr;
+    float *       bo = has_beta ? (float *) beta_out->data : nullptr;
+    const int64_t b_s1 = has_beta ? (int64_t) (beta->nb[1] / sizeof(float)) : 0;
+    const int64_t b_s2 = has_beta ? (int64_t) (beta->nb[2] / sizeof(float)) : 0;
+    const int64_t b_s3 = has_beta ? (int64_t) (beta->nb[3] / sizeof(float)) : 0;
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    constexpr int WG = 256;
+    const size_t nwg = (size_t) ((total + WG - 1) / WG);
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(nwg * WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> it) {
+            const int64_t idx = (int64_t) it.get_global_id(0);
+            if (idx >= total) {
+                return;
+            }
+            const int64_t h  = idx % H;
+            const int64_t ts = idx / H;
+            const int64_t t  = ts % T;
+            const int64_t s  = ts / T;
+
+            const float av = ap[h + t * a_s1 + s * a_s2] + dp[h];
+            gp[idx] = op_softplus(av) * sp[h];
+
+            if (has_beta) {
+                const float bv = bp[h * b_s1 + t * b_s2 + s * b_s3];
+                bo[idx] = op_sigmoid(bv);
+            }
+        });
+}
+
+void ggml_sycl_op_strided_unary_mul_fused(ggml_backend_sycl_context & ctx,
+                                          const ggml_tensor * strided_src, const ggml_tensor * other_src,
+                                          ggml_tensor * dst, ggml_unary_op uop) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2, " : fused cont_unary_mul");
+    GGML_ASSERT(strided_src->type == GGML_TYPE_F32 && other_src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(strided_src->nb[0] == sizeof(float) && ggml_is_contiguous(other_src) && ggml_is_contiguous(dst));
+
+    const int64_t d0 = strided_src->ne[0];
+    const int64_t d1 = strided_src->ne[1];
+    const int64_t d2 = strided_src->ne[2];
+    const int64_t d3 = strided_src->ne[3];
+    const int64_t total = d0 * d1 * d2 * d3;
+    if (total == 0) {
+        return;
+    }
+
+    const float * xp = (const float *) strided_src->data;
+    const float * gp = (const float *) other_src->data;
+    float *       dp = (float *) dst->data;
+
+    const int64_t s1 = (int64_t) (strided_src->nb[1] / sizeof(float));
+    const int64_t s2 = (int64_t) (strided_src->nb[2] / sizeof(float));
+    const int64_t s3 = (int64_t) (strided_src->nb[3] / sizeof(float));
+    const bool is_silu = (uop == GGML_UNARY_OP_SILU);
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    constexpr int WG = 256;
+    const bool vec4 = (d0 % 4 == 0) && (s1 % 4 == 0) && (s2 % 4 == 0) && (s3 % 4 == 0) &&
+                      (((uintptr_t) xp | (uintptr_t) gp | (uintptr_t) dp) & 15) == 0;
+    if (vec4) {
+        const int64_t d0_4 = d0 / 4;
+        const int64_t s1_4 = s1 / 4;
+        const int64_t s2_4 = s2 / 4;
+        const int64_t s3_4 = s3 / 4;
+        const int64_t tot4 = total / 4;
+        const size_t  nwg  = (size_t) ((tot4 + WG - 1) / WG);
+        const sycl::float4 * xv = (const sycl::float4 *) xp;
+        const sycl::float4 * gv = (const sycl::float4 *) gp;
+        sycl::float4 *       dv = (sycl::float4 *) dp;
+        ctx.stream()->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nwg * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) {
+                const int64_t idx = (int64_t) it.get_global_id(0);
+                if (idx >= tot4) {
+                    return;
+                }
+                const int64_t i0 = idx % d0_4;
+                const int64_t r1 = idx / d0_4;
+                const int64_t i1 = r1 % d1;
+                const int64_t r2 = r1 / d1;
+                const int64_t i2 = r2 % d2;
+                const int64_t i3 = r2 / d2;
+                const sycl::float4 x = xv[i0 + i1 * s1_4 + i2 * s2_4 + i3 * s3_4];
+                const sycl::float4 g = gv[idx];
+                sycl::float4 u;
+                if (is_silu) {
+                    u = sycl::float4(op_silu(x.x()), op_silu(x.y()), op_silu(x.z()), op_silu(x.w()));
+                } else {
+                    u = sycl::float4(op_sigmoid(x.x()), op_sigmoid(x.y()), op_sigmoid(x.z()), op_sigmoid(x.w()));
+                }
+                dv[idx] = u * g;
+            });
+    } else {
+        const size_t nwg = (size_t) ((total + WG - 1) / WG);
+        ctx.stream()->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nwg * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) {
+                const int64_t idx = (int64_t) it.get_global_id(0);
+                if (idx >= total) {
+                    return;
+                }
+                const int64_t i0 = idx % d0;
+                const int64_t r1 = idx / d0;
+                const int64_t i1 = r1 % d1;
+                const int64_t r2 = r1 / d1;
+                const int64_t i2 = r2 % d2;
+                const int64_t i3 = r2 / d2;
+                const float x = xp[i0 + i1 * s1 + i2 * s2 + i3 * s3];
+                const float u = is_silu ? op_silu(x) : op_sigmoid(x);
+                dp[idx] = u * gp[idx];
+            });
+    }
+}
+
+void ggml_sycl_op_dflash2_conv_fused(ggml_backend_sycl_context & ctx,
+                                     const float * hid_ptr, const float * dyn_ptr, const float * base_ptr,
+                                     const float * res_ptr, float * dst_ptr, int D, int group_size, int n_groups,
+                                     int n_taps, int block_size, int n_tokens, int dyn_tok_stride) {
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    const int64_t total = (int64_t) n_tokens * D;
+    constexpr int WG = 256;
+    const int64_t n_wg = (total + WG - 1) / WG;
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) n_wg * WG), sycl::range<1>(WG)),
+        [=](sycl::nd_item<1> item) {
+            const int64_t idx = (int64_t) item.get_global_id(0);
+            if (idx >= total) {
+                return;
+            }
+            const int tok = (int) (idx / D);
+            const int c   = (int) (idx - (int64_t) tok * D);
+            const int g   = c / group_size;
+            const int pos_in_blk = tok % block_size;
+            const int max_tap = (pos_in_blk + 1 < n_taps) ? (pos_in_blk + 1) : n_taps;
+            const float * dyn_tok = dyn_ptr + (size_t) tok * dyn_tok_stride + g;
+            float acc = 0.0f;
+            for (int tap = 0; tap < max_tap; ++tap) {
+                const float w = dyn_tok[(size_t) tap * n_groups] + base_ptr[(size_t) tap * D + c];
+                acc = sycl::fma(w, hid_ptr[(size_t) (tok - tap) * D + c], acc);
+            }
+            dst_ptr[idx] = res_ptr ? (acc + res_ptr[idx]) : acc;
+        });
 }

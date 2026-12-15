@@ -16,6 +16,36 @@
 #include "common.hpp"
 
 
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_reorder_esimd(
+    const void * vx_base, const float * y_base, const int32_t * ids_dev,
+    float * dst_base, int ncols, int nrows, int n_experts_used, int n_tokens,
+    size_t expert_weight_stride, size_t ids_token_stride,
+    size_t dst_row_stride, size_t dst_token_stride,
+    size_t src1_row_stride, size_t src1_token_stride,
+    dpct::queue_ptr stream, ggml_sycl_scale_args scale = {});
+
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_wsum_reorder_esimd(
+    const void * vx_base, const float * y_base, const int32_t * ids_dev,
+    const float * weights_base, float * dst_base,
+    int ncols, int nrows, int n_experts_used, int n_tokens,
+    size_t expert_weight_stride, size_t ids_token_stride,
+    size_t weights_row_stride, size_t weights_token_stride,
+    size_t dst_token_stride, size_t src1_row_stride, size_t src1_token_stride,
+    dpct::queue_ptr stream, ggml_sycl_scale_args scale = {});
+
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_hc_scale_silu_reorder_esimd(
+    const void * vx, const float * y, float * scale_dst, float * silu_dst,
+    int ncols, int nrows, int view_col_off, int view_ne0, float scale, bool write_scale,
+    dpct::queue_ptr stream);
+
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_id_glu_reorder_esimd(
+    enum ggml_glu_op glu_op, const void * vgate_base, const void * vup_base,
+    const float * y_base, const int32_t * ids_dev, float * dst_base,
+    int ncols, int nrows_weight, int n_ff, bool split_gate_up, bool swapped,
+    int n_experts_used, int n_tokens, size_t expert_weight_stride, size_t ids_token_stride,
+    size_t dst_row_stride, size_t dst_token_stride,
+    size_t src1_row_stride, size_t src1_token_stride, dpct::queue_ptr stream);
+
 void ggml_sycl_op_dequantize_mul_mat_vec(
     ggml_backend_sycl_context & ctx,
     const ggml_tensor *src0, const ggml_tensor *src1, ggml_tensor *dst,
@@ -32,6 +62,68 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(
     enum ggml_type src0_type, enum ggml_glu_op glu_op,
     const void * vx, const void * vgate, const float * y,
     float * dst, int ncols, int nrows, dpct::queue_ptr stream);
+
+bool ggml_sycl_mul_mat_bf16_esimd(
+    const void *    vx,
+    const float *   vy,
+    float *         dst,
+    int             ncols,
+    int             nrows,
+    int             ncols_dst,
+    int             ldd,
+    dpct::queue_ptr stream);
+
+bool ggml_sycl_mul_mat_bf16_glu(
+    enum ggml_glu_op glu_op,
+    const void *     vgate,
+    const void *     vup,
+    const float *    vy,
+    float *          dst,
+    int              ncols,
+    int              nrows,
+    int              ncols_dst,
+    int              ldd,
+    int              device,
+    dpct::queue_ptr  stream);
+
+void ggml_sycl_op_gated_shexp_add_fused(
+    const float *   w,
+    const float *   cur,
+    const float *   shexp,
+    const float *   moe,
+    float *         dst,
+    int             K,
+    int             D,
+    int             n_tokens,
+    int             device,
+    dpct::queue_ptr stream);
+
+
+void ggml_sycl_op_q8_0_mm_gdn_beta_alpha_fused(
+    const void *    w_data,
+    bool            reordered,
+    const float *   x_data,
+    const float *   dt_data,
+    const float *   ssm_a_data,
+    float *         gate_out,
+    float *         beta_out,
+    int             K,
+    int             H,
+    int             T,
+    int             alpha_row_off,
+    int             beta_row_off,
+    int             device,
+    dpct::queue_ptr stream);
+
+bool ggml_sycl_mul_mat_f32_small(
+    const float *   vx,
+    const float *   vy,
+    float *         dst,
+    int             ncols,
+    int             nrows,
+    int             ncols_dst,
+    int             ldd,
+    dpct::queue_ptr stream);
 
 // Routed-expert mat-vec of one token on reordered expert slices (Q3_K), on the ESIMD DMMV kernel: reads the
 // f32 activation, so no q8_1 quantize. Only defined when GGML_SYCL_DMMV_HAS_ESIMD; false if the type is unhandled.

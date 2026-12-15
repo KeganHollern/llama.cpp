@@ -1207,6 +1207,46 @@ static __dpct_inline__ float vec_dot_nvfp4_q8_1(const void * __restrict__ vbq,
     return sum;
 }
 
+template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_NVFP4> {
+    static constexpr ggml_type gtype = GGML_TYPE_NVFP4;
+
+    using nvfp4_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_NVFP4>;
+    using nvfp4_traits = typename nvfp4_block::traits;
+
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        static_assert(nvfp4_traits::vdr_mmvq == VDR_NVFP4_Q8_1_MMVQ, "vdr mismatch for NVFP4 reorder");
+        const uint8_t * base = static_cast<const uint8_t *>(vbq);
+
+        // iqs is 0 or 4: 16 contiguous qs bytes (2 x 16-element sub-blocks) -> one aligned 16B load.
+        const sycl::int4 q4 = *reinterpret_cast<const sycl::int4 *>(base + ibx_offset.first + sizeof(int) * iqs);
+        const uint8_t *  dp = base + d_offset.first + (iqs >> 1);
+        const int        b8 = iqs >> 2; // 0 or 1 (matches one 32-element q8_1 block)
+
+        const sycl::int4 u0 = *reinterpret_cast<const sycl::int4 *>(q8_1_quant_ptr + b8 * QK8_1);
+        const sycl::int4 u1 = *reinterpret_cast<const sycl::int4 *>(q8_1_quant_ptr + b8 * QK8_1 + 16);
+        const float      d8 = static_cast<float>(q8_1_ds[b8][0]);
+
+        const sycl::int2 v0 = get_int_from_mxfp4(q4.x());
+        const sycl::int2 v1 = get_int_from_mxfp4(q4.y());
+        int sumi0 = ggml_sycl_dp4a(v0.x(), u0.x(), 0);
+        sumi0     = ggml_sycl_dp4a(v1.x(), u0.y(), sumi0);
+        sumi0     = ggml_sycl_dp4a(v0.y(), u0.z(), sumi0);
+        sumi0     = ggml_sycl_dp4a(v1.y(), u0.w(), sumi0);
+
+        const sycl::int2 v2 = get_int_from_mxfp4(q4.z());
+        const sycl::int2 v3 = get_int_from_mxfp4(q4.w());
+        int sumi1 = ggml_sycl_dp4a(v2.x(), u1.x(), 0);
+        sumi1     = ggml_sycl_dp4a(v3.x(), u1.y(), sumi1);
+        sumi1     = ggml_sycl_dp4a(v2.y(), u1.z(), sumi1);
+        sumi1     = ggml_sycl_dp4a(v3.y(), u1.w(), sumi1);
+
+        return d8 * (ggml_sycl_ue4m3_to_fp32(dp[0]) * float(sumi0) +
+                     ggml_sycl_ue4m3_to_fp32(dp[1]) * float(sumi1));
+    }
+};
+
 static __dpct_inline__ float
 vec_dot_q5_0_q8_1(const void *__restrict__ vbq,
                   const block_q8_1 *__restrict__ bq8_1, const int &iqs) {
@@ -1227,6 +1267,33 @@ vec_dot_q5_0_q8_1(const void *__restrict__ vbq,
 
     return vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ>(vl, vh, u, bq5_0->d, bq8_1->ds);
 }
+
+template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_Q5_0> {
+    static constexpr ggml_type gtype = GGML_TYPE_Q5_0;
+
+    using q5_0_block  = ggml_sycl_reordered::block_q_t<GGML_TYPE_Q5_0>;
+    using q5_0_traits = typename q5_0_block::traits;
+
+    __dpct_inline__ float operator()(const void * __restrict__ vbq, const std::pair<int, int> ibx_offset,
+                                     const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
+                                     const sycl::half2 * q8_1_ds, const int & iqs) {
+        static_assert(q5_0_traits::vdr_mmvq == VDR_Q5_0_Q8_1_MMVQ, "vdr mismatch for Q5_0 reorder");
+        const uint8_t * base = static_cast<const uint8_t *>(vbq);
+
+        const sycl::int2 vl2 = *reinterpret_cast<const sycl::int2 *>(base + ibx_offset.first + sizeof(int) * iqs);
+        const uint32_t   qh  = *reinterpret_cast<const uint32_t *>(base + d_offset.first);
+        const float      d5  = static_cast<float>(*reinterpret_cast<const ggml_half *>(base + d_offset.second));
+
+        const sycl::int2 u_lo = *reinterpret_cast<const sycl::int2 *>(q8_1_quant_ptr + sizeof(int) * iqs);
+        const sycl::int2 u_hi = *reinterpret_cast<const sycl::int2 *>(q8_1_quant_ptr + sizeof(int) * (iqs + QI5_0));
+
+        const int vl[2] = { vl2.x(), vl2.y() };
+        const int vh[2] = { (int) (qh >> (4 * (iqs + 0))), (int) (qh >> (4 * (iqs + 1))) };
+        const int u[4]  = { u_lo.x(), u_hi.x(), u_lo.y(), u_hi.y() };
+
+        return vec_dot_q5_0_q8_1_impl<VDR_Q5_0_Q8_1_MMVQ>(vl, vh, u, d5, *q8_1_ds);
+    }
+};
 
 static __dpct_inline__ float
 vec_dot_q5_1_q8_1(const void *__restrict__ vbq,
@@ -1704,26 +1771,26 @@ template <> struct reorder_vec_dot_q_sycl<GGML_TYPE_IQ3_XXS> {
                                      const std::pair<int, int> d_offset, const int8_t * q8_1_quant_ptr,
                                      const sycl::half2 * q8_1_ds, const int & iqs) {
 #if DPCT_COMPATIBILITY_TEMP >= MIN_CC_DP4A && QK_K == 256
-        const uint8_t * base = static_cast<const uint8_t *>(vbq);
-        const uint8_t * qs   = base + ibx_offset.first;
-        const uint8_t * q3   = qs + 8 * iqs;
-        const uint16_t * gas = reinterpret_cast<const uint16_t *>(qs + QK_K / 4) + 2 * iqs;
-        const int8_t * q8    = q8_1_quant_ptr + iqs * QK8_1;
-        uint32_t aux32       = gas[0] | (gas[1] << 16);
+        const uint8_t *  base   = static_cast<const uint8_t *>(vbq);
+        const uint8_t *  qs     = base + ibx_offset.first;
+        const sycl::uint2 q3_v  = *reinterpret_cast<const sycl::uint2 *>(qs + 8 * iqs);
+        uint32_t         aux32  = *reinterpret_cast<const uint32_t *>(qs + QK_K / 4 + 4 * iqs);
+        const int *      u      = reinterpret_cast<const int *>(q8_1_quant_ptr + iqs * QK8_1);
+        const uint32_t   q3_w[2] = { q3_v.x(), q3_v.y() };
 
         int sumi = 0;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint32_t grid1 = iq3xxs_grid[q3[2*l+0]];
-            const uint32_t grid2 = iq3xxs_grid[q3[2*l+1]];
+            const uint32_t w     = q3_w[l >> 1] >> (16 * (l & 1));
+            const uint32_t grid1 = iq3xxs_grid[w & 0xffu];
+            const uint32_t grid2 = iq3xxs_grid[(w >> 8) & 0xffu];
             const uint32_t sign_bits = iq_sign_bits(aux32);
             const uint32_t signs0 = iq_sign_mask(sign_bits);
             const uint32_t signs1 = iq_sign_mask(sign_bits >> 4);
             const int grid_l = (grid1 ^ signs0) + (signs0 & 0x01010101);
             const int grid_h = (grid2 ^ signs1) + (signs1 & 0x01010101);
-            sumi = dpct::dp4a(grid_l, *((const int *) q8 + 0), sumi);
-            sumi = dpct::dp4a(grid_h, *((const int *) q8 + 1), sumi);
-            q8 += 8;
+            sumi = dpct::dp4a(grid_l, u[2 * l + 0], sumi);
+            sumi = dpct::dp4a(grid_h, u[2 * l + 1], sumi);
             aux32 >>= 7;
         }
 

@@ -577,6 +577,25 @@ static void dequantize_row_mxfp4_sycl_reorder(const void * vx, dst_t * y, const 
 }
 
 template <typename dst_t>
+static void dequantize_row_q5_0_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+    GGML_ASSERT(k % QK5_0 == 0);
+    const int64_t nblocks = k / QK5_0;
+    stream->parallel_for(sycl::range<1>((size_t) (k / 2)), [=](sycl::id<1> idx) {
+        const int64_t   i    = (int64_t) idx[0];
+        const int64_t   ib   = i / (QK5_0 / 2);
+        const int       iqs  = (int) (i % (QK5_0 / 2));
+        const uint8_t * base = (const uint8_t *) vx;
+        const uint8_t   q    = base[ib * (QK5_0 / 2) + iqs];
+        const uint32_t  qh   = reinterpret_cast<const uint32_t *>(base + nblocks * (QK5_0 / 2))[ib];
+        const float     d    = (float) reinterpret_cast<const ggml_half *>(base + nblocks * (QK5_0 / 2 + sizeof(uint32_t)))[ib];
+        const int       xh_0 = ((qh >> (iqs +  0)) << 4) & 0x10;
+        const int       xh_1 = ((qh >> (iqs + 12))     ) & 0x10;
+        y[ib * QK5_0 + iqs +  0] = (dst_t) ((float) ((int) ((q & 0xf) | xh_0) - 16) * d);
+        y[ib * QK5_0 + iqs + 16] = (dst_t) ((float) ((int) ((q >>  4) | xh_1) - 16) * d);
+    });
+}
+
+template <typename dst_t>
 static void dequantize_row_nvfp4_sycl(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
     GGML_ASSERT(k % QK_NVFP4 == 0);
     const int nb = k / QK_NVFP4;
@@ -585,6 +604,25 @@ static void dequantize_row_nvfp4_sycl(const void * vx, dst_t * y, const int64_t 
         [=](sycl::nd_item<3> /*item_ct1*/) {
             dequantize_block_nvfp4(vx, y, k);
         });
+}
+
+template <typename dst_t>
+static void dequantize_row_nvfp4_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
+    GGML_ASSERT(k % QK_NVFP4 == 0);
+    const int64_t nblocks = k / QK_NVFP4;
+    stream->parallel_for(sycl::range<1>((size_t) (k / 2)), [=](sycl::id<1> idx) {
+        const int64_t   i    = (int64_t) idx[0];
+        const int64_t   ib   = i / (QK_NVFP4 / 2);
+        const int       iq   = (int) (i % (QK_NVFP4 / 2));
+        const int       sub  = iq / (QK_NVFP4_SUB / 2);
+        const int       j    = iq % (QK_NVFP4_SUB / 2);
+        const uint8_t * base = (const uint8_t *) vx;
+        const uint8_t   q    = base[ib * (QK_NVFP4 / 2) + iq];
+        const float     d    = ggml_sycl_ue4m3_to_fp32(base[nblocks * (QK_NVFP4 / 2) + ib * 4 + sub]);
+        const int64_t   out0 = ib * QK_NVFP4 + sub * QK_NVFP4_SUB + j;
+        y[out0 + 0]                  = (dst_t) (d * kvalues_mxfp4[q & 0xf]);
+        y[out0 + QK_NVFP4_SUB / 2]   = (dst_t) (d * kvalues_mxfp4[q >> 4]);
+    });
 }
 
 
@@ -722,6 +760,9 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
                 return dequantize_block_sycl<QK4_1, QR4_1, dequantize_q4_1, dst_t>;
             }
         case GGML_TYPE_Q5_0:
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_q5_0_sycl_reorder;
+            }
             return dequantize_block_sycl<QK5_0, QR5_0, dequantize_q5_0, dst_t>;
         case GGML_TYPE_Q5_1:
             return dequantize_block_sycl<QK5_1, QR5_1, dequantize_q5_1, dst_t>;
@@ -810,6 +851,9 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
             }
             return dequantize_row_mxfp4_sycl;
         case GGML_TYPE_NVFP4:
+            if (is_reordered_src0(dst)) {
+                return dequantize_row_nvfp4_sycl_reorder;
+            }
             return dequantize_row_nvfp4_sycl;
         case GGML_TYPE_F32:
             if constexpr (std::is_same_v<dst_t, sycl::half>) {
