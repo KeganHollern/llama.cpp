@@ -5463,12 +5463,19 @@ private:
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
                             static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            const auto pos = slot.prompt.n_tokens();
+                            const auto & checkpoints = slot.prompt.checkpoints;
+                            const int64_t min_step = params_base.checkpoint_min_step > 0 ? params_base.checkpoint_min_step : 0;
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
                                 const int n_last = std::min(n_batch, offset);
-                                if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
-                                    should_break = true;
+                                if (slot.task->n_tokens() == pos + n_last) {
+                                    // Skip splitting a tiny tail batch if a checkpoint already exists nearby
+                                    const int64_t req_gap = (offset == 4) ? min_step : (min_step / 2);
+                                    if (min_step == 0 || checkpoints.empty() || pos >= checkpoints.back()->n_tokens + req_gap) {
+                                        should_break = true;
+                                    }
                                     break;
                                 }
                             }
@@ -5534,11 +5541,15 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
-                    // no need to create checkpoints that are too close together, unless it's the last user message
+                    // no need to create checkpoints that are too close together; when checkpoint_min_step is set,
+                    // enforce spacing on near_prompt_end and require at least half-step spacing on last user message
+                    // to avoid back-to-back 86 MiB checkpoints and 4-token tail splits on short tool turns.
+                    const int64_t min_ckpt_gap = params_base.checkpoint_min_step > 0 ? params_base.checkpoint_min_step : 0;
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
-                            n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                            (min_ckpt_gap == 0 && (is_last_user_message || near_prompt_end)) ||
+                            (min_ckpt_gap > 0 && is_last_user_message && n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + min_ckpt_gap / 2) ||
+                            n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + min_ckpt_gap);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not

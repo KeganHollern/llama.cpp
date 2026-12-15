@@ -1029,6 +1029,15 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
 
+    // Direct DMA fast path when source is already SYCL USM pinned host memory (e.g., checkpoint restore)
+    if (size >= 4096 && ctx->stream != nullptr &&
+        sycl::get_pointer_type(data, ctx->stream->get_context()) == sycl::usm::alloc::host) {
+        queue_ptr stream = ctx->stream;
+        SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy((char *) tensor->data + offset, data, size).wait()));
+        ggml_sycl_moe_cache_reorder_slots_sync(tensor, offset, size, stream);
+        return;
+    }
+
     // copy through pinned memory so the device never reads mmap()ed pages directly
     // chunks pipeline on the in-order compute queue, so no drain per tensor is needed
     if (ggml_sycl_buffer_init_staging(ctx)) {
@@ -1173,6 +1182,23 @@ static void ggml_backend_sycl_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     const char * src = (const char *) data;
     ggml_sycl_set_device(ctx->device);
 
+    // Direct DMA fast path for contiguous device rows when source is already USM host pinned memory
+    if (stride_tensor == size && ctx->stream != nullptr && n_copies * size >= 4096 &&
+        (stride_data == size || size >= 32 * 1024) &&
+        sycl::get_pointer_type(data, ctx->stream->get_context()) == sycl::usm::alloc::host) {
+        sycl::queue & q = *ctx->stream;
+        char * dst = (char *) tensor->data + offset;
+        if (stride_data == size) {
+            SYCL_CHECK(CHECK_TRY_ERROR(q.memcpy(dst, src, n_copies * size).wait()));
+        } else {
+            for (size_t i = 0; i < n_copies; ++i) {
+                q.memcpy(dst + i * size, src + i * stride_data, size);
+            }
+            SYCL_CHECK(CHECK_TRY_ERROR(q.wait()));
+        }
+        return;
+    }
+
     if (stride_tensor != size && n_copies > 1 && size <= ctx->staging_slot_size && n_copies * size >= 4096 &&
         ggml_sycl_buffer_init_staging(ctx)) {
         char * dev_stage = ggml_sycl_ensure_dev_staging_2d(ctx, ctx->staging_slot_size);
@@ -1257,8 +1283,8 @@ static bool ggml_sycl_buffer_download_staged(ggml_backend_sycl_buffer_context * 
             return false;
         }
     }
-    if (size <= chunk) {
-        // Fast single-shot pinned D2H without std::thread spawn overhead
+    if (size <= n_max * chunk) {
+        // Fast single-shot pinned D2H without std::thread spawn overhead (up to 4 MiB)
         char * stage = ctx->download_staging;
         sycl::event ev = q.memcpy(stage, src, size);
         if (size >= 64*1024) {
@@ -1308,7 +1334,14 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
 
     ggml_sycl_set_device(ctx->device);
-    auto stream = dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
+    sycl::queue & stream = ctx->stream ? *ctx->stream : dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
+
+    // Direct DMA fast path when destination is already SYCL USM pinned host memory (e.g., common_ckpt_host / buf_output)
+    if (size >= 4096 && sycl::get_pointer_type(data, stream.get_context()) == sycl::usm::alloc::host) {
+        SYCL_CHECK(CHECK_TRY_ERROR(
+            stream.memcpy(data, (const char *) tensor->data + offset, size).wait()));
+        return;
+    }
 
     if (!ggml_sycl_buffer_download_staged(ctx, (char *) data, (const char *) tensor->data + offset, size)) {
         SYCL_CHECK(CHECK_TRY_ERROR(
@@ -1339,6 +1372,20 @@ static void ggml_backend_sycl_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     sycl::queue & q = *ctx->stream;
 
     const bool strided_2d = (stride_tensor != size);
+    const bool dst_is_usm_host = (n_copies * size >= 4096) &&
+        (sycl::get_pointer_type(data, q.get_context()) == sycl::usm::alloc::host);
+    if (!strided_2d && dst_is_usm_host && (stride_data == size || size >= 32 * 1024)) {
+        const char * src = (const char *) tensor->data + offset;
+        if (stride_data == size) {
+            SYCL_CHECK(CHECK_TRY_ERROR(q.memcpy(dst, src, n_copies * size).wait()));
+        } else {
+            for (size_t i = 0; i < n_copies; ++i) {
+                q.memcpy(dst + i * stride_data, src + i * size, size);
+            }
+            SYCL_CHECK(CHECK_TRY_ERROR(q.wait()));
+        }
+        return;
+    }
     if (size > chunk || (strided_2d && (n_copies <= 1 || n_copies * size < 4096))) {
         for (size_t i = 0; i < n_copies; ++i) {
             ggml_backend_sycl_buffer_get_tensor(buffer, tensor, dst + i * stride_data, offset + i * stride_tensor, size);
@@ -1386,7 +1433,7 @@ static void ggml_backend_sycl_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
             }
         }
         // Pre-fault destination pages inside our own row slice [0..size) while DMA is in flight
-        if (cur_n * size >= 64 * 1024) {
+        if (!dst_is_usm_host && cur_n * size >= 64 * 1024) {
             constexpr size_t page = 4096;
             if (stride_data == size) {
                 for (size_t off = 0; off < cur_n * size; off += page) {
@@ -2375,6 +2422,21 @@ static ggml_backend_buffer_type_t ggml_backend_sycl_host_buffer_type_for_device(
     }();
 
     GGML_ASSERT(device >= 0 && device < (int) buffer_types_host.size());
+
+    // Share one canonical host buffer type across all Level Zero devices on the same backend
+    // so multi-GPU Meta() devices recognize a common pinned host buffer type (e.g., for buf_output).
+    if (dpct::dev_mgr::instance().get_device(device).get_backend() == sycl::backend::ext_oneapi_level_zero) {
+        static const int first_l0_dev = [] {
+            const int n = ggml_backend_sycl_get_device_count();
+            for (int i = 0; i < n; ++i) {
+                if (dpct::dev_mgr::instance().get_device(i).get_backend() == sycl::backend::ext_oneapi_level_zero) {
+                    return i;
+                }
+            }
+            return 0;
+        }();
+        return &buffer_types_host[first_l0_dev];
+    }
 
     return &buffer_types_host[device];
 }
