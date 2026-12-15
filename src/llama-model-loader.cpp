@@ -1593,6 +1593,41 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
 void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
     if (use_mmap || lazy.any()) {
+#ifdef __linux__
+        if (prefetch && use_mmap) {
+            const char * env_pf = getenv("LLAMA_MMAP_PREFETCH");
+            if (env_pf != nullptr && *env_pf != '\0') {
+                prefetch = atoi(env_pf) != 0;
+            } else {
+                size_t total_non_lazy = 0;
+                for (uint32_t idx = 0; idx < files.size(); idx++) {
+                    size_t fsz = files[idx]->size();
+                    for (const auto & r : lazy.for_file(idx)) {
+                        const size_t rsz = r.second > r.first ? r.second - r.first : 0;
+                        fsz = fsz > rsz ? fsz - rsz : 0;
+                    }
+                    total_non_lazy += fsz;
+                }
+                size_t mem_avail = 0;
+                if (FILE * fp = fopen("/proc/meminfo", "r")) {
+                    char key[64];
+                    unsigned long long kib = 0;
+                    while (fscanf(fp, "%63s %llu %*[^\n]\n", key, &kib) == 2) {
+                        if (strcmp(key, "MemAvailable:") == 0) {
+                            mem_avail = (size_t) kib * 1024;
+                            break;
+                        }
+                    }
+                    fclose(fp);
+                }
+                if (mem_avail > 0 && (double) total_non_lazy > 0.85 * (double) mem_avail) {
+                    LLAMA_LOG_INFO("%s: skipping mmap prefetch (%.2f GiB non-lazy > 85%% of %.2f GiB MemAvailable)\n",
+                            __func__, total_non_lazy / 1073741824.0, mem_avail / 1073741824.0);
+                    prefetch = false;
+                }
+            }
+        }
+#endif
         mappings.reserve(files.size());
         mmaps_used.reserve(files.size());
         for (uint32_t idx = 0; idx < files.size(); idx++) {

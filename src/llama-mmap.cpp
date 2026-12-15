@@ -713,8 +713,10 @@ struct llama_mmap::impl {
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
 #ifdef __linux__
-        if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
-            LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
+        const int fadv = lazy_ranges.empty() ? POSIX_FADV_SEQUENTIAL : POSIX_FADV_RANDOM;
+        if (posix_fadvise(fd, 0, 0, fadv)) {
+            LLAMA_LOG_WARN("warning: posix_fadvise(.., %s) failed: %s\n",
+                    lazy_ranges.empty() ? "POSIX_FADV_SEQUENTIAL" : "POSIX_FADV_RANDOM",
                     strerror(errno));
         }
         // MAP_POPULATE would fault in the lazy ranges too

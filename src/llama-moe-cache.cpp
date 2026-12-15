@@ -26,6 +26,7 @@
 #include <vector>
 
 #if defined(__linux__)
+#include <sys/mman.h>
 #include <unistd.h>
 #elif defined(__APPLE__)
 #include <fcntl.h>
@@ -545,10 +546,13 @@ struct moe_cache_reader {
     std::vector<piece>   pieces;
     std::vector<uint8_t> state; // of each piece: 0 = pending, 1 = read, 2 = failed
     size_t n_ready = 0;
-    size_t n_taken = 0;
-    bool   stop    = false;
+    size_t n_taken    = 0;
+    bool   stop       = false;
+    bool   hybrid_ram = false;
+    size_t ram_bytes  = 0;
+    std::vector<unsigned char> mincore_vec;
 
-    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+    moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends, bool hybrid = false) : hybrid_ram(hybrid) {
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
@@ -598,6 +602,26 @@ struct moe_cache_reader {
             if (base != nullptr && pad > 0) {
                 base = (uint8_t *) GGML_PAD((uintptr_t) base, align_max);
             }
+#if defined(__linux__)
+            // Level Zero / SYCL USM host buffers reject Linux O_DIRECT pread (-EFAULT/-EINVAL);
+            // probe one aligned block and fall back to a regular page-aligned CPU staging buffer.
+            if (base != nullptr && (uintptr_t) base % align_max == 0 && !files.empty()) {
+                const ssize_t probe = pread(files[0].fd, base, align_max, 0);
+                if (probe < 0) {
+                    LLAMA_LOG_INFO("%s: %s host buffer rejected O_DIRECT probe (errno=%d), using aligned CPU staging\n",
+                            __func__, ggml_backend_name(backend), errno);
+                    buf.reset();
+                    base = nullptr;
+                    ggml_backend_buffer_type_t cpu_buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+                    pad = align_max;
+                    buf.reset(cpu_buft ? ggml_backend_buft_alloc_buffer(cpu_buft, n_slots*slot_size + pad) : nullptr);
+                    base = buf ? (uint8_t *) ggml_backend_buffer_get_base(buf.get()) : nullptr;
+                    if (base != nullptr) {
+                        base = (uint8_t *) GGML_PAD((uintptr_t) base, align_max);
+                    }
+                }
+            }
+#endif
             if (base == nullptr || (uintptr_t) base % align_max != 0) {
                 LLAMA_LOG_WARN("%s: no pinned buffer for %s, its experts are read through mmap\n", __func__, ggml_backend_name(backend));
                 continue;
@@ -738,6 +762,29 @@ struct moe_cache_reader {
                 ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
                 continue;
             }
+#if defined(__linux__)
+            if (hybrid_ram) {
+                const size_t ps = (size_t) sysconf(_SC_PAGESIZE);
+                const uintptr_t p0 = (uintptr_t) r.src & ~(ps - 1);
+                const size_t len = ((uintptr_t) r.src + r.size - p0 + ps - 1) & ~(ps - 1);
+                const size_t n_pages = len / ps;
+                mincore_vec.resize(n_pages);
+                if (mincore((void *) p0, len, mincore_vec.data()) == 0) {
+                    bool all_in_ram = true;
+                    for (size_t k = 0; k < n_pages; ++k) {
+                        if ((mincore_vec[k] & 1) == 0) {
+                            all_in_ram = false;
+                            break;
+                        }
+                    }
+                    if (all_in_ram) {
+                        ggml_backend_tensor_set_async(backend, r.dst, r.src, r.offs, r.size);
+                        ram_bytes += r.size;
+                        continue;
+                    }
+                }
+            }
+#endif
             for (size_t done = 0; done < r.size; ) {
                 const size_t offs   = (r.src - f->addr) + done;
                 const size_t skew   = offs & (f->align - 1);
@@ -1493,12 +1540,18 @@ struct llama_moe_cache::impl {
                     const size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                 }
-                bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
-                if (env_direct_io != nullptr && *env_direct_io != '\0') {
-                    direct_io = atoi(env_direct_io) != 0;
+                int direct_io_mode = 0;
+                if (mem_after > 0 && (double) mapped > 1.2*(double) mem_avail) {
+                    direct_io_mode = (double) mapped > 1.8*(double) mem_avail ? 1 : 2;
                 }
+                if (env_direct_io != nullptr && *env_direct_io != '\0') {
+                    direct_io_mode = atoi(env_direct_io);
+                }
+                const bool direct_io = direct_io_mode != 0;
+                const bool hybrid_ram = direct_io_mode == 2;
                 LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
-                    mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
+                    mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0,
+                    hybrid_ram ? "hybrid(mincore)" : (direct_io ? "on" : "off"),
                     env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
                 if (direct_io) {
                     std::vector<ggml_backend_t> cache_backends;
@@ -1507,7 +1560,7 @@ struct llama_moe_cache::impl {
                             cache_backends.push_back(d.backend);
                         }
                     }
-                    reader = std::make_unique<moe_cache_reader>(model, cache_backends);
+                    reader = std::make_unique<moe_cache_reader>(model, cache_backends, hybrid_ram);
                     if (reader->stages.empty()) {
                         reader.reset();
                     }
@@ -1932,7 +1985,7 @@ struct llama_moe_cache::impl {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
-            const bool use_reader    = reader && !pins.has(w);
+            const bool use_reader    = reader && !reader->hybrid_ram && !pins.has(w);
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {

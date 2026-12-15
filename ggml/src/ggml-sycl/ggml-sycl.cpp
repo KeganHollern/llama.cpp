@@ -166,6 +166,8 @@ int g_ggml_sycl_bmg_vram_check = 1;
 int g_ggml_sycl_enable_host_pinned_mem = 1;
 int g_ggml_sycl_host_pinned_mem_2g = 0;
 int g_ggml_sycl_upload_staging_slots = 4;
+int g_ggml_sycl_async_staging = 1;
+int g_ggml_sycl_moe_cache_reorder = 1;
 int g_ggml_sycl_get_mem_api = MEMORY_API_TYPE_LEVEL_ZERO;
 int g_ggml_sycl_enable_sparse_fa = 0;
 int g_ggml_sycl_debug_sparse_fa = 0;
@@ -526,6 +528,8 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_host_pinned_mem_2g =
             ggml_sycl_get_env("GGML_SYCL_HOST_PINNED_MEM_2G", 0) & g_ggml_sycl_enable_host_pinned_mem;
         g_ggml_sycl_upload_staging_slots = std::max(0, ggml_sycl_get_env("GGML_SYCL_UPLOAD_STAGING_SLOTS", 4));
+        g_ggml_sycl_async_staging = ggml_sycl_get_env("GGML_SYCL_ASYNC_STAGING", 1);
+        g_ggml_sycl_moe_cache_reorder = ggml_sycl_get_env("GGML_SYCL_MOE_CACHE_REORDER", 1);
 
         g_ggml_sycl_enable_sparse_fa = ggml_sycl_get_env("GGML_SYCL_SPARSE_FA", 0);
         g_ggml_sycl_debug_sparse_fa = ggml_sycl_get_env("GGML_SYCL_SPARSE_FA_DEBUG", 0);
@@ -647,6 +651,8 @@ static void ggml_check_sycl() try {
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_FUSION: %d\n", g_ggml_sycl_enable_fusion);
         GGML_LOG_INFO("  GGML_SYCL_FUSE_CONV_WINDOW: %d\n", g_ggml_sycl_fuse_conv_window);
         GGML_LOG_INFO("  GGML_SYCL_UPLOAD_STAGING_SLOTS: %d\n", g_ggml_sycl_upload_staging_slots);
+        GGML_LOG_INFO("  GGML_SYCL_ASYNC_STAGING: %d\n", g_ggml_sycl_async_staging);
+        GGML_LOG_INFO("  GGML_SYCL_MOE_CACHE_REORDER: %d\n", g_ggml_sycl_moe_cache_reorder);
 
 #if defined(__INTEL_LLVM_COMPILER)
         GGML_LOG_INFO("  GGML_SYCL_ENABLE_ESIMD: %d\n", g_ggml_sycl_enable_esimd);
@@ -879,8 +885,65 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": tensor", tensor, "\n").c_str());
     ggml_backend_sycl_buffer_context * ctx = (ggml_backend_sycl_buffer_context *)buffer->context;
 
+    auto moe_cache_bank_can_reorder = [](const ggml_tensor * t) -> bool {
+        if (!g_ggml_sycl_enable_optimize || !g_ggml_sycl_moe_cache_reorder || t->view_src != nullptr || t->ne[2] <= 1 ||
+            strncmp(t->name, "moe_cache.", 10) != 0) {
+            return false;
+        }
+        switch (t->type) {
+            case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q2_K:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_MXFP4:
+                break;
+            default:
+                return false;
+        }
+        if (!ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(t->type)) {
+            return false;
+        }
+        if ((t->type == GGML_TYPE_MXFP4 || t->type == GGML_TYPE_IQ4_XS) &&
+            (t->nb[2] % 16 != 0 || (uintptr_t) t->data % 16 != 0)) {
+            return false;
+        }
+        if (t->type == GGML_TYPE_Q2_K && (t->nb[2] % 4 != 0 || (uintptr_t) t->data % 4 != 0)) {
+            return false;
+        }
+        if (t->type == GGML_TYPE_IQ3_XXS && (t->nb[2] % 8 != 0 || (uintptr_t) t->data % 8 != 0)) {
+            return false;
+        }
+        if (t->type == GGML_TYPE_IQ3_S && (t->nb[2] % 2 != 0 || (uintptr_t) t->data % 2 != 0)) {
+            return false;
+        }
+        if (t->type == GGML_TYPE_Q3_K && ((t->nb[2] / sizeof(block_q3_K)) % 16 != 0 || (uintptr_t) t->data % 16 != 0)) {
+            return false;
+        }
+        if (t->type == GGML_TYPE_IQ2_XXS && (t->nb[2] % 4 != 0 || (uintptr_t) t->data % 4 != 0)) {
+            return false;
+        }
+        if (t->nb[2] != ggml_row_size(t->type, t->ne[0]) * (size_t) t->ne[1]) {
+            return false;
+        }
+        return true;
+    };
+
     if (tensor->view_src != NULL) {
         assert(tensor->view_src->buffer->buft == buffer->buft);
+        // Propagate moe_cache bank reorder flag to its view_3d slice so all kernels see reordered layout.
+        if (g_ggml_sycl_moe_cache_reorder && tensor->view_src->extra != nullptr &&
+            tensor->data == tensor->view_src->data && tensor->nb[2] == tensor->view_src->nb[2] &&
+            strncmp(tensor->view_src->name, "moe_cache.", 10) == 0) {
+            tensor->extra = tensor->view_src->extra;
+        }
         return GGML_STATUS_SUCCESS;
     }
 
@@ -907,6 +970,11 @@ ggml_backend_sycl_buffer_init_tensor(ggml_backend_buffer_t buffer,
             case GGML_TYPE_MXFP4:
             case GGML_TYPE_NVFP4:{
                 ggml_tensor_extra_gpu * extra = new ggml_tensor_extra_gpu{};
+                if (ctx->opt_feature.reorder && moe_cache_bank_can_reorder(tensor)) {
+                    // Cache bank is zero-initialized before use (all-zeros is valid in reordered layout)
+                    // and every uploaded expert slice is reordered on-the-fly in set_tensor_async.
+                    extra->optimized_feature.reorder = true;
+                }
                 tensor->extra                 = extra;
                 ctx->tensor_extras.push_back(extra);
                 break;
@@ -948,6 +1016,9 @@ static bool ggml_sycl_buffer_init_staging(ggml_backend_sycl_buffer_context * ctx
     return ctx->staging.data != nullptr;
 }
 
+static void ggml_sycl_moe_cache_reorder_slots_sync(const ggml_tensor * tensor, size_t offset, size_t size, dpct::queue_ptr stream);
+static int  ggml_sycl_moe_cache_cpy_reordered(const ggml_tensor * src, ggml_tensor * dst, dpct::queue_ptr stream);
+
 static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *tensor,
                                                 const void *data, size_t offset,
@@ -980,6 +1051,7 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
             dst       += chunk;
             remaining -= chunk;
         }
+        ggml_sycl_moe_cache_reorder_slots_sync(tensor, offset, size, stream);
         return;
     }
 
@@ -1450,6 +1522,17 @@ ggml_backend_sycl_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
         queue_ptr stream_dst = dst_ctx->stream;
         queue_ptr stream_src = src_ctx->stream;
         size_t size = ggml_nbytes(src);
+
+        if (dst_ctx->device == src_ctx->device) {
+            const int rc = ggml_sycl_moe_cache_cpy_reordered(src, dst, stream_dst);
+            if (rc == 1) {
+                SYCL_CHECK(CHECK_TRY_ERROR(stream_dst->wait()));
+                return true;
+            }
+            if (rc < 0) {
+                return false;
+            }
+        }
 
         //todo. it's dirty solutino to walkaroud known issue:device2device cross GPUs.
         dev2dev_memcpy(dst_ctx->device, *stream_dst, src_ctx->device, *stream_src, dst->data, src->data, size);
@@ -5812,6 +5895,362 @@ static bool reorder_qw_iq4_moe(uint8_t * data_device, size_t expert_bytes, int64
         }, stream);
 }
 
+template <typename block_t, typename WriteTail>
+static void reorder_qw_planar_moe_oop(const uint8_t * src_dev, uint8_t * dst_dev, size_t expert_bytes, int64_t n_expert,
+                                      size_t head_offset, size_t head_bytes, WriteTail write_tail, dpct::queue_ptr stream) {
+    GGML_ASSERT(expert_bytes % sizeof(block_t) == 0);
+    const int64_t blocks_per_expert = (int64_t) (expert_bytes / sizeof(block_t));
+    const int64_t total_blocks = blocks_per_expert * n_expert;
+    stream->parallel_for((size_t) total_blocks, [=](auto gb_) {
+        const int64_t   gb   = (int64_t) gb_;
+        const int64_t   e    = gb / blocks_per_expert;
+        const int64_t   ib   = gb % blocks_per_expert;
+        const block_t * x    = (const block_t *) (src_dev + (size_t) e * expert_bytes);
+        uint8_t *       base = dst_dev + (size_t) e * expert_bytes;
+        const uint8_t * src  = (const uint8_t *) (x + ib) + head_offset;
+        for (size_t j = 0; j < head_bytes; ++j) {
+            base[(size_t) ib * head_bytes + j] = src[j];
+        }
+        write_tail(x[ib], ib, base + (size_t) blocks_per_expert * head_bytes, blocks_per_expert);
+    });
+}
+
+template <typename block_t>
+static void reorder_qw_layout_moe_oop(const uint8_t * src_dev, uint8_t * dst_dev, size_t expert_bytes, int64_t n_expert,
+                                      dpct::queue_ptr stream) {
+    using L = ggml_sycl_layout<block_t>;
+    static_assert(L::N > 1 && !L::seg[1].join, "the first field has a stream of its own");
+    reorder_qw_planar_moe_oop<block_t>(src_dev, dst_dev, expert_bytes, n_expert, L::seg[0].aos, L::seg[0].size,
+        [](const block_t & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+            const uint8_t * b = reinterpret_cast<const uint8_t *>(&x);
+            for (int f = 1; f < L::N; ++f) {
+                uint8_t * dst = tail + ggml_sycl_layout_at<L>(f, ib, nblocks) - nblocks * L::seg[0].size;
+                for (int j = 0; j < L::seg[f].size; ++j) {
+                    dst[j] = b[L::seg[f].aos + j];
+                }
+            }
+        }, stream);
+}
+
+static bool reorder_qw_moe_slice_oop(ggml_type type, const uint8_t * src_dev, uint8_t * dst_dev,
+                                     size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
+    switch (type) {
+        case GGML_TYPE_IQ2_XXS:
+            reorder_qw_layout_moe_oop<block_iq2_xxs>(src_dev, dst_dev, expert_bytes, n_expert, stream);
+            return true;
+        case GGML_TYPE_IQ2_XS:
+            reorder_qw_layout_moe_oop<block_iq2_xs>(src_dev, dst_dev, expert_bytes, n_expert, stream);
+            return true;
+        case GGML_TYPE_IQ2_S:
+            reorder_qw_layout_moe_oop<block_iq2_s>(src_dev, dst_dev, expert_bytes, n_expert, stream);
+            return true;
+        case GGML_TYPE_IQ3_XXS:
+            reorder_qw_planar_moe_oop<block_iq3_xxs>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_iq3_xxs, qs), 3 * QK_K / 8,
+                [](const block_iq3_xxs & x, int64_t ib, uint8_t * tail, int64_t) {
+                    reinterpret_cast<ggml_half *>(tail)[ib] = x.d;
+                }, stream);
+            return true;
+        case GGML_TYPE_IQ3_S:
+            reorder_qw_planar_moe_oop<block_iq3_s>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_iq3_s, qs), QK_K / 4,
+                [](const block_iq3_s & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+                    uint8_t * qh       = tail;
+                    uint8_t * signs    = qh + (QK_K / 32) * nblocks;
+                    uint8_t * metadata = signs + (QK_K / 8) * nblocks + ib * (sizeof(ggml_half) + IQ3S_N_SCALE);
+                    for (int j = 0; j < QK_K / 32; ++j) qh[ib * (QK_K / 32) + j] = x.qh[j];
+                    for (int j = 0; j < QK_K / 8; ++j)  signs[ib * (QK_K / 8) + j] = x.signs[j];
+                    *reinterpret_cast<ggml_half *>(metadata) = x.d;
+                    for (int j = 0; j < IQ3S_N_SCALE; ++j) metadata[sizeof(ggml_half) + j] = x.scales[j];
+                }, stream);
+            return true;
+        case GGML_TYPE_Q2_K:
+            reorder_qw_planar_moe_oop<block_q2_K>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q2_K, qs), QK_K / 4,
+                [](const block_q2_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+                    uint8_t * scales = tail;
+                    for (int j = 0; j < QK_K / 16; ++j) scales[ib * (QK_K / 16) + j] = x.scales[j];
+                    ((sycl::half2 *) (scales + (QK_K / 16) * nblocks))[ib] = x.dm;
+                }, stream);
+            return true;
+        case GGML_TYPE_Q3_K:
+            reorder_qw_planar_moe_oop<block_q3_K>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q3_K, qs), QK_K / 4,
+                [](const block_q3_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+                    uint8_t * hmask  = tail;
+                    uint8_t * scales = hmask + (QK_K / 8) * nblocks;
+                    for (int j = 0; j < QK_K / 8; ++j) hmask[ib * (QK_K / 8) + j] = x.hmask[j];
+                    for (int j = 0; j < 12; ++j) scales[ib * 12 + j] = x.scales[j];
+                    ((sycl::half *) (scales + 12 * nblocks))[ib] = x.d;
+                }, stream);
+            return true;
+        case GGML_TYPE_Q4_K:
+            reorder_qw_planar_moe_oop<block_q4_K>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q4_K, qs), QK_K / 2,
+                [](const block_q4_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+                    uint8_t * scales = tail;
+                    for (int j = 0; j < K_SCALE_SIZE; ++j) scales[ib * K_SCALE_SIZE + j] = x.scales[j];
+                    ((sycl::half2 *) (scales + K_SCALE_SIZE * nblocks))[ib] = x.dm;
+                }, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            reorder_qw_planar_moe_oop<block_q5_K>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q5_K, qs), QK_K / 2,
+                [](const block_q5_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+                    uint8_t * qh     = tail;
+                    uint8_t * scales = qh + (QK_K / 8) * nblocks;
+                    for (int j = 0; j < QK_K / 8; ++j) qh[ib * (QK_K / 8) + j] = x.qh[j];
+                    for (int j = 0; j < K_SCALE_SIZE; ++j) scales[ib * K_SCALE_SIZE + j] = x.scales[j];
+                    ((sycl::half2 *) (scales + K_SCALE_SIZE * nblocks))[ib] = x.dm;
+                }, stream);
+            return true;
+        case GGML_TYPE_Q6_K:
+            reorder_qw_planar_moe_oop<block_q6_K>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q6_K, ql), QK_K / 2,
+                [](const block_q6_K & x, int64_t ib, uint8_t * tail, int64_t nblocks) {
+                    uint8_t * qh     = tail;
+                    uint8_t * scales = qh + (QK_K / 4) * nblocks;
+                    for (int j = 0; j < QK_K / 4; ++j) qh[ib * (QK_K / 4) + j] = x.qh[j];
+                    for (int j = 0; j < QK_K / 16; ++j) scales[ib * (QK_K / 16) + j] = x.scales[j];
+                    ((sycl::half *) (scales + (QK_K / 16) * nblocks))[ib] = x.d;
+                }, stream);
+            return true;
+        case GGML_TYPE_Q8_0:
+            reorder_qw_planar_moe_oop<block_q8_0>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q8_0, qs), QK8_0,
+                [](const block_q8_0 & x, int64_t ib, uint8_t * tail, int64_t) {
+                    reinterpret_cast<sycl::half *>(tail)[ib] = x.d;
+                }, stream);
+            return true;
+        case GGML_TYPE_IQ4_XS:
+            reorder_qw_planar_moe_oop<block_iq4_xs>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_iq4_xs, qs), sizeof(block_iq4_xs) - offsetof(block_iq4_xs, qs),
+                [](const block_iq4_xs & x, int64_t ib, uint8_t * tail, int64_t) {
+                    constexpr size_t rec = offsetof(block_iq4_xs, qs);
+                    const uint8_t * p = reinterpret_cast<const uint8_t *>(&x);
+                    for (size_t j = 0; j < rec; ++j) tail[(size_t) ib * rec + j] = p[j];
+                }, stream);
+            return true;
+        case GGML_TYPE_MXFP4:
+            reorder_qw_planar_moe_oop<block_mxfp4>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_mxfp4, qs), QK_MXFP4 / 2,
+                [](const block_mxfp4 & x, int64_t ib, uint8_t * tail, int64_t) {
+                    tail[ib] = x.e;
+                }, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+
+template <typename block_t, typename ReadTail>
+static void unreorder_qw_planar_moe_oop(const uint8_t * src_dev, uint8_t * dst_dev, size_t expert_bytes, int64_t n_expert,
+                                        size_t head_offset, size_t head_bytes, ReadTail read_tail, dpct::queue_ptr stream) {
+    GGML_ASSERT(expert_bytes % sizeof(block_t) == 0);
+    const int64_t blocks_per_expert = (int64_t) (expert_bytes / sizeof(block_t));
+    const int64_t total_blocks = blocks_per_expert * n_expert;
+    stream->parallel_for((size_t) total_blocks, [=](auto gb_) {
+        const int64_t   gb   = (int64_t) gb_;
+        const int64_t   e    = gb / blocks_per_expert;
+        const int64_t   ib   = gb % blocks_per_expert;
+        const uint8_t * base = src_dev + (size_t) e * expert_bytes;
+        block_t         x    = {};
+        uint8_t *       dst  = reinterpret_cast<uint8_t *>(&x) + head_offset;
+        for (size_t j = 0; j < head_bytes; ++j) {
+            dst[j] = base[(size_t) ib * head_bytes + j];
+        }
+        read_tail(x, ib, base + (size_t) blocks_per_expert * head_bytes, blocks_per_expert);
+        ((block_t *) (dst_dev + (size_t) e * expert_bytes))[ib] = x;
+    });
+}
+
+template <typename block_t>
+static void unreorder_qw_layout_moe_oop(const uint8_t * src_dev, uint8_t * dst_dev, size_t expert_bytes, int64_t n_expert,
+                                        dpct::queue_ptr stream) {
+    using L = ggml_sycl_layout<block_t>;
+    static_assert(L::N > 1 && !L::seg[1].join, "the first field has a stream of its own");
+    unreorder_qw_planar_moe_oop<block_t>(src_dev, dst_dev, expert_bytes, n_expert, L::seg[0].aos, L::seg[0].size,
+        [](block_t & x, int64_t ib, const uint8_t * tail, int64_t nblocks) {
+            uint8_t * b = reinterpret_cast<uint8_t *>(&x);
+            for (int f = 1; f < L::N; ++f) {
+                const uint8_t * src = tail + ggml_sycl_layout_at<L>(f, ib, nblocks) - nblocks * L::seg[0].size;
+                for (int j = 0; j < L::seg[f].size; ++j) {
+                    b[L::seg[f].aos + j] = src[j];
+                }
+            }
+        }, stream);
+}
+
+static bool unreorder_qw_moe_slice_oop(ggml_type type, const uint8_t * src_dev, uint8_t * dst_dev,
+                                       size_t expert_bytes, int64_t n_expert, dpct::queue_ptr stream) {
+    switch (type) {
+        case GGML_TYPE_IQ2_XXS:
+            unreorder_qw_layout_moe_oop<block_iq2_xxs>(src_dev, dst_dev, expert_bytes, n_expert, stream);
+            return true;
+        case GGML_TYPE_IQ2_XS:
+            unreorder_qw_layout_moe_oop<block_iq2_xs>(src_dev, dst_dev, expert_bytes, n_expert, stream);
+            return true;
+        case GGML_TYPE_IQ2_S:
+            unreorder_qw_layout_moe_oop<block_iq2_s>(src_dev, dst_dev, expert_bytes, n_expert, stream);
+            return true;
+        case GGML_TYPE_IQ3_XXS:
+            unreorder_qw_planar_moe_oop<block_iq3_xxs>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_iq3_xxs, qs), 3 * QK_K / 8,
+                [](block_iq3_xxs & x, int64_t ib, const uint8_t * tail, int64_t) {
+                    x.d = reinterpret_cast<const ggml_half *>(tail)[ib];
+                }, stream);
+            return true;
+        case GGML_TYPE_IQ3_S:
+            unreorder_qw_planar_moe_oop<block_iq3_s>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_iq3_s, qs), QK_K / 4,
+                [](block_iq3_s & x, int64_t ib, const uint8_t * tail, int64_t nblocks) {
+                    const uint8_t * qh       = tail;
+                    const uint8_t * signs    = qh + (QK_K / 32) * nblocks;
+                    const uint8_t * metadata = signs + (QK_K / 8) * nblocks + ib * (sizeof(ggml_half) + IQ3S_N_SCALE);
+                    for (int j = 0; j < QK_K / 32; ++j) x.qh[j] = qh[ib * (QK_K / 32) + j];
+                    for (int j = 0; j < QK_K / 8; ++j)  x.signs[j] = signs[ib * (QK_K / 8) + j];
+                    x.d = *reinterpret_cast<const ggml_half *>(metadata);
+                    for (int j = 0; j < IQ3S_N_SCALE; ++j) x.scales[j] = metadata[sizeof(ggml_half) + j];
+                }, stream);
+            return true;
+        case GGML_TYPE_Q2_K:
+            unreorder_qw_planar_moe_oop<block_q2_K>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q2_K, qs), QK_K / 4,
+                [](block_q2_K & x, int64_t ib, const uint8_t * tail, int64_t nblocks) {
+                    const uint8_t * scales = tail;
+                    for (int j = 0; j < QK_K / 16; ++j) x.scales[j] = scales[ib * (QK_K / 16) + j];
+                    x.dm = ((const sycl::half2 *) (scales + (QK_K / 16) * nblocks))[ib];
+                }, stream);
+            return true;
+        case GGML_TYPE_Q3_K:
+            unreorder_qw_planar_moe_oop<block_q3_K>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q3_K, qs), QK_K / 4,
+                [](block_q3_K & x, int64_t ib, const uint8_t * tail, int64_t nblocks) {
+                    const uint8_t * hmask  = tail;
+                    const uint8_t * scales = hmask + (QK_K / 8) * nblocks;
+                    for (int j = 0; j < QK_K / 8; ++j) x.hmask[j] = hmask[ib * (QK_K / 8) + j];
+                    for (int j = 0; j < 12; ++j) x.scales[j] = scales[ib * 12 + j];
+                    x.d = ((const sycl::half *) (scales + 12 * nblocks))[ib];
+                }, stream);
+            return true;
+        case GGML_TYPE_Q4_K:
+            unreorder_qw_planar_moe_oop<block_q4_K>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q4_K, qs), QK_K / 2,
+                [](block_q4_K & x, int64_t ib, const uint8_t * tail, int64_t nblocks) {
+                    const uint8_t * scales = tail;
+                    for (int j = 0; j < K_SCALE_SIZE; ++j) x.scales[j] = scales[ib * K_SCALE_SIZE + j];
+                    x.dm = ((const sycl::half2 *) (scales + K_SCALE_SIZE * nblocks))[ib];
+                }, stream);
+            return true;
+        case GGML_TYPE_Q5_K:
+            unreorder_qw_planar_moe_oop<block_q5_K>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q5_K, qs), QK_K / 2,
+                [](block_q5_K & x, int64_t ib, const uint8_t * tail, int64_t nblocks) {
+                    const uint8_t * qh     = tail;
+                    const uint8_t * scales = qh + (QK_K / 8) * nblocks;
+                    for (int j = 0; j < QK_K / 8; ++j) x.qh[j] = qh[ib * (QK_K / 8) + j];
+                    for (int j = 0; j < K_SCALE_SIZE; ++j) x.scales[j] = scales[ib * K_SCALE_SIZE + j];
+                    x.dm = ((const sycl::half2 *) (scales + K_SCALE_SIZE * nblocks))[ib];
+                }, stream);
+            return true;
+        case GGML_TYPE_Q6_K:
+            unreorder_qw_planar_moe_oop<block_q6_K>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q6_K, ql), QK_K / 2,
+                [](block_q6_K & x, int64_t ib, const uint8_t * tail, int64_t nblocks) {
+                    const uint8_t * qh     = tail;
+                    const uint8_t * scales = qh + (QK_K / 4) * nblocks;
+                    for (int j = 0; j < QK_K / 4; ++j) x.qh[j] = qh[ib * (QK_K / 4) + j];
+                    for (int j = 0; j < QK_K / 16; ++j) x.scales[j] = scales[ib * (QK_K / 16) + j];
+                    x.d = ((const sycl::half *) (scales + (QK_K / 16) * nblocks))[ib];
+                }, stream);
+            return true;
+        case GGML_TYPE_Q8_0:
+            unreorder_qw_planar_moe_oop<block_q8_0>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_q8_0, qs), QK8_0,
+                [](block_q8_0 & x, int64_t ib, const uint8_t * tail, int64_t) {
+                    x.d = reinterpret_cast<const sycl::half *>(tail)[ib];
+                }, stream);
+            return true;
+        case GGML_TYPE_IQ4_XS:
+            unreorder_qw_planar_moe_oop<block_iq4_xs>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_iq4_xs, qs), sizeof(block_iq4_xs) - offsetof(block_iq4_xs, qs),
+                [](block_iq4_xs & x, int64_t ib, const uint8_t * tail, int64_t) {
+                    constexpr size_t rec = offsetof(block_iq4_xs, qs);
+                    uint8_t * p = reinterpret_cast<uint8_t *>(&x);
+                    for (size_t j = 0; j < rec; ++j) p[j] = tail[(size_t) ib * rec + j];
+                }, stream);
+            return true;
+        case GGML_TYPE_MXFP4:
+            unreorder_qw_planar_moe_oop<block_mxfp4>(src_dev, dst_dev, expert_bytes, n_expert,
+                offsetof(block_mxfp4, qs), QK_MXFP4 / 2,
+                [](block_mxfp4 & x, int64_t ib, const uint8_t * tail, int64_t) {
+                    x.e = tail[ib];
+                }, stream);
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void ggml_sycl_moe_cache_reorder_slots_sync(const ggml_tensor * tensor, size_t offset, size_t size, dpct::queue_ptr stream) {
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(tensor->extra);
+    if (!g_ggml_sycl_moe_cache_reorder || tensor->view_src != nullptr ||
+        extra == nullptr || !extra->optimized_feature.reorder ||
+        tensor->ne[2] <= 1 || strncmp(tensor->name, "moe_cache.", 10) != 0 || size == 0) {
+        return;
+    }
+    const size_t expert_bytes = tensor->nb[2];
+    const size_t s_beg = offset / expert_bytes;
+    const size_t s_end = (offset + size) / expert_bytes;
+    if (s_end > s_beg) {
+        sycl_reorder_temp_buffer tmp(stream, expert_bytes);
+        GGML_ASSERT(tmp);
+        for (size_t s = s_beg; s < s_end; ++s) {
+            uint8_t * slot_ptr = (uint8_t *) tensor->data + s * expert_bytes;
+            SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(tmp.ptr, slot_ptr, expert_bytes)));
+            reorder_qw_moe_slice_oop(tensor->type, (const uint8_t *) tmp.ptr, slot_ptr, expert_bytes, 1, stream);
+        }
+    }
+}
+
+static int ggml_sycl_moe_cache_cpy_reordered(const ggml_tensor * src, ggml_tensor * dst, dpct::queue_ptr stream) {
+    auto is_reordered_moe = [](const ggml_tensor * t) -> bool {
+        const ggml_tensor * root = t->view_src ? t->view_src : t;
+        const auto * ex = static_cast<const ggml_tensor_extra_gpu *>(root->extra);
+        if (!ex || !ex->optimized_feature.reorder) {
+            return false;
+        }
+        if (t->view_src != nullptr) {
+            const size_t off = (size_t) ((const char *) t->data - (const char *) root->data);
+            return root->nb[2] > 0 && t->nb[2] == root->nb[2] && (off % root->nb[2]) == 0;
+        }
+        return t->ne[2] > 1;
+    };
+    const bool src_reordered = is_reordered_moe(src);
+    const bool dst_reordered = is_reordered_moe(dst);
+    if (src_reordered == dst_reordered) {
+        return 0;
+    }
+    const ggml_backend_buffer_t src_buf = src->view_src ? src->view_src->buffer : src->buffer;
+    const ggml_backend_buffer_t dst_buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (src_buf->buft == dst_buf->buft &&
+        src->type == dst->type && src->nb[2] == dst->nb[2] && src->ne[2] == dst->ne[2] &&
+        ggml_is_contiguous(src) && ggml_is_contiguous(dst)) {
+        if (src_reordered) {
+            if (unreorder_qw_moe_slice_oop(src->type, (const uint8_t *) src->data, (uint8_t *) dst->data,
+                    src->nb[2], src->ne[2], stream)) {
+                return 1;
+            }
+        } else {
+            if (reorder_qw_moe_slice_oop(src->type, (const uint8_t *) src->data, (uint8_t *) dst->data,
+                    src->nb[2], src->ne[2], stream)) {
+                return 1;
+            }
+        }
+    }
+    return -1;
+}
+
 static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
     uint8_t * data_device = (uint8_t *) src0->data;
     size_t ncols = src0->ne[0];
@@ -7850,9 +8289,73 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
+    ggml_sycl_set_device(sycl_ctx->device);
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-    SYCL_CHECK(CHECK_TRY_ERROR(
-        (stream)->memcpy((char *)tensor->data + offset, data, size)));
+    ggml_backend_sycl_buffer_context * buf_ctx = (ggml_backend_sycl_buffer_context *) buf->context;
+
+    auto staged_h2d = [&](char * dev_dst, const char * host_src, size_t nbytes) {
+        if (g_ggml_sycl_async_staging && nbytes >= 65536 &&
+            buf_ctx != nullptr && buf_ctx->stream == stream &&
+            sycl::get_pointer_type(host_src, stream->get_context()) == sycl::usm::alloc::unknown &&
+            ggml_sycl_buffer_init_staging(buf_ctx)) {
+            size_t rem = nbytes;
+            while (rem > 0) {
+                const size_t chunk = std::min(rem, buf_ctx->staging_slot_size);
+                const int    slot  = buf_ctx->staging.next;
+                buf_ctx->staging.next = (buf_ctx->staging.next + 1) % (int) buf_ctx->staging.submitted.size();
+                if (buf_ctx->staging.submitted[slot]) {
+                    buf_ctx->staging.events[slot].wait_and_throw();
+                }
+                void * stage = (char *) buf_ctx->staging.data + slot * buf_ctx->staging_slot_size;
+                memcpy(stage, host_src, chunk);
+                buf_ctx->staging.events[slot]    = stream->memcpy(dev_dst, stage, chunk);
+                buf_ctx->staging.submitted[slot] = true;
+                host_src += chunk;
+                dev_dst  += chunk;
+                rem      -= chunk;
+            }
+            return;
+        }
+        SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(dev_dst, host_src, nbytes)));
+    };
+
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(tensor->extra);
+    if (g_ggml_sycl_moe_cache_reorder && tensor->view_src == nullptr &&
+        extra != nullptr && extra->optimized_feature.reorder &&
+        tensor->ne[2] > 1 && strncmp(tensor->name, "moe_cache.", 10) == 0 && size > 0) {
+        const size_t expert_bytes = tensor->nb[2];
+        const size_t max_chunk_bytes = 16u << 20;
+        if (offset % expert_bytes == 0 && size % expert_bytes == 0) {
+            const int64_t n_experts = (int64_t) (size / expert_bytes);
+            const int64_t chunk_exp = std::max<int64_t>(1, std::min<int64_t>(n_experts, (int64_t) (max_chunk_bytes / expert_bytes)));
+            ggml_sycl_pool_alloc<uint8_t> scratch(sycl_ctx->pool(), (size_t) chunk_exp * expert_bytes);
+            for (int64_t e0 = 0; e0 < n_experts; e0 += chunk_exp) {
+                const int64_t n_ch = std::min(chunk_exp, n_experts - e0);
+                const size_t  b_ch = (size_t) n_ch * expert_bytes;
+                staged_h2d((char *) scratch.get(), (const char *) data + (size_t) e0 * expert_bytes, b_ch);
+                reorder_qw_moe_slice_oop(tensor->type, scratch.get(),
+                        (uint8_t *) tensor->data + offset + (size_t) e0 * expert_bytes,
+                        expert_bytes, n_ch, stream);
+            }
+            return;
+        }
+        // Partial-piece upload (e.g. moe_cache_reader 2 MiB chunks): write raw bytes, then reorder any
+        // expert slot whose final byte arrived in (offset, offset + size].
+        staged_h2d((char *) tensor->data + offset, (const char *) data, size);
+        const size_t s_beg = offset / expert_bytes;
+        const size_t s_end = (offset + size) / expert_bytes;
+        if (s_end > s_beg) {
+            ggml_sycl_pool_alloc<uint8_t> scratch(sycl_ctx->pool(), expert_bytes);
+            for (size_t s = s_beg; s < s_end; ++s) {
+                uint8_t * slot_ptr = (uint8_t *) tensor->data + s * expert_bytes;
+                SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(scratch.get(), slot_ptr, expert_bytes)));
+                reorder_qw_moe_slice_oop(tensor->type, scratch.get(), slot_ptr, expert_bytes, 1, stream);
+            }
+        }
+        return;
+    }
+
+    staged_h2d((char *) tensor->data + offset, (const char *) data, size);
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -7881,29 +8384,39 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend,
-                                               const ggml_tensor *src,
-                                               ggml_tensor *dst) try {
-    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *)backend->context;
-    bool is_cpy_supported                = dst->buffer->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) &&
-                            ggml_backend_buffer_is_sycl(src->buffer);
+static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend_src,
+                                               ggml_backend_t backend_dst,
+                                               const ggml_tensor * src,
+                                               ggml_tensor * dst) try {
+    if (backend_src != backend_dst) {
+        return false;
+    }
+    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *) backend_dst->context;
+    const ggml_backend_buffer_t src_buf = src->view_src ? src->view_src->buffer : src->buffer;
+    const ggml_backend_buffer_t dst_buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    const ggml_backend_buffer_type_t dev_buft = ggml_backend_sycl_buffer_type(sycl_ctx->device);
+    const bool is_cpy_supported =
+        src_buf->buft == dev_buft && dst_buf->buft == dev_buft &&
+        ggml_is_contiguous(src) && ggml_is_contiguous(dst);
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": dst", dst).c_str());
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(" src", src).c_str());
     GGML_SYCL_DEBUG(" is_cpy_supported=%d\n", is_cpy_supported);
-    if (is_cpy_supported) {
-        /*
-        DPCT1009:215: SYCL uses exceptions to report errors and does not use the
-        error codes. The original code was commented out and a warning string
-        was inserted. You need to rewrite this code.
-        */
-        const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-        SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
-            dst->data, src->data, ggml_nbytes(dst))));
+    if (!is_cpy_supported) {
+        return false;
+    }
+    ggml_sycl_set_device(sycl_ctx->device);
+    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    const int rc = ggml_sycl_moe_cache_cpy_reordered(src, dst, stream);
+    if (rc == 1) {
         return true;
     }
-
-    return false;
+    if (rc < 0) {
+        return false;
+    }
+    SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
+        dst->data, src->data, ggml_nbytes(dst))));
+    return true;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -13102,9 +13615,7 @@ static ggml_backend_i ggml_backend_sycl_interface = {
     /* .get_tensor_async        = */ ggml_backend_sycl_get_tensor_async,
     /* .set_tensor_2d_async     = */ NULL,
     /* .get_tensor_2d_async     = */ NULL,
-    /* .cpy_tensor_async        = */ NULL, // ggml_backend_sycl_cpy_tensor_async,
-                                           // // TODO: update for the new
-                                           // interface
+    /* .cpy_tensor_async        = */ ggml_backend_sycl_cpy_tensor_async,
     /* .synchronize             = */ ggml_backend_sycl_synchronize,
     /* .graph_plan_create       = */ NULL,
     /* .graph_plan_free         = */ NULL,
