@@ -519,7 +519,11 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
         inp_attn_iswa->self_attn_mask_swa.block_uniform = true;
     }
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const bool is_block = ubatch.n_seqs_unq > 0 &&
+            n_tokens % ubatch.n_seqs_unq == 0 &&
+            n_tokens <= (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq;
+
+    ggml_tensor * inp_out_ids = is_block ? nullptr : build_inp_out_ids();
     ggml_tensor * cur         = build_layers(inp_tokens, inp_out_ids);
 
     build_logits(cur);
@@ -605,7 +609,11 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llm_graph_params & params) :
 
     res->add_input(std::move(inp));
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const bool is_block = ubatch.n_seqs_unq > 0 &&
+            n_tokens % ubatch.n_seqs_unq == 0 &&
+            n_tokens <= (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq;
+
+    ggml_tensor * inp_out_ids = is_block ? nullptr : build_inp_out_ids();
 
     const int64_t hc = hparams.dsv4_hc_mult;
     inpL = ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens);
@@ -758,7 +766,11 @@ llama_model_dflash::graph_dsv41::graph_dsv41(const llm_graph_params & params) :
 
     res->add_input(std::move(inp));
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const bool is_block = ubatch.n_seqs_unq > 0 &&
+            n_tokens % ubatch.n_seqs_unq == 0 &&
+            n_tokens <= (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq;
+
+    ggml_tensor * inp_out_ids = is_block ? nullptr : build_inp_out_ids();
 
     const int64_t hc            = hparams.dsv4_hc_mult;
     const int64_t n_groups      = hparams.dsv4_o_group_count;
@@ -978,7 +990,11 @@ llama_model_dflash::graph_mistral_large4::graph_mistral_large4(const llm_graph_p
 
     res->add_input(std::move(inp));
 
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    const bool is_block = ubatch.n_seqs_unq > 0 &&
+            n_tokens % ubatch.n_seqs_unq == 0 &&
+            n_tokens <= (int64_t) hparams.dflash_block_size * ubatch.n_seqs_unq;
+
+    ggml_tensor * inp_out_ids = is_block ? nullptr : build_inp_out_ids();
 
     ggml_tensor * inpL = build_dspark_inp_block(*this, model, inp_tokens);
     cb(inpL, "inp_noise_embd", -1);
