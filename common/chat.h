@@ -191,6 +191,15 @@ struct common_chat_msg_spans {
         return false;
     }
 
+    bool is_system_end(int32_t pos) const {
+        for (auto it = spans.begin(); it != spans.end(); ++it) {
+            if (it->role == COMMON_CHAT_ROLE_SYSTEM && pos == (int32_t) (it->pos + it->len)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     int32_t last_user_message_pos() const {
         for (auto it = spans.rbegin(); it != spans.rend(); ++it) {
             if (it->role == COMMON_CHAT_ROLE_USER) {
