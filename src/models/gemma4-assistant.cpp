@@ -113,85 +113,109 @@ llama_model_gemma4_assistant::graph::graph(const llm_graph_params & params) :
     GGML_ASSERT(cparams.ctx_other != nullptr);
     const auto * model_other = llama_get_model(cparams.ctx_other);
 
-    ggml_tensor * x = ubatch.token ? ggml_get_rows(ctx0, model_other->tok_embd, inp_tokens) : inp_embd;
-    x = ggml_scale(ctx0, x, sqrtf((float) n_embd_backbone));
-    cb(x, "inp_embd_target", -1);
-
-    ggml_tensor * xh = ggml_concat(ctx0, x, inp_h, 0);
-    cb(xh, "inp_xh", -1);
-
-    ggml_tensor * cur = build_lora_mm(model.nextn_proj_pre, xh);
-    cb(cur, "pre_proj", -1);
+    const int32_t n_unroll = (cparams.mtp_draft_steps > 1 && n_tokens == 1 && ubatch.token != nullptr)
+        ? cparams.mtp_draft_steps : 1;
 
     auto *        inp_attn    = build_attn_inp_kv_iswa();
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = (n_unroll == 1) ? build_inp_out_ids() : nullptr;
 
-    ggml_tensor * inpL = cur;
+    ggml_tensor * step_tok = inp_tokens;
+    ggml_tensor * step_h   = inp_h;
 
-    for (int il = 0; il < n_layer_nextn; ++il) {
+    for (int32_t step = 0; step < n_unroll; ++step) {
+        ggml_tensor * x = (step > 0 || ubatch.token)
+            ? ggml_get_rows(ctx0, model_other->tok_embd, step_tok)
+            : inp_embd;
+        x = ggml_scale(ctx0, x, sqrtf((float) n_embd_backbone));
+        cb(x, "inp_embd_target", -1);
 
-        const int64_t n_embd_head = hparams.n_embd_head_k(il);
-        const int64_t n_head      = hparams.n_head(il);
+        ggml_tensor * xh = ggml_concat(ctx0, x, step_h, 0);
+        cb(xh, "inp_xh", -1);
 
-        ggml_tensor * cur_norm = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur_norm, "attn_norm", il);
+        ggml_tensor * cur = build_lora_mm(model.nextn_proj_pre, xh);
+        cb(cur, "pre_proj", -1);
 
-        ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur_norm);
-        Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
-        Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
-        cb(Qcur, "Qcur_normed", il);
+        ggml_tensor * inpL = cur;
 
-        Qcur = build_rope(Qcur, inp_pos, il);
-        cb(Qcur, "Qcur_pos", il);
+        for (int il = 0; il < n_layer_nextn; ++il) {
+            const int64_t n_embd_head = hparams.n_embd_head_k(il);
+            const int64_t n_head      = hparams.n_head(il);
 
-        cur = build_attn(inp_attn, model.layers[il].wo, nullptr,
-                Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+            ggml_tensor * cur_norm = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur_norm, "attn_norm", il);
 
-        if (il == n_layer_nextn - 1 && inp_out_ids) {
-            cur  = ggml_get_rows(ctx0, cur,  inp_out_ids);
-            inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
+            ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur_norm);
+            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
+            Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
+            cb(Qcur, "Qcur_normed", il);
+
+            Qcur = build_rope(Qcur, inp_pos, il);
+            cb(Qcur, "Qcur_pos", il);
+
+            cur = build_attn(inp_attn, model.layers[il].wo, nullptr,
+                    Qcur, nullptr, nullptr, nullptr, nullptr, nullptr, hparams.f_attention_scale, il);
+
+            if (il == n_layer_nextn - 1 && inp_out_ids && n_unroll == 1) {
+                cur  = ggml_get_rows(ctx0, cur,  inp_out_ids);
+                inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
+            }
+
+            cur = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "attn_post_norm", il);
+
+            ggml_tensor * attn_out = ggml_add(ctx0, cur, inpL);
+            cb(attn_out, "attn_out", il);
+
+            cur = build_norm(attn_out, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "ffn_norm", il);
+
+            cur = build_ffn(cur,
+                    model.layers[il].ffn_up,   nullptr,
+                    model.layers[il].ffn_gate, nullptr,
+                    model.layers[il].ffn_down, nullptr,
+                    nullptr,
+                    LLM_FFN_GELU, LLM_FFN_PAR, il);
+            cb(cur, "ffn_out", il);
+
+            cur = build_norm(cur, model.layers[il].ffn_post_norm, nullptr, LLM_NORM_RMS, -1);
+            cb(cur, "ffn_post_norm", il);
+
+            cur = ggml_add(ctx0, cur, attn_out);
+
+            cur = ggml_mul(ctx0, cur, model.layers[il].out_scale);
+            cb(cur, "out_scaled", il);
+
+            inpL = cur;
         }
+        cur = inpL;
 
-        cur = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "attn_post_norm", il);
+        cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+        cb(cur, "result_norm", -1);
 
-        ggml_tensor * attn_out = ggml_add(ctx0, cur, inpL);
-        cb(attn_out, "attn_out", il);
+        ggml_tensor * logits = build_lora_mm(model.output, cur);
+        cb(logits, "result_output", -1);
 
-        cur = build_norm(attn_out, model.layers[il].ffn_norm, nullptr, LLM_NORM_RMS, il);
-        cb(cur, "ffn_norm", il);
+        if (n_unroll == 1) {
+            res->t_logits = logits;
 
-        cur = build_ffn(cur,
-                model.layers[il].ffn_up,   nullptr,
-                model.layers[il].ffn_gate, nullptr,
-                model.layers[il].ffn_down, nullptr,
-                nullptr,
-                LLM_FFN_GELU, LLM_FFN_PAR, il);
-        cb(cur, "ffn_out", il);
+            ggml_tensor * h_next = build_lora_mm(model.nextn_proj_post, cur);
+            cb(h_next, "h_nextn", -1);
+            res->t_h_nextn = h_next;
 
-        cur = build_norm(cur, model.layers[il].ffn_post_norm, nullptr, LLM_NORM_RMS, -1);
-        cb(cur, "ffn_post_norm", il);
+            ggml_build_forward_expand(gf, h_next);
+        } else {
+            ggml_tensor * tok_s = ggml_argmax(ctx0, logits);
+            cb(tok_s, "mtp_draft_tok", step);
+            ggml_build_forward_expand(gf, tok_s);
+            res->t_mtp_draft.push_back(tok_s);
 
-        cur = ggml_add(ctx0, cur, attn_out);
-
-        cur = ggml_mul(ctx0, cur, model.layers[il].out_scale);
-        cb(cur, "out_scaled", il);
-
-        inpL = cur;
+            if (step + 1 < n_unroll) {
+                ggml_tensor * h_next = build_lora_mm(model.nextn_proj_post, cur);
+                cb(h_next, "h_nextn", step);
+                step_tok = tok_s;
+                step_h   = h_next;
+            }
+        }
     }
-    cur = inpL;
-
-    cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
-    cb(cur, "result_norm", -1);
-
-    ggml_tensor * logits = build_lora_mm(model.output, cur);
-    cb(logits, "result_output", -1);
-    res->t_logits = logits;
-
-    ggml_tensor * h_next = build_lora_mm(model.nextn_proj_post, cur);
-    cb(h_next, "h_nextn", -1);
-    res->t_h_nextn = h_next;
-
-    ggml_build_forward_expand(gf, h_next);
 }

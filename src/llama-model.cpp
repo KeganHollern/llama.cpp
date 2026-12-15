@@ -451,6 +451,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     const bool is_dsv4 = ud->model->arch == LLM_ARCH_DEEPSEEK4 || ud->model->arch == LLM_ARCH_DEEPSEEK41 ||
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
+    const bool is_inkling2  = ud->model->arch == LLM_ARCH_INKLING2 || ud->model->arch == LLM_ARCH_INKLING2_LOOP;
 
     // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
     if (tensor_name.size() >= 6 && tensor_name.compare(tensor_name.size() - 6, 6, ".scale") == 0) {
@@ -487,6 +488,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_attn_q_b_weight ("blk\\.\\d*\\.attn_q_b\\.weight");
     static const std::regex pattern_attn_kv_b_weight("blk\\.\\d*\\.attn_(k|v)_b\\.weight");
     static const std::regex pattern_attn_gate_weight("blk\\.\\d*\\.attn_gate.weight");
+    static const std::regex pattern_attn_q_clip      ("blk\\.\\d*\\.attn_q_clip\\.weight");
+    static const std::regex pattern_attn_rel         ("blk\\.\\d*\\.attn_rel\\.weight");
+    static const std::regex pattern_attn_rel_clip    ("blk\\.\\d*\\.attn_rel_clip\\.weight");
+    static const std::regex pattern_attn_sink_proj   ("blk\\.\\d*\\.attn_sink_proj\\.weight");
+    static const std::regex pattern_attn_kv_conv     ("blk\\.\\d*\\.attn_(k|v)_conv\\.weight");
+    static const std::regex pattern_attn_kv_conv_proj("blk\\.\\d*\\.attn_(k|v)_conv_proj\\.weight");
 
     static const std::regex pattern_ssm_dt          ("blk\\.\\d*\\.ssm_dt.bias");
     static const std::regex pattern_ssm_a           ("blk\\.\\d*\\.ssm_a");
@@ -578,8 +585,12 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             const size_t layer_index_start = tensor_name.find("_l", 6);
             GGML_ASSERT(layer_index_start != std::string::npos);
             il = std::stoull(tensor_name.substr(layer_index_start + 2));
-            prefix = "blk." + std::to_string(il) + ".";
-            rotation = get_il_eff_kv(il) % ud->n_devices;
+            uint32_t il_phys = il;
+            if (ud->model->arch == LLM_ARCH_INKLING2_LOOP) {
+                il_phys = (uint32_t) static_cast<const llama_model_inkling2_loop *>(ud->model)->layer_phys((int) il);
+            }
+            prefix = "blk." + std::to_string(il_phys) + ".";
+            rotation = get_il_eff_kv(il_phys) % ud->n_devices;
         } else {
             il = 0;
             rotation = hparams.n_layer() % ud->n_devices;
@@ -633,6 +644,22 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     std::regex_match(tensor_name, pattern_spk_cache) || std::regex_match(tensor_name, pattern_spv_cache) ||
                     std::regex_match(tensor_name, pattern_spgb_cache)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
+            }
+        }
+        if (is_inkling2) {
+            if (std::regex_match(tensor_name, pattern_s_cache)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+            if (std::regex_match(tensor_name, pattern_r_cache)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "attn_output.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_attn_q_clip) ||
+                    std::regex_match(tensor_name, pattern_attn_rel) ||
+                    std::regex_match(tensor_name, pattern_attn_rel_clip) ||
+                    std::regex_match(tensor_name, pattern_attn_sink_proj) ||
+                    std::regex_match(tensor_name, pattern_attn_kv_conv) ||
+                    std::regex_match(tensor_name, pattern_attn_kv_conv_proj)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
             }
         }
         if (is_dsv4 || is_glm5_next) {
@@ -737,6 +764,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (is_dsv4) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
+            if (is_inkling2 && hparams.n_vocab_padded > hparams.n_vocab_unpadded) {
+                const int64_t n_unp = hparams.n_vocab_unpadded;
+                const int64_t n_pad = hparams.n_vocab_padded - hparams.n_vocab_unpadded;
+                if (n_unp % (int64_t) ud->n_devices != 0 || n_pad % (int64_t) ud->n_devices != 0) {
+                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                }
+            }
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1);
         }
         if (std::regex_match(tensor_name, pattern_output_bias)) {
@@ -751,6 +785,18 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
+        if (is_inkling2 && std::regex_match(tensor_name, pattern_r_cache)) {
+            const int64_t kv_conv_size = hparams.n_embd_k_gqa(il) * (hparams.n_shortconv_l_cache - 1);
+            GGML_ASSERT(tensor->ne[axis] == 2 * kv_conv_size);
+            return {{kv_conv_size, 2}};
+        }
+        if (is_inkling2 && std::regex_match(tensor_name, pattern_output_weight) &&
+                hparams.n_vocab_padded > hparams.n_vocab_unpadded) {
+            const int64_t n_unp = hparams.n_vocab_unpadded;
+            const int64_t n_pad = hparams.n_vocab_padded - hparams.n_vocab_unpadded;
+            GGML_ASSERT(tensor->ne[axis] == n_unp + n_pad);
+            return {{n_unp, 1}, {n_pad, 1}};
+        }
         if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
             // the conv state holds the q, k and v windows one after the other
             const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
@@ -925,7 +971,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
                 return {granularity_head * hparams.n_embd_head_v_mla()};
             }
-        } else if (hparams.is_recr(il)) {
+        } else if (!is_inkling2 && hparams.is_recr(il)) {
             // linear attention
             const int64_t head_dim        = hparams.ssm_d_state;
             const int64_t blck_size_perf  = std::lcm(blck_size, 128);
@@ -971,6 +1017,18 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
             const int64_t granularity_q    = std::lcm(n_embd_q, blck_size_perf);
             const int64_t granularity_head = granularity_q / hparams.n_embd_head_k(il); // for tensors with one value per head
+            if (is_inkling2) {
+                if (std::regex_match(tensor_name, pattern_attn_q_clip) ||
+                        std::regex_match(tensor_name, pattern_attn_rel_clip) ||
+                        std::regex_match(tensor_name, pattern_attn_sink_proj)) {
+                    GGML_ASSERT(segments.size() == 1);
+                    return {granularity_head};
+                }
+                if (std::regex_match(tensor_name, pattern_attn_rel)) {
+                    GGML_ASSERT(segments.size() == 1);
+                    return {granularity_head * hparams.n_relative};
+                }
+            }
             if (std::regex_match(tensor_name, pattern_attn_gate_bias)) {
                 GGML_ASSERT(segments.size() == 1);
                 return {granularity_head};
@@ -1028,6 +1086,20 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             // align V tensors to whole V heads at the same head-index scale as Q and K so all
             // three stay in lockstep per device
             const int64_t granularity_v  = (granularity_kv / hparams.n_embd_head_k(il)) * hparams.n_embd_head_v(il);
+            if (is_inkling2) {
+                if (std::regex_match(tensor_name, pattern_attn_kv_conv)) {
+                    GGML_ASSERT(segments.size() == 1);
+                    return {granularity_kv};
+                }
+                if (std::regex_match(tensor_name, pattern_attn_kv_conv_proj)) {
+                    GGML_ASSERT(segments.size() == 1);
+                    return {(granularity_kv / hparams.n_embd_head_k(il)) * hparams.n_shortconv_l_cache};
+                }
+                if (std::regex_match(tensor_name, pattern_r_cache)) {
+                    GGML_ASSERT(segments.size() == 1);
+                    return {granularity_kv * (hparams.n_shortconv_l_cache - 1)};
+                }
+            }
             if (std::regex_match(tensor_name, pattern_kv_weight) ||
                 std::regex_match(tensor_name, pattern_v_exps_weight) ||
                 std::regex_match(tensor_name, pattern_kv_bias) ||
@@ -1060,7 +1132,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
-            const int64_t blck_size_perf = std::lcm(blck_size, 128);
+            int64_t blck_size_perf = std::lcm(blck_size, 128);
+            const int64_t blck_size_64 = std::lcm(blck_size, int64_t(64));
+            if (ud->n_devices > 1 && segments.size() == 1 &&
+                    segments[0].first % (blck_size_perf * (int64_t) ud->n_devices) != 0 &&
+                    segments[0].first % (blck_size_64 * (int64_t) ud->n_devices) == 0) {
+                blck_size_perf = blck_size_64;
+            }
             GGML_ASSERT(segments.size() == 1);
             return {blck_size_perf};
         }
@@ -1070,6 +1148,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             if (std::regex_match(tensor_name, pattern_attn_gate_weight)) {
                 return {hparams.n_head(il) / hparams.n_head_kv(il)};
             }
+        }
+
+        if (is_inkling2 && std::regex_match(tensor_name, pattern_output_weight) && segments.size() == 2) {
+            return {1, 1};
         }
 
         // everything else
@@ -1977,6 +2059,37 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // assign the output layer
     pimpl->dev_output = get_layer_buft_list(n_layer_all);
+
+    // For standalone single-GPU MTP draft models (blk.N without blk.0), placing token_embd on
+    // the draft GPU eliminates CPU<->GPU splits between unrolled draft steps and keeps the full
+    // draft graph device-local (when VRAM headroom permits).
+    const char * env_mtp_gpu_embd = getenv("GGML_MTP_GPU_EMBD");
+    if (hparams.n_layer_nextn > 0 && n_devices() == 1 &&
+        pimpl->dev_output.dev != nullptr &&
+        ggml_backend_dev_type(pimpl->dev_output.dev) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+        (env_mtp_gpu_embd == nullptr || atoi(env_mtp_gpu_embd) != 0)) {
+        const auto tn_check = LLM_TN(arch);
+        const bool is_mtp_only =
+            ml.get_weight(tn_check(LLM_TENSOR_ATTN_NORM, "weight", 0).str().c_str()) == nullptr &&
+            ml.get_weight(tn_check(LLM_TENSOR_HC_ATTN_NORM, "weight", 0).str().c_str()) == nullptr &&
+            ml.get_weight(tn_check(LLM_TENSOR_NEXTN_EH_PROJ, "weight", hparams.n_layer()).str().c_str()) != nullptr;
+        if (is_mtp_only) {
+            size_t dev_free = 0, dev_total = 0;
+            ggml_backend_dev_memory(pimpl->dev_output.dev, &dev_free, &dev_total);
+            size_t total_weights = 0;
+            for (const auto & kv : ml.weights_map) {
+                total_weights += ggml_nbytes(kv.second.tensor);
+            }
+            // Require >= 1600 MiB headroom beyond all file weights (1M q4_0 KV + ~696 MiB compute + margin)
+            const size_t min_needed = total_weights + (size_t) 1600 * 1024 * 1024;
+            if (total_weights > 0 && dev_free >= min_needed) {
+                pimpl->dev_input = pimpl->dev_output;
+                LLAMA_LOG_INFO("%s: placing standalone MTP token_embd on %s (weights=%.1f MiB, free=%.1f MiB)\n",
+                        __func__, ggml_backend_dev_name(pimpl->dev_output.dev),
+                        total_weights / (1024.0 * 1024.0), dev_free / (1024.0 * 1024.0));
+            }
+        }
+    }
 
     const auto TENSOR_NOT_REQUIRED = llama_model_loader::TENSOR_NOT_REQUIRED;
 

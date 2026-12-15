@@ -42,6 +42,35 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+// Borrowed sampling outputs for one row.
+struct llama_sampling_output_view {
+    llama_token token = LLAMA_TOKEN_NULL;
+    const float * probs = nullptr;
+    const float * sampled_logits = nullptr;
+    const llama_token * candidates = nullptr;
+    const float * logits = nullptr;
+    uint32_t n_probs = 0;
+    uint32_t n_logits = 0;
+};
+
+struct llama_sampling_outputs {
+    const llama_vocab * vocab = nullptr;
+
+    // Positive indices are batch token positions; negative indices count from the last output row.
+    // An invalid index returns an empty row.
+    LLAMA_API llama_sampling_output_view get_sampling_ith(int32_t i) const;
+
+    // On-demand single-row raw logit readback (used for optimistic GPU grammar rejection fallback).
+    LLAMA_API const float * fetch_logits_ith(int32_t i) const;
+
+private:
+    friend struct llama_context;
+
+    llama_context * ctx = nullptr;
+    std::vector<llama_sampling_output_view> sampling;
+    const std::vector<int32_t> * output_ids = nullptr;
+};
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -81,8 +110,11 @@ struct llama_context {
 
     enum llama_pooling_type pooling_type() const;
 
+    const llama_sampling_outputs * get_sampling_outputs();
+
     float * get_logits();
     float * get_logits_ith(int32_t i);
+    const float * fetch_logits_ith(int32_t i);
 
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
@@ -133,6 +165,10 @@ struct llama_context {
     bool set_embeddings_nextn_dev(bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+
+    void set_skip_h_nextn_extract(bool value);
+    void set_mtp_draft_steps(int32_t n_steps);
+    const llama_token * get_mtp_draft_tokens(int32_t * n_out);
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
@@ -288,6 +324,7 @@ public:
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+    bool set_sampler_active(llama_seq_id seq_id, bool active);
 
 private:
     llm_graph_result * get_gf_res_prev();
@@ -296,7 +333,8 @@ private:
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                                    bool   include_all_samplers = false) const;
 
     llm_graph_cb graph_get_cb() const;
 
@@ -326,6 +364,9 @@ private:
     // that differs from the layer it belongs to (usually due to missing backend support)
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
+    // apply the pending memory updates (K-shift, stream copies) before the state is saved
+    void state_flush_memory();
+
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);
@@ -349,8 +390,17 @@ private:
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
 
+    llama_sampling_outputs sampling_outputs;
+
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
+
+    // Deferred single-row logit readback state when GPU backend sampling skips the full D2H logit copy
+    ggml_tensor *        last_t_logits        = nullptr;
+    int64_t              last_t_logits_rows   = 0;
+    bool                 last_t_logits_copied = false;
+    std::vector<int32_t> last_t_logits_phys_row;
+    std::vector<float>   logits_row_scratch;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
@@ -360,6 +410,7 @@ private:
     // populated only when cparams.embeddings_nextn is enabled and the model graph
     // sets llm_graph_result::t_h_nextn
     buffer_view<float> embd_nextn = {nullptr, 0};
+    std::vector<llama_token> mtp_draft_tokens;
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
@@ -367,8 +418,10 @@ private:
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 
     struct sampling_info {
-        // !samplers.empty() to check if any samplers are active
+        // !samplers.empty() to check if any samplers are registered
         std::map<llama_seq_id, llama_sampler *> samplers;
+        // sequences whose registered backend sampler is temporarily paused (e.g. active lazy grammar)
+        std::unordered_set<llama_seq_id> paused;
 
         buffer_view<float>       logits     = {nullptr, 0};
         buffer_view<llama_token> sampled    = {nullptr, 0};
@@ -412,6 +465,10 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    bool     sched_reserved_with_sampler  = false;
+    uint32_t sched_reserved_sampler_nodes = 0;
+    size_t   sched_reserved_sampler_count = 0;
+    size_t   sched_reserved_max_nodes     = 0;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
@@ -458,9 +515,17 @@ private:
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    static constexpr int GF_CACHE_SIZE = 24;
+    std::array<llm_graph_result_ptr, GF_CACHE_SIZE> gf_cache;
+    std::array<uint64_t, GF_CACHE_SIZE>             gf_cache_lru = {};
+    uint64_t                                        gf_cache_tick = 0;
+    bool                                            gf_cache_enable = true;
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    void reset_gf_cache();
+    void evict_gf_cache_for_sampler(const llama_sampler * sampler);
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

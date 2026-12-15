@@ -15,6 +15,12 @@ struct llama_sampler_chain {
     // has .backend_init() been called?
     bool is_init = false;
 
+    // is this chain currently attached to a context for backend sampling?
+    bool is_backend_active = false;
+    bool backend_ok = false;
+    ggml_backend_buffer_type_t backend_buft = nullptr;
+    uint32_t backend_n_outputs_max = 0;
+
     uint32_t n_nodes = 0;
 
     struct info {
@@ -35,8 +41,11 @@ struct llama_sampler_chain {
     mutable int32_t n_sample;
 };
 
+void llama_sampler_chain_set_backend_active(struct llama_sampler * smpl, bool active);
+
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
 void llama_sampler_backend_begin(llama_sampler * sampler);
+void llama_sampler_backend_bind(llama_sampler * sampler, const void * graph_key);
 
 struct llama_sampler * llama_sampler_init_dry_testing(
         float   dry_multiplier,

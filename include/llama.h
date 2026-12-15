@@ -1224,6 +1224,13 @@ extern "C" {
     LLAMA_API bool llama_get_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, float * out);
     LLAMA_API bool llama_set_embeddings_nextn_rows(struct llama_context * ctx, int64_t row0, int64_t n_rows, const float * data);
 
+    // Skip copying h_nextn from device to host on the next decode (does not alter graph shape)
+    LLAMA_API void llama_set_skip_h_nextn_extract(struct llama_context * ctx, bool value);
+
+    // Unroll N greedy MTP draft steps in a single graph for shared-KV assistants (e.g. Gemma-4)
+    LLAMA_API void llama_set_mtp_draft_steps(struct llama_context * ctx, int32_t n_steps);
+    LLAMA_API const llama_token * llama_get_mtp_draft_tokens(struct llama_context * ctx, int32_t * n_out);
+
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);
@@ -1474,6 +1481,7 @@ extern "C" {
     // attach a sampler to the context
     // note: prefer initializing the context with llama_context_params.samplers when possible
     LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
+    LLAMA_API bool llama_set_sampler_active(struct llama_context * ctx, llama_seq_id seq_id, bool active);
 
     // mirror of llama_sampler_i:
     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
@@ -1582,6 +1590,26 @@ extern "C" {
                             size_t num_trigger_patterns,
                const llama_token * trigger_tokens,
                             size_t num_trigger_tokens);
+
+    // Returns true if smpl is a grammar sampler that currently imposes no token constraints
+    // (either a dormant lazy grammar awaiting its trigger, or a scanning grammar accepting all tokens).
+    LLAMA_API bool llama_sampler_grammar_is_unconstrained(const struct llama_sampler * smpl);
+
+    // Returns true if feeding tokens[0..n_tokens) could leave the unconstrained grammar state.
+    LLAMA_API bool llama_sampler_grammar_would_trigger(
+        const struct llama_sampler * smpl,
+                 const llama_token * tokens,
+                              size_t n_tokens);
+
+    // Extract a deterministic forced token sequence from an active constrained grammar state
+    // (jump-forward syntax/tag tokens). Returns the number of tokens written to out_tokens.
+    // Sets *has_forced_token (if non-null) to true if at least one token came from an exact
+    // LLAMA_GRETYPE_TOKEN rule. Does not mutate the grammar state.
+    LLAMA_API int32_t llama_sampler_grammar_get_forced_tokens(
+        const struct llama_sampler * smpl,
+                       llama_token * out_tokens,
+                           int32_t   max_tokens,
+                              bool * has_forced_token);
 
 
     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.

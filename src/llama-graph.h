@@ -861,14 +861,15 @@ public:
 
 class llm_graph_input_sampling : public llm_graph_input_i {
 public:
-    llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
-        samplers(std::move(samplers)) { }
+    llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers, const void * graph_key = nullptr) :
+        samplers(std::move(samplers)), graph_key(graph_key) { }
     virtual ~llm_graph_input_sampling() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    const void * graph_key = nullptr;
 };
 
 //
@@ -997,6 +998,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.mtp_draft_steps != other.cparams.mtp_draft_steps) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1065,6 +1070,7 @@ public:
     const std::vector<llm_graph_fused_node> & get_fused_nodes() const { return fused_nodes; }
 
     void set_params(const llm_graph_params & params);
+    const llm_graph_params & get_params() const { return params; }
 
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
@@ -1083,6 +1089,9 @@ public:
     std::vector<ggml_tensor *> t_candidates;
 
     std::vector<ggml_tensor *> t_sampling_all;
+
+    // unrolled greedy MTP draft token outputs (1 int32 per step)
+    std::vector<ggml_tensor *> t_mtp_draft;
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
