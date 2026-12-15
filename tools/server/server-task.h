@@ -102,6 +102,10 @@ struct task_params {
     std::vector<std::string> antiprompt;
     std::vector<std::string> response_fields;
 
+    // OpenAI Predicted Outputs ("prediction": {"type": "content", "content": ...})
+    bool        has_prediction = false;
+    std::string prediction_content;
+
     bool timings_per_token   = false;
     bool post_sampling_probs = false;
 
@@ -429,6 +433,9 @@ struct server_task_result_cmpl_final : server_task_result {
     int32_t n_prompt_tokens;
     int32_t n_prompt_tokens_cache;
     int32_t n_tokens_cached;
+    bool    has_prediction               = false;
+    int32_t n_prediction_accepted_tokens = 0;
+    int32_t n_prediction_rejected_tokens = 0;
     bool has_new_line;
     std::string stopping_word;
     stop_type stop = STOP_TYPE_NONE;

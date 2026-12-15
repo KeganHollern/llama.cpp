@@ -243,6 +243,10 @@ public:
     const llama_tokens & get_tokens() const;
 
     llama_tokens get_text_tokens() const;
+    const llama_tokens & get_text_tokens_view() const {
+        GGML_ASSERT(!has_media());
+        return tokens;
+    }
 
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
@@ -253,6 +257,8 @@ public:
     size_t size() const { return tokens.size(); }
 
     bool empty() const { return tokens.empty(); }
+
+    bool has_media() const { return !map_idx_to_media.empty(); }
 
     void clear() {
         map_idx_to_media.clear();
@@ -391,6 +397,7 @@ struct server_chat_params {
     bool media_allow_private_urls = false;
     bool force_pure_content = false;
     std::string json_schema;
+    bool reasoning_effort_clamp = false;
 };
 
 // used by /completions endpoint
@@ -560,6 +567,9 @@ struct server_metrics {
 
     uint64_t n_decode     = 0;
     uint64_t n_busy_slots = 0;
+
+    uint64_t n_kv_preempted        = 0; // Requests paused because the KV cache was full
+    uint64_t n_kv_preempted_tokens = 0; // Tokens whose KV cells were freed by it and must be recomputed
 
     uint64_t n_draft_tokens      = 0; // Total draft tokens generated
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted

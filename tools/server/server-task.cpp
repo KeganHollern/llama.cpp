@@ -364,12 +364,19 @@ json server_task_result_cmpl_final::to_json_non_oaicompat() {
 }
 
 json server_task_result_cmpl_final::usage_json_oaicompat() {
-    return json {
+    json usage = {
         {"completion_tokens", n_decoded},
         {"prompt_tokens",     n_prompt_tokens},
         {"total_tokens",      n_decoded + n_prompt_tokens},
         {"prompt_tokens_details", json { {"cached_tokens", n_prompt_tokens_cache} }},
     };
+    if (has_prediction) {
+        usage["completion_tokens_details"] = json {
+            {"accepted_prediction_tokens", n_prediction_accepted_tokens},
+            {"rejected_prediction_tokens", n_prediction_rejected_tokens},
+        };
+    }
+    return usage;
 }
 
 json server_task_result_cmpl_final::to_json_oaicompat() {
@@ -1689,6 +1696,14 @@ std::string server_task_result_metrics::to_metrics() {
             "n_tokens_max",
             "Largest observed sequence length (prompt + generation)",
             (double) metrics.n_tokens_max
+        }, {
+            "kv_preemptions_total",
+            "Requests paused to recompute later because the KV cache was full",
+            (double) metrics.n_kv_preempted
+        }, {
+            "kv_preempted_tokens_total",
+            "Tokens whose KV cells were freed by preemption and must be recomputed",
+            (double) metrics.n_kv_preempted_tokens
         }, {
             "spec_decode_num_draft_tokens_total",
             "Speculative: Total draft tokens generated",
