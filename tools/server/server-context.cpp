@@ -5531,8 +5531,22 @@ private:
                         slot.init_sampler();
                     } else {
                         // allow periodic mid-prompt checkpoints every checkpoint_min_step (respecting fine prefix checkpoints)
-                        // so partial prefix hits inside long system prompts / subagent preambles only recompute the tail diff
-                        const int64_t mid_step = params_base.checkpoint_min_step > 0 ? params_base.checkpoint_min_step : 4096;
+                        // so partial prefix hits inside long system prompts / subagent preambles only recompute the tail diff.
+                        // For long prompts that exceed n_ctx_checkpoints * base_step, scale the periodic stride to match
+                        // the slot checkpoint capacity so deep prefills (64K-1M) spread checkpoints evenly without
+                        // creating and immediately thinning dozens of ~86 MiB recurrent-state snapshots.
+                        const int64_t base_step = params_base.checkpoint_min_step > 0 ? params_base.checkpoint_min_step : 4096;
+                        int64_t mid_step = base_step;
+                        if (params_base.checkpoint_min_step > 0 && params_base.n_ctx_checkpoints > 0) {
+                            const int64_t n_total = (int64_t) slot.task->n_tokens();
+                            if (n_total > base_step * (int64_t) params_base.n_ctx_checkpoints) {
+                                const int64_t target_slots = std::max<int64_t>(2, (int64_t) params_base.n_ctx_checkpoints - 1);
+                                const int64_t ubatch_align = std::max<int64_t>(1, (int64_t) n_ubatch);
+                                const int64_t raw_step     = (n_total + target_slots - 1) / target_slots;
+                                const int64_t aligned_step = ((raw_step + ubatch_align - 1) / ubatch_align) * ubatch_align;
+                                mid_step = std::max(base_step, aligned_step);
+                            }
+                        }
                         const bool periodic_step =
                             params_base.checkpoint_min_step > 0 &&
                             n_tokens_start > 0 &&

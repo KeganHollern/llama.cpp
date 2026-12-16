@@ -143,14 +143,23 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_rows);
-    ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_rows);
+    ggml_tensor * unary_raw   = ggml_get_rows(ctx0, logits_rows, candidates);
+    // Expand unary_raw immediately after candidates so it stays on the same backend as t_logits
+    // (hitting Meta's topk_cache instead of copying the full [n_vocab, n_rows] logits across TP splits),
+    // then expand gate to switch back to the draft backend and materialize candidates/unary once
+    // so downstream views do not trigger duplicate cross-backend copies.
+    ggml_build_forward_expand(g.gf, unary_raw);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+    ggml_build_forward_expand(g.gf, gate);
+    ggml_tensor * cand_local  = ggml_cont(ctx0, candidates);
+    ggml_tensor * unary_local = ggml_cont(ctx0, ggml_reshape_2d(ctx0, unary_raw, top_k, n_rows));
+    ggml_build_forward_expand(g.gf, cand_local);
+    ggml_build_forward_expand(g.gf, unary_local);
 
     // Everything below indexes [.., pos_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
-    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, candidates, top_k, pos_per_block, n_blocks);
-    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary,      top_k, pos_per_block, n_blocks);
+    ggml_tensor * cand_blk  = ggml_reshape_3d(ctx0, cand_local,  top_k, pos_per_block, n_blocks);
+    ggml_tensor * unary_blk = ggml_reshape_3d(ctx0, unary_local, top_k, pos_per_block, n_blocks);
     ggml_tensor * gate_blk  = ggml_reshape_3d(ctx0, gate,       rank,  pos_per_block, n_blocks);
 
     // a position's score reads only the candidate sets at pos-1 and pos, so a run

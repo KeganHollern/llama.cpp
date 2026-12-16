@@ -966,7 +966,7 @@ public:
         }
 
         const uint32_t n_pool = mctx->get_n_kpool();
-        const bool want_prefix = by_order && params.cparams.causal_attn && n_pool > 0 && n_pool - 1 <= top_k / kpool;
+        const bool want_prefix = by_order && params.cparams.causal_attn && n_pool > 0 && n_pool - 1 <= top_k / kpool && idx->get_n_kv() <= 4 * top_k;
 
         bool res = true;
 
@@ -1036,7 +1036,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     const uint32_t kpool       = hparams.indexer_kpool;
     const uint32_t n_pool      = mctx_hyb->get_n_kpool();
     const bool     want_prefix = hparams.indexer_kpool_by_order && cparams.causal_attn &&
-                                 n_pool > 0 && n_pool - 1 <= hparams.indexer_top_k / kpool;
+                                 n_pool > 0 && n_pool - 1 <= hparams.indexer_top_k / kpool &&
+                                 mctx_idx->get_n_kv() <= 4 * hparams.indexer_top_k;
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, hparams.indexer_top_k, hparams.indexer_kpool_by_order);
 

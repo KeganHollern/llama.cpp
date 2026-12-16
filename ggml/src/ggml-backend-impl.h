@@ -113,6 +113,9 @@ extern "C" {
 
     GGML_API size_t         ggml_backend_meta_n_backends    (ggml_backend_t meta_backend);
     GGML_API ggml_backend_t ggml_backend_meta_simple_backend(ggml_backend_t meta_backend, size_t index);
+    GGML_API const struct ggml_tensor * ggml_backend_meta_get_mirrored_simple_tensor(
+            ggml_backend_t meta_backend, const struct ggml_tensor * tensor,
+            ggml_backend_t target_backend, ggml_backend_t * out_simple_backend);
     GGML_API void           ggml_backend_meta_plan_evict    (ggml_backend_t meta_backend, uint64_t uid);
 
     //

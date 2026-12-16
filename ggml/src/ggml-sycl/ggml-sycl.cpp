@@ -8454,16 +8454,32 @@ static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend_src,
                                                ggml_backend_t backend_dst,
                                                const ggml_tensor * src,
                                                ggml_tensor * dst) try {
-    if (backend_src != backend_dst) {
+    if (ggml_backend_is_meta(backend_src)) {
+        ggml_backend_t simple_src_backend = nullptr;
+        const ggml_tensor * simple_src = ggml_backend_meta_get_mirrored_simple_tensor(
+            backend_src, src, backend_dst, &simple_src_backend);
+        if (simple_src == nullptr || simple_src_backend == nullptr) {
+            return false;
+        }
+        backend_src = simple_src_backend;
+        src         = simple_src;
+    }
+    if (!ggml_backend_is_sycl(backend_src) || !ggml_backend_is_sycl(backend_dst)) {
         return false;
     }
-    ggml_backend_sycl_context * sycl_ctx = (ggml_backend_sycl_context *) backend_dst->context;
+    ggml_backend_sycl_context * sycl_ctx_src = (ggml_backend_sycl_context *) backend_src->context;
+    ggml_backend_sycl_context * sycl_ctx_dst = (ggml_backend_sycl_context *) backend_dst->context;
     const ggml_backend_buffer_t src_buf = src->view_src ? src->view_src->buffer : src->buffer;
     const ggml_backend_buffer_t dst_buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
-    const ggml_backend_buffer_type_t dev_buft = ggml_backend_sycl_buffer_type(sycl_ctx->device);
+    if (src_buf == nullptr || dst_buf == nullptr) {
+        return false;
+    }
+    const ggml_backend_buffer_type_t src_buft = ggml_backend_sycl_buffer_type(sycl_ctx_src->device);
+    const ggml_backend_buffer_type_t dst_buft = ggml_backend_sycl_buffer_type(sycl_ctx_dst->device);
     const bool is_cpy_supported =
-        src_buf->buft == dev_buft && dst_buf->buft == dev_buft &&
-        ggml_is_contiguous(src) && ggml_is_contiguous(dst);
+        src_buf->buft == src_buft && dst_buf->buft == dst_buft &&
+        ggml_is_contiguous(src) && ggml_is_contiguous(dst) &&
+        ggml_nbytes(src) == ggml_nbytes(dst);
     GGML_SYCL_DEBUG("[SYCL] call %s", __func__);
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(": dst", dst).c_str());
     GGML_SYCL_DEBUG("%s", debug_get_tensor_str(" src", src).c_str());
@@ -8471,18 +8487,63 @@ static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend_src,
     if (!is_cpy_supported) {
         return false;
     }
-    ggml_sycl_set_device(sycl_ctx->device);
-    const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
-    const int rc = ggml_sycl_moe_cache_cpy_reordered(src, dst, stream);
-    if (rc == 1) {
+    const queue_ptr stream_src = sycl_ctx_src->stream(sycl_ctx_src->device, 0);
+    const queue_ptr stream_dst = sycl_ctx_dst->stream(sycl_ctx_dst->device, 0);
+    if (sycl_ctx_src->device == sycl_ctx_dst->device) {
+        ggml_sycl_set_device(sycl_ctx_dst->device);
+        if (stream_src != stream_dst) {
+            SYCL_CHECK(CHECK_TRY_ERROR(stream_src->wait()));
+        } else {
+            const int rc = ggml_sycl_moe_cache_cpy_reordered(src, dst, stream_dst);
+            if (rc == 1) {
+                return true;
+            }
+            if (rc < 0) {
+                return false;
+            }
+        }
+        SYCL_CHECK(CHECK_TRY_ERROR(stream_dst->memcpy(
+            dst->data, src->data, ggml_nbytes(dst))));
         return true;
     }
-    if (rc < 0) {
-        return false;
+#ifndef GGML_SYCL_NO_PEER_COPY
+    if (stream_dst->get_context() == stream_src->get_context() &&
+        sycl_ctx_src->device >= 0 && sycl_ctx_src->device < GGML_SYCL_MAX_DEVICES &&
+        sycl_ctx_dst->device >= 0 && sycl_ctx_dst->device < GGML_SYCL_MAX_DEVICES) {
+        static std::atomic<int> p2p_state[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_DEVICES] = {};
+        static std::mutex p2p_mutex;
+        int state = p2p_state[sycl_ctx_dst->device][sycl_ctx_src->device].load(std::memory_order_acquire);
+        if (state == 0) {
+            std::lock_guard<std::mutex> lock(p2p_mutex);
+            state = p2p_state[sycl_ctx_dst->device][sycl_ctx_src->device].load(std::memory_order_relaxed);
+            if (state == 0) {
+                try {
+                    sycl::device d_dst = stream_dst->get_device();
+                    sycl::device d_src = stream_src->get_device();
+                    if (d_dst.get_backend() == sycl::backend::ext_oneapi_level_zero &&
+                        d_src.get_backend() == sycl::backend::ext_oneapi_level_zero &&
+                        d_dst.ext_oneapi_can_access_peer(d_src, sycl::ext::oneapi::peer_access::access_supported)) {
+                        d_dst.ext_oneapi_enable_peer_access(d_src);
+                        state = 1;
+                    } else {
+                        state = -1;
+                    }
+                } catch (const sycl::exception &) {
+                    state = -1;
+                }
+                p2p_state[sycl_ctx_dst->device][sycl_ctx_src->device].store(state, std::memory_order_release);
+            }
+        }
+        if (state == 1) {
+            SYCL_CHECK(CHECK_TRY_ERROR(stream_src->wait()));
+            SYCL_CHECK(CHECK_TRY_ERROR(stream_dst->wait()));
+            SYCL_CHECK(CHECK_TRY_ERROR(stream_dst->memcpy(
+                dst->data, src->data, ggml_nbytes(dst)).wait()));
+            return true;
+        }
     }
-    SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
-        dst->data, src->data, ggml_nbytes(dst))));
-    return true;
+#endif
+    return false;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -13763,7 +13824,7 @@ static void ggml_backend_sycl_device_get_props(ggml_backend_dev_t dev, ggml_back
         /* .buffer_from_host_ptr  = */ false,
         /* .events                = */ events,
         /* .mmap_support          = */ true,
-        /* .fast_async_host_input = */ false,
+        /* .fast_async_host_input = */ true,
     };
 }
 
