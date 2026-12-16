@@ -62,8 +62,9 @@ struct llama_cparams {
     float  moe_cache_cpu_share;
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
-    bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
-    bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+    bool embeddings_layer_inp_dev;  // write enabled layer inputs to a device buffer instead of host
+    bool embeddings_layer_inp_attn; // extract the input of the layer's attention instead of the layer input
+    bool embeddings_nextn_dev;      // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
     bool skip_h_nextn_extract;     // skip copying h_nextn back to host for this decode (e.g. final MTP draft step)
     int32_t mtp_draft_steps;       // number of unrolled greedy MTP draft steps in one graph (default 1)
     int32_t mtp_draft_steps_max;   // max unrolled steps reserved for graph_max_nodes()

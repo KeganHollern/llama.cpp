@@ -511,8 +511,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
-    // The Qwen4-35B-A3B draft uses the mixed attention input.
-    const bool capture_attn_mix = model.type == LLM_TYPE_35B_A3B;
+    // Use the target feature tap configured on the context (default: attn_mix for Qwen4-35B-A3B, hc_mean otherwise).
+    const bool capture_attn_mix = cparams.embeddings_layer_inp_attn;
     for (int il = 0; il < n_layer; ++il) {
         const bool capture_layer = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
         if (capture_layer && !capture_attn_mix) {
