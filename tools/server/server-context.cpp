@@ -5471,8 +5471,8 @@ private:
                             for (int offset : checkpoint_offsets) {
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == pos + n_last) {
-                                    // Skip splitting a tiny tail batch if a checkpoint already exists nearby
-                                    const int64_t req_gap = (offset == 4) ? min_step : (min_step / 2);
+                                    // Match the min_ckpt_gap gate below so we never split a batch without saving a checkpoint
+                                    const int64_t req_gap = min_step;
                                     if (min_step == 0 || checkpoints.empty() || pos >= checkpoints.back()->n_tokens + req_gap) {
                                         should_break = true;
                                     }

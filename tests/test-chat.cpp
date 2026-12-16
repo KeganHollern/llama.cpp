@@ -2211,6 +2211,84 @@ static void test_convert_responses_to_chatcmpl() {
 
         assert_equals(input.at("extra_params").at("response_format").dump(), result_extra.at("response_format").dump());
     }
+
+    // Test reasoning item variants (native content, multi-part, summary-only, encrypted-only, consecutive, null reasoning config)
+    {
+        // Native llama-server / fx reasoning + message + function_call merge
+        json input = json::parse(R"({
+            "model": "test-model",
+            "reasoning": null,
+            "input": [
+                {"role": "user", "content": "check foo"},
+                {
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "summary": [],
+                    "content": [
+                        {"type": "reasoning_text", "text": "Step 1. "},
+                        {"type": "reasoning_text", "text": "Step 2."}
+                    ],
+                    "encrypted_content": ""
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Checking now."}]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"foo.py\"}"
+                }
+            ]
+        })");
+        json res = server_chat_convert_responses_to_chatcmpl(input);
+        assert_equals(false, res.contains("reasoning"));
+        assert_equals(false, res.contains("reasoning_effort"));
+        assert_equals((size_t)2, res.at("messages").size());
+        const auto & asst = res.at("messages")[1];
+        assert_equals(std::string("assistant"), asst.at("role").get<std::string>());
+        assert_equals(std::string("Step 1. Step 2."), asst.at("reasoning_content").get<std::string>());
+        assert_equals(std::string("Checking now."), asst.at("content")[0].at("text").get<std::string>());
+        assert_equals((size_t)1, asst.at("tool_calls").size());
+
+        // Cross-provider summary-only + encrypted-only + consecutive reasoning without summary key
+        json cross = json::parse(R"({
+            "model": "test-model",
+            "reasoning": {"effort": null},
+            "input": [
+                {"role": "user", "content": "resume"},
+                {
+                    "id": "rs_enc",
+                    "type": "reasoning",
+                    "summary": [],
+                    "encrypted_content": "gAAAAAB..."
+                },
+                {
+                    "id": "rs_sum",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Summary thought."}]
+                },
+                {
+                    "id": "rs_nosum",
+                    "type": "reasoning",
+                    "content": [{"type": "reasoning_text", "text": "Follow-up thought."}]
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Done."}]
+                }
+            ]
+        })");
+        json cres = server_chat_convert_responses_to_chatcmpl(cross);
+        assert_equals(false, cres.contains("reasoning_effort"));
+        assert_equals((size_t)2, cres.at("messages").size());
+        const auto & casst = cres.at("messages")[1];
+        assert_equals(std::string("Summary thought.\nFollow-up thought."), casst.at("reasoning_content").get<std::string>());
+        assert_equals(std::string("Done."), casst.at("content")[0].at("text").get<std::string>());
+    }
 }
 
 // Qwen3-ASR expects conditioning text in the system turn, not next to the audio

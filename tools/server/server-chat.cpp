@@ -254,30 +254,52 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
                         {"tool_call_id", item.at("call_id")},
                     });
                 }
-            } else if (exists_and_is_array(item, "summary") &&
-                exists_and_is_string(item, "type") &&
+            } else if (exists_and_is_string(item, "type") &&
                 item.at("type") == "reasoning") {
                 // #responses_create-input-input_item_list-item-reasoning
-
-                if (!exists_and_is_array(item, "content")) {
+                if (item.contains("content") && !item.at("content").is_null() && !item.at("content").is_array()) {
                     throw std::invalid_argument("item['content'] is not an array");
                 }
-                if (item.at("content").empty()) {
-                    throw std::invalid_argument("item['content'] is empty");
-                }
-                if (!exists_and_is_string(item.at("content")[0], "text")) {
-                    throw std::invalid_argument("item['content']['text'] is not a string");
+                if (item.contains("summary") && !item.at("summary").is_null() && !item.at("summary").is_array()) {
+                    throw std::invalid_argument("item['summary'] is not an array");
                 }
 
-                if (merge_prev) {
-                    auto & prev_msg = chatcmpl_messages.back();
-                    prev_msg["reasoning_content"] = item.at("content")[0].at("text");
-                } else {
-                    chatcmpl_messages.push_back(json {
-                        {"role", "assistant"},
-                        {"content", json::array()},
-                        {"reasoning_content", item.at("content")[0].at("text")},
-                    });
+                auto collect_reasoning_text = [](const json & parts) -> std::string {
+                    std::string out;
+                    for (const auto & part : parts) {
+                        if (part.is_string()) {
+                            out += part.get<std::string>();
+                        } else if (part.is_object() && exists_and_is_string(part, "text")) {
+                            out += part.at("text").get<std::string>();
+                        }
+                    }
+                    return out;
+                };
+
+                std::string reasoning_text;
+                if (exists_and_is_array(item, "content")) {
+                    reasoning_text = collect_reasoning_text(item.at("content"));
+                }
+                if (reasoning_text.empty() && exists_and_is_array(item, "summary")) {
+                    reasoning_text = collect_reasoning_text(item.at("summary"));
+                }
+
+                // Encrypted-only or empty reasoning items (e.g., from cross-provider resume) have no plaintext to inject.
+                if (!reasoning_text.empty()) {
+                    if (merge_prev) {
+                        auto & prev_msg = chatcmpl_messages.back();
+                        if (exists_and_is_string(prev_msg, "reasoning_content") && !prev_msg.at("reasoning_content").get<std::string>().empty()) {
+                            prev_msg["reasoning_content"] = prev_msg.at("reasoning_content").get<std::string>() + "\n" + reasoning_text;
+                        } else {
+                            prev_msg["reasoning_content"] = reasoning_text;
+                        }
+                    } else {
+                        chatcmpl_messages.push_back(json {
+                            {"role", "assistant"},
+                            {"content", json::array()},
+                            {"reasoning_content", reasoning_text},
+                        });
+                    }
                 }
             } else {
                 throw std::invalid_argument("Cannot determine type of 'item'");
@@ -335,7 +357,7 @@ json server_chat_convert_responses_to_chatcmpl(const json & response_body) {
     if (response_body.contains("reasoning")) {
         // Only "effort" is handled so far
         const json & reasoning = response_body.at("reasoning");
-        if (reasoning.contains("effort")) {
+        if (reasoning.is_object() && reasoning.contains("effort") && reasoning.at("effort").is_string()) {
             chatcmpl_body["reasoning_effort"] = reasoning.at("effort");
         }
         chatcmpl_body.erase("reasoning");
