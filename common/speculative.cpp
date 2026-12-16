@@ -3025,6 +3025,7 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
     // shared across all sequences
     common_ngram_mod mod;
+    uint64_t mod_gen = 0;
 
     // enable trace logging if LLAMA_TRACE is set
     const bool verbose;
@@ -3032,6 +3033,12 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     struct seq_info {
         // the last position in the prompt that was added to the ngram container
         size_t i_last = 0;
+
+        // generation of shared mod table when i_last was indexed
+        uint64_t mod_gen = 0;
+
+        // anchor tokens at prompt[i_last .. i_last + n) to verify append-only continuations in O(1)
+        std::vector<llama_token> tail_anchor;
 
         // length of the last drafted n-gram (number of tokens returned by draft)
         size_t n_draft_last = 0;
@@ -3068,29 +3075,53 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         auto & sinfo = sinfos[seq_id];
 
-        sinfo.i_last = 0;
         sinfo.n_draft_last = 0;
 
         const size_t n = mod.get_n();
         if (prompt.size() < n) {
+            sinfo.i_last = 0;
+            sinfo.tail_anchor.clear();
             return;
         }
 
-        for (size_t i = 0; i < prompt.size() - n; ++i) {
+        const size_t end_i = prompt.size() - n;
+        size_t start_i = 0;
+
+        // Incremental fast path: when a turn extends the previous prompt and the shared table
+        // was not reset, index only newly appended tail tokens instead of re-hashing 0..n_ctx.
+        if (sinfo.mod_gen == mod_gen &&
+            sinfo.i_last > 0 &&
+            sinfo.i_last <= end_i &&
+            sinfo.tail_anchor.size() == n &&
+            std::memcmp(prompt.data() + sinfo.i_last, sinfo.tail_anchor.data(), n * sizeof(llama_token)) == 0) {
+            start_i = sinfo.i_last;
+        }
+
+        constexpr size_t max_index_window = 262144;
+        if (end_i > start_i + max_index_window) {
+            start_i = end_i - max_index_window;
+        }
+
+        constexpr double f_thold = 0.25;
+        const size_t max_used = (size_t) (f_thold * (double) mod.size());
+        if (mod.get_used() + (end_i - start_i) > max_used) {
+            const double f = (double) mod.get_used() / (double) mod.size();
+            SPC_WRN("ngram_mod occupancy %.2f would exceed threshold (%.2f) - resetting before indexing recent window\n", f, f_thold);
+            mod.reset();
+            ++mod_gen;
+            start_i = end_i > max_index_window ? (end_i - max_index_window) : 0;
+        }
+
+        for (size_t i = start_i; i < end_i; ++i) {
             mod.add(prompt.data() + i);
         }
 
-        sinfo.i_last = prompt.size() - n;
+        sinfo.i_last = end_i;
+        sinfo.mod_gen = mod_gen;
+        sinfo.tail_anchor.assign(prompt.data() + end_i, prompt.data() + end_i + n);
 
         const double f = (double)mod.get_used() / (double)mod.size();
-        SPC_TRC("ngram_mod occupancy = %zu/%zu (%.2f)\n", mod.get_used(), mod.size(), f);
-
-        constexpr double f_thold = 0.25;
-        if (f > f_thold) {
-            SPC_WRN("ngram_mod occupancy %.2f exceeds threshold (%.2f) - resetting\n", f, f_thold);
-
-            mod.reset();
-        }
+        SPC_TRC("ngram_mod occupancy = %zu/%zu (%.2f), indexed %zu tokens\n", mod.get_used(), mod.size(), f, end_i - start_i);
     }
 
     void draft_one(
@@ -3112,11 +3143,15 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         // add new ngrams in chunks
         if (sinfo.i_last + 32 < cur_len) {
-            for (size_t i = sinfo.i_last; i < cur_len - n; ++i) {
+            const size_t end_i = cur_len - n;
+            const size_t start_i = (sinfo.mod_gen == mod_gen && sinfo.i_last <= end_i) ? sinfo.i_last : (end_i > 262144 ? end_i - 262144 : 0);
+            for (size_t i = start_i; i < end_i; ++i) {
                 mod.add(prompt.data() + i);
             }
 
-            sinfo.i_last = cur_len - n;
+            sinfo.i_last = end_i;
+            sinfo.mod_gen = mod_gen;
+            sinfo.tail_anchor.assign(prompt.data() + end_i, prompt.data() + end_i + n);
         }
 
         const int lim = dparams.n_max > 0 ? std::min<int>(params.n_max, dparams.n_max) : params.n_max;
@@ -3202,8 +3237,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
                     }
 
                     mod.reset();
+                    ++mod_gen;
                     sinfo.n_low = 0;
                     sinfo.i_last = 0;
+                    sinfo.tail_anchor.clear();
                 }
             } else {
                 sinfo.n_low = 0;

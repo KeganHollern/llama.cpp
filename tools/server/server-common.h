@@ -248,6 +248,14 @@ public:
         return tokens;
     }
 
+    void append_text_tokens_from(size_t from_idx, llama_tokens & out) const {
+        for (size_t i = from_idx; i < tokens.size(); ++i) {
+            if (tokens[i] != LLAMA_TOKEN_NULL) {
+                out.push_back(tokens[i]);
+            }
+        }
+    }
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 

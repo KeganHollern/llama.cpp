@@ -318,6 +318,23 @@ struct server_slot {
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
+    size_t spec_prompt_synced = 0;
+
+    const llama_tokens & sync_spec_prompt(bool reset = false) {
+        if (!prompt.tokens.has_media()) {
+            spec_prompt.clear();
+            spec_prompt_synced = 0;
+            return prompt.tokens.get_text_tokens_view();
+        }
+        if (reset || spec_prompt_synced == 0 || spec_prompt_synced > prompt.tokens.size()) {
+            spec_prompt.clear();
+            spec_prompt.reserve(prompt.tokens.size());
+            spec_prompt_synced = 0;
+        }
+        prompt.tokens.append_text_tokens_from(spec_prompt_synced, spec_prompt);
+        spec_prompt_synced = prompt.tokens.size();
+        return spec_prompt;
+    }
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay             = false;
@@ -662,6 +679,8 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_prompt.clear();
+            spec_prompt_synced = 0;
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -4528,8 +4547,7 @@ private:
                 slot.preempt_tokens.clear();
 
                 if (slot.state == SLOT_STATE_GENERATING && slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id,
-                            slot.prompt.tokens.has_media() ? slot.prompt.tokens.get_text_tokens() : slot.prompt.tokens.get_text_tokens_view());
+                    common_speculative_begin(spec.get(), slot.id, slot.sync_spec_prompt(true));
                 }
             }
         });
@@ -4723,13 +4741,10 @@ private:
                             // avoid an O(n_ctx) copy per step when no drafter reads the prompt or when prompt has no media
                             const llama_tokens * spec_prompt_ptr = &slot.spec_prompt;
                             if (common_speculative_need_prompt(spec.get())) {
-                                if (!slot.prompt.tokens.has_media()) {
-                                    spec_prompt_ptr = &slot.prompt.tokens.get_text_tokens_view();
-                                } else {
-                                    slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
-                                }
+                                spec_prompt_ptr = &slot.sync_spec_prompt(false);
                             } else {
                                 slot.spec_prompt.clear();
+                                slot.spec_prompt_synced = 0;
                             }
 
                             const bool spec_reject = slot.use_spec_rejection();
@@ -5917,8 +5932,7 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id,
-                            slot.prompt.tokens.has_media() ? slot.prompt.tokens.get_text_tokens() : slot.prompt.tokens.get_text_tokens_view());
+                    common_speculative_begin(spec.get(), slot.id, slot.sync_spec_prompt(true));
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;

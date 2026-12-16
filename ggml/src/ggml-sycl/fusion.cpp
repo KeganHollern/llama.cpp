@@ -320,7 +320,12 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         if (ggml_get_unary_op(silu) != unary_ops.begin()[0]) {
             return false;
         }
-        if (ssm_conv->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32) {
+        const bool type_ok = ssm_conv->type == GGML_TYPE_F32
+#ifdef GGML_SYCL_HAS_BF16
+            || ssm_conv->type == GGML_TYPE_BF16
+#endif
+            ;
+        if (!type_ok || silu->type != ssm_conv->type) {
             return false;
         }
         // the fused kernel writes the SiLU output with dense strides, so it must be contiguous
@@ -389,7 +394,12 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         if (ggml_get_unary_op(silu) != unary_ops.begin()[0]) {
             return false;
         }
-        if (ssm_conv->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32) {
+        const bool type_ok = ssm_conv->type == GGML_TYPE_F32
+#ifdef GGML_SYCL_HAS_BF16
+            || ssm_conv->type == GGML_TYPE_BF16
+#endif
+            ;
+        if (!type_ok || add->type != ssm_conv->type || silu->type != ssm_conv->type) {
             return false;
         }
         // the fused kernel writes the SiLU output with dense strides, so it must be contiguous
