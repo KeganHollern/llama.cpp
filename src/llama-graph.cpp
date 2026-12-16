@@ -1348,7 +1348,12 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_attn->self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    // Skip unused attention mask checks when all attention layers supply their own mask (e.g. qwen4exp QSA)
+    const bool mask_allocated = (inp_attn->self_attn_mask.raw && inp_attn->self_attn_mask.raw->buffer != nullptr) ||
+                                (inp_attn->self_attn_mask.rows && inp_attn->self_attn_mask.rows->buffer != nullptr);
+    if (mask_allocated) {
+        res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
+    }
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 

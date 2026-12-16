@@ -132,4 +132,12 @@ bool ggml_sycl_mul_mat_vec_q_id_reorder_esimd(
     int ncols, int nrows, int n_experts_used, size_t expert_weight_stride, size_t dst_row_stride,
     size_t src1_row_stride, dpct::queue_ptr stream);
 
+// ESIMD 512-byte burst P2P AllReduce kernels for dual-GPU TP=2 decode & verify tensors.
+bool ggml_sycl_p2p_allreduce_f32_unidir_esimd(
+    float * out0, float * out1, size_t nelem, dpct::queue_ptr q0, sycl::event & e_done);
+
+bool ggml_sycl_p2p_allreduce_f32_dualpush_esimd(
+    float * out0, float * out1, float * scratch0, float * scratch1, size_t nelem,
+    dpct::queue_ptr q0, dpct::queue_ptr q1);
+
 #endif // GGML_SYCL_DMMV_HPP

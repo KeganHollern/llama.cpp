@@ -14527,8 +14527,23 @@ struct ggml_backend_sycl_comm_context {
     // Direct GPU-to-GPU P2P support (same SYCL context + bidirectional peer access).
     bool    p2p_enabled   = false;
     int64_t p2p_max_nelem = 65536;
+    int     p2p_mode      = 2; // 0=legacy float4, 1=ESIMD 512B unidir, 2=hybrid (unidir<=8192, dual-push>8192)
+    float * p2p_scratch[2][2] = { { nullptr, nullptr }, { nullptr, nullptr } }; // [slot][dev] ping-pong scratch
+    size_t  p2p_scratch_nelem = 0;
+    int     p2p_slot      = 0;
     bool    async_host    = true;
     int     last_path     = 0; // 0=none, 1=p2p, 2=host
+
+    void free_p2p() {
+        for (int i = 0; i < 2; ++i) {
+            const sycl::context sctx = ((ggml_backend_sycl_context *) backends[i]->context)->stream()->get_context();
+            for (int s = 0; s < 2; ++s) {
+                if (p2p_scratch[s][i]) { sycl::free(p2p_scratch[s][i], sctx); p2p_scratch[s][i] = nullptr; }
+            }
+        }
+        p2p_scratch_nelem = 0;
+        p2p_slot = 0;
+    }
 
     // SYCL_ENABLE_DEFAULT_CONTEXTS=1 (or default on Linux oneAPI) sets comm_exchange_fast
     using exchange_fn_t = void (*)(ggml_backend_sycl_comm_context * comm, queue_ptr q0, queue_ptr q1,
@@ -14655,6 +14670,7 @@ void * ggml_backend_sycl_comm_init(ggml_backend_t * backends, size_t n_backends)
 
     ctx->async_host    = ggml_sycl_get_env("GGML_SYCL_COMM_ASYNC_HOST", 1) != 0;
     ctx->p2p_max_nelem = std::max(0, ggml_sycl_get_env("GGML_SYCL_COMM_P2P_MAX_NELEM", 65536));
+    ctx->p2p_mode      = ggml_sycl_get_env("GGML_SYCL_COMM_P2P_MODE", 2);
     const bool want_p2p = ggml_sycl_get_env("GGML_SYCL_COMM_P2P", 1) != 0;
 
 #if defined(_WIN32) || defined(_WIN64) // Not supported on Windows
@@ -14705,6 +14721,7 @@ void ggml_backend_sycl_comm_free(void * comm_ctx_v) {
         try {
             sctx0->stream()->wait();
             sctx1->stream()->wait();
+            comm_ctx->free_p2p();
             comm_ctx->free_host();
         } catch (...) { /* best effort during shutdown */ }
     }
@@ -14797,7 +14814,39 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
             q1->wait();
             comm_ctx->prev_h2d_valid[0] = false;
             comm_ctx->prev_h2d_valid[1] = false;
-        } else {
+            comm_ctx->p2p_slot = 0;
+        }
+
+        // Hybrid ESIMD 512B dual-push ping-pong for larger F32 tensors (> 8192 elems = > 32 KiB):
+        // full-duplex posted PCIe writes eliminate non-posted PCIe read RTT stalls.
+        if (!from_host && comm_ctx->p2p_mode >= 2 && g_ggml_sycl_enable_esimd &&
+            tensors[0]->type == GGML_TYPE_F32 && nelem > 8192 && (nelem % 128 == 0)) {
+            float * out0 = (float *) tensors[0]->data;
+            float * out1 = (float *) tensors[1]->data;
+            if (((uintptr_t) out0 & 63) == 0 && ((uintptr_t) out1 & 63) == 0) {
+                if (comm_ctx->p2p_scratch_nelem < (size_t) nelem) {
+                    q0->wait();
+                    q1->wait();
+                    comm_ctx->free_p2p();
+                    const size_t alloc_n = std::max<size_t>((size_t) nelem, (size_t) comm_ctx->p2p_max_nelem);
+                    for (int s = 0; s < 2; ++s) {
+                        comm_ctx->p2p_scratch[s][0] = sycl::malloc_device<float>(alloc_n, q0->get_device(), q0->get_context());
+                        comm_ctx->p2p_scratch[s][1] = sycl::malloc_device<float>(alloc_n, q1->get_device(), q1->get_context());
+                    }
+                    comm_ctx->p2p_scratch_nelem = alloc_n;
+                }
+                const int sl = comm_ctx->p2p_slot;
+                if (ggml_sycl_p2p_allreduce_f32_dualpush_esimd(
+                        out0, out1, comm_ctx->p2p_scratch[sl][0], comm_ctx->p2p_scratch[sl][1],
+                        (size_t) nelem, q0, q1)) {
+                    comm_ctx->p2p_slot = sl ^ 1;
+                    comm_ctx->last_path = 1;
+                    return true;
+                }
+            }
+        }
+
+        if (!from_host) {
             sycl::event e1_ready = q1->ext_oneapi_submit_barrier();
             q0->ext_oneapi_submit_barrier({e1_ready});
         }
@@ -14809,7 +14858,10 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
             const bool aligned4 = (nelem % 4 == 0) &&
                                   (((uintptr_t) out0 & 15) == 0) &&
                                   (((uintptr_t) out1 & 15) == 0);
-            if (aligned4) {
+            if (comm_ctx->p2p_mode >= 1 && g_ggml_sycl_enable_esimd &&
+                ggml_sycl_p2p_allreduce_f32_unidir_esimd(out0, out1, (size_t) nelem, q0, e_done)) {
+                // handled by 512-byte ESIMD burst kernel
+            } else if (aligned4) {
                 const size_t nvec = (size_t) (nelem / 4);
                 constexpr size_t WG = 256;
                 const size_t nwg = std::min<size_t>((nvec + WG - 1) / WG, 32);

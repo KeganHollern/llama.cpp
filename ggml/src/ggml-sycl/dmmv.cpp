@@ -4008,3 +4008,92 @@ void ggml_sycl_op_q8_0_mm_gdn_beta_alpha_fused(
         q8_0_mm_gdn_beta_alpha_sycl<false>(w_data, x_data, dt_data, ssm_a_data, gate_out, beta_out, K, H, T, alpha_row_off, beta_row_off, stream);
     }
 }
+
+bool ggml_sycl_p2p_allreduce_f32_unidir_esimd(
+        float * out0, float * out1, size_t nelem, dpct::queue_ptr q0, sycl::event & e_done) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    if (nelem == 0 || (nelem % 128) != 0 || (((uintptr_t) out0 & 63) != 0) || (((uintptr_t) out1 & 63) != 0)) {
+        return false;
+    }
+    const size_t nblk = nelem / 128;
+    const size_t wg   = std::min<size_t>(nblk, 16);
+    const size_t nwg  = (nblk + wg - 1) / wg;
+    e_done = q0->parallel_for(
+        sycl::nd_range<1>(nwg * wg, wg),
+        [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+            using namespace sycl::ext::intel::esimd;
+            const size_t idx = it.get_global_id(0);
+            if (idx >= nblk) {
+                return;
+            }
+            const size_t off = idx * 128;
+            simd<float, 128> s = block_load<float, 128>(out0 + off) + block_load<float, 128>(out1 + off);
+            block_store<float, 128>(out0 + off, s);
+            block_store<float, 128>(out1 + off, s);
+        });
+    return true;
+#else
+    GGML_UNUSED_VARS(out0, out1, nelem, q0, e_done);
+    return false;
+#endif
+}
+
+bool ggml_sycl_p2p_allreduce_f32_dualpush_esimd(
+        float * out0, float * out1, float * scratch0, float * scratch1, size_t nelem,
+        dpct::queue_ptr q0, dpct::queue_ptr q1) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    if (nelem == 0 || (nelem % 128) != 0 ||
+        (((uintptr_t) out0 & 63) != 0) || (((uintptr_t) out1 & 63) != 0) ||
+        (((uintptr_t) scratch0 & 63) != 0) || (((uintptr_t) scratch1 & 63) != 0)) {
+        return false;
+    }
+    const size_t nblk = nelem / 128;
+    const size_t wg   = std::min<size_t>(nblk, 16);
+    const size_t nwg  = (nblk + wg - 1) / wg;
+    const sycl::nd_range<1> ndr(nwg * wg, wg);
+
+    // Full-duplex posted PCIe writes (zero non-posted PCIe reads): q0 pushes out0->scratch1, q1 pushes out1->scratch0
+    sycl::event e0_push = q0->parallel_for(ndr, [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+        using namespace sycl::ext::intel::esimd;
+        const size_t idx = it.get_global_id(0);
+        if (idx >= nblk) {
+            return;
+        }
+        const size_t off = idx * 128;
+        block_store<float, 128>(scratch1 + off, block_load<float, 128>(out0 + off));
+    });
+    sycl::event e1_push = q1->parallel_for(ndr, [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+        using namespace sycl::ext::intel::esimd;
+        const size_t idx = it.get_global_id(0);
+        if (idx >= nblk) {
+            return;
+        }
+        const size_t off = idx * 128;
+        block_store<float, 128>(scratch0 + off, block_load<float, 128>(out1 + off));
+    });
+    q0->ext_oneapi_submit_barrier({e1_push});
+    q1->ext_oneapi_submit_barrier({e0_push});
+    q0->parallel_for(ndr, [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+        using namespace sycl::ext::intel::esimd;
+        const size_t idx = it.get_global_id(0);
+        if (idx >= nblk) {
+            return;
+        }
+        const size_t off = idx * 128;
+        block_store<float, 128>(out0 + off, block_load<float, 128>(out0 + off) + block_load<float, 128>(scratch0 + off));
+    });
+    q1->parallel_for(ndr, [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+        using namespace sycl::ext::intel::esimd;
+        const size_t idx = it.get_global_id(0);
+        if (idx >= nblk) {
+            return;
+        }
+        const size_t off = idx * 128;
+        block_store<float, 128>(out1 + off, block_load<float, 128>(out1 + off) + block_load<float, 128>(scratch1 + off));
+    });
+    return true;
+#else
+    GGML_UNUSED_VARS(out0, out1, scratch0, scratch1, nelem, q0, q1);
+    return false;
+#endif
+}

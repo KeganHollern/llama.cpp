@@ -369,8 +369,11 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 namespace {
 
 // The last padded pool is always unused.
+// Widen padding from 64 to 256 pools (1024 tokens at kpool=4) once >= 512 pools,
+// matching llama_kv_cache::get_n_kv() so decode steps do not trigger graph reallocations every 256 tokens.
 uint32_t kpool_pad(uint32_t n_pool) {
-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+    const uint32_t pad = n_pool >= 512u ? 256u : 64u;
+    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, pad));
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -503,7 +506,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         auto st = kpool_build_sizes();
         const auto * idx = mem->get_mem_idx();
         const uint64_t n_pool_max = uint64_t(idx->get_size() / mem->get_kpool()) * idx->get_n_stream();
-        GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
+        GGML_ASSERT(n_pool_max <= UINT32_MAX - 256);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
         st.n_new   = st.n_pool_real;

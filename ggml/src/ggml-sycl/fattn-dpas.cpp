@@ -263,7 +263,7 @@ struct fa_dpas_params {
 // One work-group = one KV head x nq query tokens x one slice of the keys: S = Q K^T by s8 x s4 / s8 x s8 DPAS on the
 // raw K blocks, online softmax, O^T += V^T P^T by f16 DPAS. ST: stage K/V tiles in SLM (1: 16-byte, 2: dword loads).
 // LG: 256-register file (no spills at 32 rows, same occupancy). Q8: K/V are q8_0, else q4_0.
-template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8>
+template <int D, int NR16, int KG, int TC, int ST, bool LG, bool Q8, bool PIPE = false>
 static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
     constexpr int RMAX  = 16 * NR16;
     constexpr int RTMAX = RMAX / 8;                         // 8-row tiles in Q.K
@@ -283,6 +283,10 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
     static_assert(D % QK4_0 == 0 && D % DPS == 0 && NPV <= FA_DPAS_NSG && QK4_0 % DPS == 0, "unsupported head size");
     static_assert(ST != 1 || RW % 4 == 0, "16-byte staging needs rows of 16-byte multiples");
     static_assert(ST != 3 || RW % 2 == 0, "8-byte staging needs rows of 8-byte multiples");
+    static_assert(!PIPE || ST == 3, "PIPE register prefetch is specialized for ST == 3 (8-byte staging)");
+    constexpr int PIPE_RV  = (ST == 3) ? (RW / 2) : 1;
+    constexpr int PIPE_NV  = TK * PIPE_RV;
+    constexpr int PPER     = PIPE ? ((PIPE_NV + FA_DPAS_WG - 1) / FA_DPAS_WG) : 1;
 
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<fa_dpas_short8, 1> sQ8(sycl::range<1>(RTMAX * NB * 16), cgh); // Q s8 [tile][block][lane]
@@ -489,6 +493,34 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     }
                 };
 
+                sycl::uint2 pr[PPER];
+                auto stage_load = [&](const char * base, int64_t nb, int t0) {
+#pragma unroll
+                    for (int i = 0; i < PPER; ++i) {
+                        const int e = tid + i * FA_DPAS_WG;
+                        if (e < PIPE_NV) {
+                            const int key = e / PIPE_RV;
+                            const int q   = e - key * PIPE_RV;
+                            const int j   = kv_row(t0 + key);
+                            pr[i] = ((const sycl::uint2 *) (base + (int64_t) j * nb))[q];
+                        }
+                    }
+                };
+                auto stage_commit = [&]() {
+#pragma unroll
+                    for (int i = 0; i < PPER; ++i) {
+                        const int e = tid + i * FA_DPAS_WG;
+                        if (e < PIPE_NV) {
+                            const int key = e / PIPE_RV;
+                            const int q   = e - key * PIPE_RV;
+                            const int o   = key * SW + 2 * q;
+                            sKV[o + 0] = pr[i][0];
+                            sKV[o + 1] = pr[i][1];
+                        }
+                    }
+                };
+
+                int staged_t0 = -1;
                 for (int t0 = k_begin; t0 < k_end; t0 += TK) {
                     // Fast kv_rows empty-tile skip (e.g. #33007 padded QSA row lists) before scanning nc x nk mask.
                     if (rows && p.mask_skip && !p.kv_cnt) {
@@ -516,11 +548,19 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                             continue;
                         }
                     }
-                    if constexpr (ST) {
+                    if constexpr (PIPE) {
+                        if (staged_t0 != t0) {
+                            stage(Kh, p.nb11, t0);
+                            it.barrier(sycl::access::fence_space::local_space);
+                        }
+                        stage_load(Vh, p.nb21, t0);
+                    } else if constexpr (ST) {
                         stage(Kh, p.nb11, t0);
                         it.barrier(sycl::access::fence_space::local_space);
+                        prefetch_rows(Vh, p.nb21, t0);
+                    } else {
+                        prefetch_rows(Vh, p.nb21, t0);
                     }
-                    prefetch_rows(Vh, p.nb21, t0);
 
                     // S = Q K^T, job = (key group, TC row tiles)
                     const int nch = (RT + TC - 1) / TC;
@@ -530,7 +570,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         const int  j  = t0 + kg * 16 + lane;
                         const int     jr = rows ? (j < k_end ? rows[j] : -1) : (j < k_end ? j : -1);
                         const bool    jv = jr >= 0;
-                        const uint8_t qm = (qmask && jv) ? qmask[j] : 0xFFu;
+                        const uint32_t qm = (qmask && jv) ? (uint32_t) qmask[j] : 0xFFFFFFFFu;
                         const char *     kb = Kh + (int64_t) (jv ? jr : (rows ? 0 : k_begin)) * p.nb11;
                         const int        kp = (ST || !ODD) ? 0 : (int) (((uintptr_t) kb >> 1) & 1); // row starts 2 bytes into a dword
                         const uint32_t * kr = (const uint32_t *) (kb - 2 * kp);
@@ -576,7 +616,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                                     const int r = t * 8 + m;
                                     const int c = c0 + r / G;
                                     if (r < R) {
-                                        const bool  ok = jv && c < p.ne01 && (((qm >> (r / G)) & 1u) != 0u);
+                                        const bool  ok = jv && c < p.ne01 && (!qmask || (((qm >> (r / G)) & 1u) != 0u));
                                         const int   mj = p.mask_indirect ? jr : j;
                                         const float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + mj]) : 0.0f;
                                         sS[r * TK + kg * 16 + lane] = ok ? s[tt][m] + mv : -INFINITY;
@@ -586,7 +626,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         }
                     }
                     it.barrier(sycl::access::fence_space::local_space);
-                    if constexpr (ST) {
+                    if constexpr (PIPE) {
+                        stage_commit(); // commits prefetched V tile; softmax does not use sKV
+                    } else if constexpr (ST) {
                         stage(Vh, p.nb21, t0); // the softmax does not use sKV
                     }
 
@@ -620,7 +662,13 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                     }
                     it.barrier(sycl::access::fence_space::local_space);
 
-                    prefetch_rows(Kh, p.nb11, t0 + TK);
+                    if constexpr (PIPE) {
+                        if (t0 + TK < k_end) {
+                            stage_load(Kh, p.nb11, t0 + TK);
+                        }
+                    } else {
+                        prefetch_rows(Kh, p.nb11, t0 + TK);
+                    }
 
                     // O^T = diag(alpha) O^T + V^T P^T. A = V^T (8 dims x 16 keys, lane = key), B = P^T (16 keys x 16 rows)
 #pragma unroll
@@ -671,6 +719,13 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         }
                     }
                     it.barrier(sycl::access::fence_space::local_space);
+                    if constexpr (PIPE) {
+                        if (t0 + TK < k_end) {
+                            stage_commit();
+                            it.barrier(sycl::access::fence_space::local_space);
+                            staged_t0 = t0 + TK;
+                        }
+                    }
                 }
 
 #pragma unroll
@@ -707,7 +762,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
     });
 }
 
-template <int D, int NR16, int KG, int TC, int ST, bool Q8>
+template <int D, int NR16, int KG, int TC, int ST, bool Q8, bool PIPE = false>
 static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
                             const ggml_sycl_fa_dpas_sparse_args * sp = nullptr) {
     constexpr int TK = 16 * KG;
@@ -789,11 +844,11 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
     p.meta  = meta.get();
 
     dpct::queue_ptr stream = ctx.stream();
-    // the large register file pays off for 32-row launches from about 4K keys
-    if (NR16 == 2 && (ne11 >= 4096 || ne01 >= 32)) {
-        fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8>(p, nkvh, ne03, stream);
+    // the large register file pays off for 32-row launches from about 4K keys, and for PIPE register prefetching
+    if (PIPE || (NR16 == 2 && (ne11 >= 4096 || ne01 >= 32))) {
+        fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8, PIPE>(p, nkvh, ne03, stream);
     } else {
-        fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8>(p, nkvh, ne03, stream);
+        fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8, false>(p, nkvh, ne03, stream);
     }
 
     if (nsplit > 1) {
@@ -859,11 +914,20 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
         aligned8 = aligned8 && t->nb[1] % 8 == 0 && t->nb[2] % 8 == 0 && t->nb[3] % 8 == 0 && (uintptr_t) t->data % 8 == 0;
         aligned4 = aligned4 && t->nb[1] % 4 == 0 && t->nb[2] % 4 == 0 && t->nb[3] % 4 == 0 && (uintptr_t) t->data % 4 == 0;
     }
+    static const int fa_pipe = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_PIPE", 1);
     if (Q8 && D == 128 && aligned8) {
-        if (rows16) {
-            fattn_dpas_case<128, 1, 8, 1, 3, Q8>(ctx, dst, sp);
+        if (fa_pipe) {
+            if (rows16) {
+                fattn_dpas_case<128, 1, 8, 1, 3, Q8, true>(ctx, dst, sp);
+            } else {
+                fattn_dpas_case<128, 2, 4, 1, 3, Q8, true>(ctx, dst, sp);
+            }
         } else {
-            fattn_dpas_case<128, 2, 4, 1, 3, Q8>(ctx, dst, sp);
+            if (rows16) {
+                fattn_dpas_case<128, 1, 8, 1, 3, Q8, false>(ctx, dst, sp);
+            } else {
+                fattn_dpas_case<128, 2, 4, 1, 3, Q8, false>(ctx, dst, sp);
+            }
         }
         return;
     }

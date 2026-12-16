@@ -1410,7 +1410,11 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     const auto & cells = v_cells[0];
 
-    const uint32_t n_pad_cur = 256;
+    static const uint32_t env_pad = []() {
+        const char * e = std::getenv("LLAMA_KV_PAD");
+        const int v = e ? std::atoi(e) : 0;
+        return v >= 64 ? (uint32_t) v : 0u;
+    }();
 
     uint32_t n_max = 0;
 
@@ -1426,8 +1430,9 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
         n_max = std::max(n_max, std::min(n, cells.used_max_p1()));
     }
 
-    // pad like n_kv so that the graph can be reused
+    // pad like get_n_kv() so that the graph can be reused without reallocating every 256 tokens
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
+    const uint32_t n_pad_cur = env_pad ? env_pad : (n_max >= 2048 ? 1024u : 256u);
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
 
