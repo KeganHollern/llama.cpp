@@ -1918,11 +1918,46 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 const char * e = std::getenv("LLAMA_DFLASH2_LOW_P6");
                 return e ? (float) std::atof(e) : 0.25f;
             }();
-            const bool use_low_p = (n_drafting == 1 && n_block_tokens >= 7 &&
+            // Single-user calibrated expected-throughput dynamic draft length (bs=16):
+            // walks the full draft lattice once and truncates to the discrete gf_cache-hot shape L
+            // maximizing E[tokens(L)] / (C0 + C1 * (L + 1)). Set LLAMA_DFLASH2_DYN=0 for legacy LOW_P4/LOW_P6.
+            static const int dyn_mode = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DYN");
+                return e ? std::atoi(e) : 1;
+            }();
+            static const float dyn_alpha = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DYN_ALPHA");
+                return e ? (float) std::atof(e) : 1.0f;
+            }();
+            static const float dyn_gamma = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DYN_GAMMA");
+                return e ? (float) std::atof(e) : 0.92f;
+            }();
+            static const float dyn_temp_gamma = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DYN_TEMP_GAMMA");
+                return e ? (float) std::atof(e) : 0.95f;
+            }();
+            static const float dyn_c0 = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DYN_C0");
+                return e ? (float) std::atof(e) : 11.9f;
+            }();
+            static const float dyn_c1 = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DYN_C1");
+                return e ? (float) std::atof(e) : 0.68f;
+            }();
+            // Discrete verify draft lengths L (default 4 hot shapes: 3, 5, 7, 13 => T = 4, 6, 8, 14)
+            static const uint32_t dyn_mask = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DYN_MASK");
+                return e ? (uint32_t) std::strtoul(e, nullptr, 0) : ((1u<<3)|(1u<<5)|(1u<<7)|(1u<<13));
+            }();
+            const bool use_dyn = (dyn_mode >= 1 && n_drafting == 1 && n_block_tokens >= 5 && !sample);
+            const bool use_low_p = (!use_dyn && n_drafting == 1 && n_block_tokens >= 7 &&
                                     ((low_cum_p > 0.0f && low_p_step >= 2 && params.n_min <= low_p_step - 1) ||
                                      (low_p4 > 0.0f && params.n_min <= 3) ||
                                      (low_p6 > 0.0f && params.n_min <= 5)));
             float cum_p = 1.0f;
+            float dyn_step_p[32];
+            int32_t dyn_n_cand = 0;
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -1933,7 +1968,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
                 float step_p = 1.0f;
-                if (params.p_min > 0.0f || sample || use_low_p) {
+                if (params.p_min > 0.0f || sample || use_low_p || use_dyn) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1948,6 +1983,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] /= sum;
                     }
+                }
+                if (use_dyn && dyn_n_cand < 32) {
+                    dyn_step_p[dyn_n_cand++] = step_p;
                 }
                 if (use_low_p) {
                     cum_p *= step_p;
@@ -1986,6 +2024,32 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+            }
+
+            if (use_dyn && dyn_n_cand > 0) {
+                const float gamma_eff = dyn_gamma * (dp.temp > 0.0f ? dyn_temp_gamma : 1.0f);
+                const int32_t min_L = std::max<int32_t>(1, params.n_min);
+                float dyn_cum = 1.0f;
+                float exp_tok = 1.0f;
+                float best_rate = -1.0f;
+                int32_t best_L = dyn_n_cand;
+                for (int32_t L = 1; L <= dyn_n_cand; ++L) {
+                    const float p_raw = std::clamp(dyn_step_p[L - 1], 0.0f, 1.0f);
+                    const float p_cal = (dyn_alpha == 1.0f ? p_raw : std::pow(p_raw, dyn_alpha)) * gamma_eff;
+                    dyn_cum *= p_cal;
+                    exp_tok += dyn_cum;
+                    const bool shape_ok = (L == dyn_n_cand) || (L < 32 && ((dyn_mask >> L) & 1u) != 0u);
+                    if (L >= min_L && shape_ok) {
+                        const float rate = exp_tok / (dyn_c0 + dyn_c1 * (float) (L + 1));
+                        if (rate > best_rate) {
+                            best_rate = rate;
+                            best_L = L;
+                        }
+                    }
+                }
+                if (best_L < (int32_t) result.size()) {
+                    result.resize(best_L);
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {

@@ -1330,7 +1330,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
         const uint32_t used = cells.used_max_p1();
-        const uint32_t n_pad = env_pad ? env_pad : (used >= 2048 ? 1024u : 256u);
+        const uint32_t n_pad = env_pad ? env_pad : (cells.size() >= 4096 ? 1024u : 256u);
 
         result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(used, n_pad))), result);
     }
@@ -1432,7 +1432,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 
     // pad like get_n_kv() so that the graph can be reused without reallocating every 256 tokens
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
-    const uint32_t n_pad_cur = env_pad ? env_pad : (n_max >= 2048 ? 1024u : 256u);
+    const uint32_t n_pad_cur = env_pad ? env_pad : (get_size() >= 4096 ? 1024u : 256u);
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
 }
 
