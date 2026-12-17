@@ -357,6 +357,7 @@ public:
     int64_t       ple_kern = 0;       // PLE conv kernel size
     int64_t       ple_dil  = 0;       // PLE conv dilation
     int64_t       n_pend   = 0;       // pending slots per seq
+    int64_t       n_upd    = 1;       // gdn updates per token
     ggml_tensor * rep_n    = nullptr; // I32 [65, n_seqs]: [n_r, rep_idx[0..31], tree_parent[0..31]]
     ggml_tensor * rep_cols = nullptr; // I32 [n_conv_r + n_conv_p, n_seqs]
 

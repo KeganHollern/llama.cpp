@@ -607,12 +607,12 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
         GGML_ASSERT(n_rep <= n_pend);
 
         int32_t * nr = reps + s * 65;
-        nr[0] = (int32_t) n_rep;
+        nr[0] = (int32_t) (n_rep * n_upd);
         for (int32_t rt = 0; rt < 32; ++rt) {
-            nr[1 + rt] = (rt < n_rep) ? mctx->get_rs_rep_idx((int) s, rt) : rt;
+            nr[1 + rt] = (n_upd == 1 && rt < n_rep) ? mctx->get_rs_rep_idx((int) s, rt) : rt;
         }
         for (int32_t t = 0; t < 32; ++t) {
-            nr[33 + t] = (ubatch->has_tree && t < (int32_t) ubatch->n_seq_tokens && t < 16)
+            nr[33 + t] = (ubatch->has_tree && n_upd == 1 && t < (int32_t) ubatch->n_seq_tokens && t < 16)
                 ? ubatch->tree_parent[t]
                 : (t - 1);
         }
@@ -4355,6 +4355,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->ple_kern = hparams.ple_conv_kernel;
         inp->ple_dil  = hparams.ple_ngram_size;
         inp->n_pend   = cparams.n_rs_seq + 1;
+        inp->n_upd    = std::max<int64_t>(1, hparams.ssm_householder_count);
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_conv_r + n_conv_p, n_seqs);
         ggml_set_input(inp->rep_cols);
