@@ -454,6 +454,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         (ud->model->arch == LLM_ARCH_DFLASH && hparams.dsv4_hc_mult > 0);
     const bool is_glm5_next = ud->model->arch == LLM_ARCH_GLM5_NEXT;
     const bool is_inkling2  = ud->model->arch == LLM_ARCH_INKLING2 || ud->model->arch == LLM_ARCH_INKLING2_LOOP;
+    const bool is_nemochonk = ud->model->arch == LLM_ARCH_NEMOCHONK;
 
     // a per-output-channel scale indexes the weight's ne[1], so it splits on ne[0] to match
     if (tensor_name.size() >= 6 && tensor_name.compare(tensor_name.size() - 6, 6, ".scale") == 0) {
@@ -664,7 +665,49 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
             }
         }
-        if (is_dsv4 || is_glm5_next) {
+        if (is_nemochonk) {
+            uint32_t il_nc = 0;
+            bool has_il_nc = false;
+            if (tensor_name.rfind("blk.", 0) == 0) {
+                const size_t dot = tensor_name.find('.', 4);
+                if (dot != std::string::npos) {
+                    il_nc = std::stoull(tensor_name.substr(4, dot - 4));
+                    has_il_nc = true;
+                }
+            } else if (tensor_name.rfind("cache_", 0) == 0) {
+                const size_t pos = tensor_name.find("_l", 6);
+                if (pos != std::string::npos) {
+                    il_nc = std::stoull(tensor_name.substr(pos + 2));
+                    has_il_nc = true;
+                }
+            }
+            if (has_il_nc && hparams.is_recr(il_nc)) {
+                // GDP layers stay mirrored for baseline; Round 1 upgrades them to head-split TP.
+                if (std::regex_match(tensor_name, pattern_q_weight) ||
+                        std::regex_match(tensor_name, pattern_kv_weight) ||
+                        std::regex_match(tensor_name, pattern_attn_out_weight) ||
+                        std::regex_match(tensor_name, pattern_attn_gate_weight) ||
+                        std::regex_match(tensor_name, pattern_ssm_dt) ||
+                        std::regex_match(tensor_name, pattern_ssm_a) ||
+                        std::regex_match(tensor_name, pattern_ssm_alpha) ||
+                        std::regex_match(tensor_name, pattern_ssm_beta) ||
+                        std::regex_match(tensor_name, pattern_ssm_conv1d) ||
+                        std::regex_match(tensor_name, pattern_r_cache) ||
+                        std::regex_match(tensor_name, pattern_s_cache) ||
+                        std::regex_match(tensor_name, pattern_spk_cache) ||
+                        std::regex_match(tensor_name, pattern_spv_cache) ||
+                        std::regex_match(tensor_name, pattern_spgb_cache)) {
+                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                }
+            } else if (has_il_nc) {
+                // MQA layers have n_kv_heads = 1 so K/V projections and KV cache stay mirrored.
+                if (std::regex_match(tensor_name, pattern_kv_weight) ||
+                        std::regex_match(tensor_name, pattern_kv_cache)) {
+                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+                }
+            }
+        }
+        if (is_dsv4 || is_glm5_next || is_nemochonk) {
             if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
                     std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
@@ -972,6 +1015,20 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
                 return {granularity_head * hparams.n_embd_head_v_mla()};
+            }
+        } else if (is_nemochonk) {
+            if (!hparams.is_recr(il)) {
+                // MQA layers replicate the single KV head, so Q and attn_output split per query head.
+                const int64_t head_dim = hparams.n_embd_head_k(il);
+                int64_t blck_size_perf = blck_size;
+                while (blck_size_perf < 128 && (int64_t)(blck_size_perf*ud->n_devices) < (int64_t)hparams.n_head(il)*head_dim) {
+                    blck_size_perf *= 2;
+                }
+                const int64_t granularity_q = std::lcm(head_dim, blck_size_perf);
+                if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_attn_out_weight)) {
+                    GGML_ASSERT(segments.size() == 1);
+                    return {granularity_q};
+                }
             }
         } else if (!is_inkling2 && hparams.is_recr(il)) {
             // linear attention
