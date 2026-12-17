@@ -489,6 +489,44 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
         }
     }
 
+    last_tree_n = 0;
+
+    return true;
+}
+
+bool llama_kv_cache::seq_accept_tree_path(
+        llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_keep, llama_pos pos0) {
+    GGML_UNUSED(pos0);
+    if (other) {
+        return true;
+    }
+    if (last_tree_n == 0 || seq_id != last_tree_seq || n_keep < 0 || n_keep > (int32_t) last_tree_n || path_nodes == nullptr) {
+        return false;
+    }
+    uint32_t keep_mask = 0;
+    for (int32_t k = 0; k < n_keep; ++k) {
+        if (path_nodes[k] < 0 || path_nodes[k] >= (int32_t) last_tree_n) {
+            return false;
+        }
+        keep_mask |= (1u << path_nodes[k]);
+    }
+    auto & cells = v_cells[seq_to_stream[seq_id]];
+    auto & head  = v_heads[seq_to_stream[seq_id]];
+    uint32_t new_head = cells.size();
+    for (uint32_t ii = 0; ii < last_tree_n; ++ii) {
+        if ((keep_mask & (1u << ii)) == 0) {
+            const uint32_t idx = last_tree_cells[ii];
+            if (!cells.is_empty(idx) && cells.seq_has(idx, seq_id)) {
+                if (cells.seq_rm(idx, seq_id) && idx < new_head) {
+                    new_head = idx;
+                }
+            }
+        }
+    }
+    if (new_head != cells.size() && new_head < head) {
+        head = new_head;
+    }
+    last_tree_n = 0;
     return true;
 }
 
@@ -1233,6 +1271,17 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
         }
     }
+
+            // record tree cells if this ubatch is a single-sequence tree decode
+            if (ubatch.has_tree && ubatch.n_tokens <= 16 && sinfo.n_stream() == 1) {
+                last_tree_seq = ubatch.seq_id[0][0];
+                last_tree_n   = ubatch.n_tokens;
+                for (uint32_t tii = 0; tii < ubatch.n_tokens; ++tii) {
+                    last_tree_cells[tii] = sinfo.idxs[0][tii];
+                }
+            } else {
+                last_tree_n = 0;
+            }
 
     // move the head at the end of the slot
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {

@@ -185,6 +185,8 @@ void llama_memory_recurrent::clear(bool data) {
         cells[i].rs_max = 0;
         cells[i].rs_pend = 0;
         cells[i].rs_rep = 0;
+        cells[i].rs_pend_mapped = false;
+        cells[i].rs_rep_mapped = false;
     }
 
     head = 0;
@@ -249,6 +251,7 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     if (rs_replay) {
                         // the next ubatch replays only the kept pending tokens
                         cell.rs_pend -= rollback;
+                        cell.rs_pend_mapped = false;
                         cell.rs_max = 0;
                     } else {
                         set_rs_idx(seq_id, (uint32_t) rollback);
@@ -299,6 +302,36 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
         head = new_head;
     }
 
+    return true;
+}
+
+bool llama_memory_recurrent::seq_accept_tree_path(
+        llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_keep, llama_pos pos0) {
+    if (!rs_replay || seq_id < 0 || seq_id >= (int64_t) size || n_keep <= 0 || n_keep > 16 || path_nodes == nullptr) {
+        return false;
+    }
+    const int32_t tail_id = cells[seq_id].tail;
+    if (tail_id < 0) {
+        return false;
+    }
+    auto & cell = cells[tail_id];
+    if (cell.seq_id.size() > 1) {
+        return false;
+    }
+    if (is_empty()) {
+        cell.pos = pos0 + n_keep - 1;
+        return true;
+    }
+    if (cell.rs_max == 0) {
+        return false;
+    }
+    cell.rs_pend        = (uint32_t) n_keep;
+    cell.rs_pend_mapped = true;
+    for (int32_t i = 0; i < n_keep; ++i) {
+        cell.rs_pend_map[i] = path_nodes[i];
+    }
+    cell.rs_max = 0;
+    cell.pos    = pos0 + n_keep - 1;
     return true;
 }
 
@@ -658,6 +691,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
                 empty_cell.pos = orig_cell.pos;
                 empty_cell.src = orig_cell.src;
                 empty_cell.rs_pend = orig_cell.rs_pend;
+                empty_cell.rs_pend_mapped = orig_cell.rs_pend_mapped;
+                empty_cell.rs_pend_map    = orig_cell.rs_pend_map;
                 orig_cell.seq_id.erase(seq_id);
                 empty_cell.seq_id.insert(seq_id); // will be overwritten
                 GGML_ASSERT(!orig_cell.is_empty()); // has at least one remaining seq_id
@@ -690,6 +725,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             std::swap(dst_cell.src, src_cell.src);
             std::swap(dst_cell.rs_max, src_cell.rs_max);
             std::swap(dst_cell.rs_pend, src_cell.rs_pend);
+            std::swap(dst_cell.rs_pend_mapped, src_cell.rs_pend_mapped);
+            std::swap(dst_cell.rs_pend_map, src_cell.rs_pend_map);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
             // the cell moved out only gets its final state copied, its rollback snapshots stay behind
             if (!rs_replay) {
@@ -715,7 +752,7 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         const int32_t cell_id = s + min;
         auto & cell = cells[cell_id];
 
-        if (ubatch.n_pos == 1 && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
+        if (ubatch.n_pos == 1 && !ubatch.has_tree && cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
             LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
@@ -725,8 +762,13 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         cell.rs_max = n_seq_tokens <= n_rs_seq + 1 ? n_seq_tokens - 1 : 0;
         if (rs_replay) {
             // replay what the last ubatch left pending, then keep this ubatch pending if it can be rolled back
-            cell.rs_rep  = cell.src >= 0 ? cell.rs_pend : 0;
-            cell.rs_pend = cell.rs_max > 0 ? n_seq_tokens : 0;
+            cell.rs_rep        = cell.src >= 0 ? cell.rs_pend : 0;
+            cell.rs_rep_mapped = cell.src >= 0 && cell.rs_pend_mapped;
+            if (cell.rs_rep_mapped) {
+                cell.rs_rep_map = cell.rs_pend_map;
+            }
+            cell.rs_pend        = cell.rs_max > 0 ? n_seq_tokens : 0;
+            cell.rs_pend_mapped = false;
         }
         cell.seq_id.clear();
         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
@@ -1516,6 +1558,32 @@ bool llama_memory_recurrent_context::get_rs_snapshots() const {
 
 uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
+}
+
+int32_t llama_memory_recurrent_context::get_rs_rep_idx(int i, int32_t rt) const {
+    if (is_full) {
+        return rt;
+    }
+    const auto & cell = mem->cells[i + mem->head];
+    if (cell.rs_rep_mapped && rt >= 0 && rt < (int32_t) cell.rs_rep && rt < 16) {
+        return cell.rs_rep_map[rt];
+    }
+    return rt;
+}
+
+int32_t llama_memory_recurrent_context::get_rs_rep_conv_col(int i, int32_t n_conv, int32_t c) const {
+    if (is_full) {
+        return c;
+    }
+    const auto & cell = mem->cells[i + mem->head];
+    const int32_t n_r = (int32_t) cell.rs_rep;
+    const int32_t idx = n_r + c;
+    if (idx < n_conv) {
+        return idx;
+    }
+    const int32_t k = idx - n_conv;
+    const int32_t slot = (cell.rs_rep_mapped && k < 16) ? cell.rs_rep_map[k] : k;
+    return n_conv + slot;
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {

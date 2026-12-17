@@ -46,6 +46,7 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    bool seq_accept_tree_path(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_keep, llama_pos pos0) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -103,6 +104,10 @@ public:
         // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
         uint32_t rs_pend = 0;
         uint32_t rs_rep  = 0;
+        bool     rs_pend_mapped = false;
+        bool     rs_rep_mapped  = false;
+        std::array<int32_t, 16> rs_pend_map = {};
+        std::array<int32_t, 16> rs_rep_map  = {};
 
         std::set<llama_seq_id> seq_id;
 
@@ -205,7 +210,9 @@ public:
 
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
-    uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
+    uint32_t get_rs_rep(int i) const;
+    int32_t  get_rs_rep_idx(int i, int32_t rt) const;
+    int32_t  get_rs_rep_conv_col(int i, int32_t n_conv, int32_t c) const; // pending tokens replayed by ubatch seq i
 
 private:
     const llama_memory_status status;

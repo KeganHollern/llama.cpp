@@ -61,6 +61,7 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    bool seq_accept_tree_path(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_keep, llama_pos pos0) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -91,7 +92,7 @@ public:
     // position on, or all of it for an edit at or before the first position, see mem_idx_stale.
     struct kpool_layout;
 
-    const kpool_layout & kpool_layout_update();
+    const kpool_layout & kpool_layout_update(llama_seq_id tree_seq = -1, llama_pos tree_pos0 = POS_CLEAN);
     const kpool_layout & kpool_layout_get() const;
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools

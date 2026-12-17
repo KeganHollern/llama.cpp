@@ -984,6 +984,7 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= has_tree          == params.ubatch.has_tree;
 
         return res;
     }
@@ -1004,6 +1005,9 @@ public:
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
+        }
+        if (ubatch.has_tree) {
+            return 1;
         }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
@@ -1027,6 +1031,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    bool     has_tree = false;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -1040,6 +1045,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
                                  mctx_idx->get_n_kv() <= 4 * hparams.indexer_top_k;
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool, hparams.indexer_top_k, hparams.indexer_kpool_by_order);
+    inp->has_tree = ubatch.has_tree;
 
     inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->n_kv   = mctx_idx->get_n_kv();
@@ -1051,10 +1057,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         inp->prefix_mask = ggml_new_tensor_2d(ctx0, type, inp->n_kv, n_tokens);
         ggml_set_input(inp->prefix_mask);
     } else {
+        const uint32_t n_tail_max = ubatch.has_tree ? (kpool - 1 + n_tokens) : (kpool - 1);
         inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
         inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
         inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
-        inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
+        inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tail_max, n_tokens);
         ggml_set_input(inp->pool_cells);
         ggml_set_input(inp->pool_idxs);
         ggml_set_input(inp->pool_mask);
@@ -1067,7 +1074,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
         ggml_build_forward_expand(gf, inp->tail_idxs);
     }
     // the top blocks plus the tail
-    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+    const uint32_t n_tail_sel = ubatch.has_tree ? (kpool - 1 + n_tokens) : (kpool - 1);
+    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + n_tail_sel;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
@@ -1642,6 +1650,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(state, "state_predelta", il);
 
     ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+    if (inp && inp->tree_parent != nullptr) {
+        conv_output_proper->src[2] = inp->tree_parent;
+    }
     cb(conv_output_proper, "conv_output_raw", il);
 
     ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
@@ -1821,6 +1832,27 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     if (mctx) {
         // predecessors come from the KV cells (ext.tok); apply_ubatch() already stored this ubatch, so its own tokens count too
         mctx->get_prev_tokens(*ubatch, n_prev, prev);
+        if (ubatch->has_tree) {
+            std::vector<llama_token> root_prev(n_prev, LLAMA_TOKEN_NULL);
+            for (int64_t s = 0; s < n_prev; ++s) {
+                root_prev[s] = prev[s];
+            }
+            for (int64_t i = 0; i < n_tokens; ++i) {
+                int32_t cur = ubatch->tree_parent[i];
+                for (int64_t s = 1; s <= n_prev; ++s) {
+                    llama_token pt = LLAMA_TOKEN_NULL;
+                    if (cur >= 0) {
+                        pt  = tok_of(cur);
+                        cur = ubatch->tree_parent[cur];
+                    } else {
+                        const int64_t back = -cur;
+                        pt  = (back >= 1 && back <= n_prev) ? root_prev[n_prev - back] : LLAMA_TOKEN_NULL;
+                        cur = cur - 1;
+                    }
+                    prev[i*n_prev + (n_prev - s)] = pt;
+                }
+            }
+        }
     } else {
         // the ubatch holds the whole sequences, in order
         prev.assign(n_tokens*n_prev, LLAMA_TOKEN_NULL);
@@ -1999,7 +2031,15 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
     ggml_tensor * conv_out;
-    if (cparams.fused_conv_2d_dw) {
+    if (inp && inp->ple_tree_gather != nullptr) {
+        ggml_tensor * padded_cols = ggml_cont(ctx0, ggml_transpose(ctx0, padded));
+        ggml_tensor * gathered    = ggml_get_rows(ctx0, padded_cols, inp->ple_tree_gather);
+        gathered                  = ggml_reshape_3d(ctx0, gathered, hc_dim, kern, n_seq_tokens);
+        ggml_tensor * x           = ggml_cont(ctx0, ggml_permute(ctx0, gathered, 1, 0, 2, 3));
+        ggml_tensor * w_f32       = w->type == GGML_TYPE_F32 ? ggml_reshape_2d(ctx0, w, kern, hc_dim) : ggml_cast(ctx0, ggml_reshape_2d(ctx0, w, kern, hc_dim), GGML_TYPE_F32);
+        ggml_tensor * y           = ggml_sum_rows(ctx0, ggml_mul(ctx0, x, w_f32));
+        conv_out                  = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    } else if (cparams.fused_conv_2d_dw) {
         // each channel is an image of one row, so the direct depthwise conv does the whole convolution in one op
         ggml_tensor * img = ggml_reshape_4d(ctx0, padded, padded->ne[0], 1, hc_dim, n_seqs);
         ggml_tensor * knl = ggml_reshape_4d(ctx0, w, kern, 1, 1, hc_dim);

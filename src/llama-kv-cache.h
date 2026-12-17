@@ -138,6 +138,7 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    bool seq_accept_tree_path(llama_seq_id seq_id, const int32_t * path_nodes, int32_t n_keep, llama_pos pos0) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -335,6 +336,11 @@ private:
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
+
+    // cells written by the last single-sequence tree ubatch (for exact path pruning)
+    llama_seq_id             last_tree_seq   = -1;
+    uint32_t                 last_tree_n     = 0;
+    std::array<uint32_t, 16> last_tree_cells = {};
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;

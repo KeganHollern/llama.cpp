@@ -574,7 +574,7 @@ bool llama_batch_allocr::init(
                     return false;
                 }
 
-                if (pos < cur_seq_pos[seq_id]) {
+                if (tree_n == 0 && pos < cur_seq_pos[seq_id]) {
                     LLAMA_LOG_ERROR("%s: sequence %d positions are decreasing (not allowed)\n", __func__, seq_id);
                     return false;
                 }
@@ -676,6 +676,17 @@ llama_pos llama_batch_allocr::seq_pos_min(llama_seq_id seq_id) const {
 
 llama_pos llama_batch_allocr::seq_pos_max(llama_seq_id seq_id) const {
     return seq_pos[seq_id].empty() ? -1 : *seq_pos[seq_id].rbegin();
+}
+
+void llama_batch_allocr::set_decode_tree(const int32_t * parents, uint32_t n_nodes) {
+    if (parents == nullptr || n_nodes < 2 || n_nodes > 16) {
+        tree_n = 0;
+        return;
+    }
+    tree_n = n_nodes;
+    for (uint32_t i = 0; i < n_nodes; ++i) {
+        tree_parent[i] = parents[i];
+    }
 }
 
 void llama_batch_allocr::split_reset() {
@@ -1108,6 +1119,11 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.attn_scope   =*/ udata->attn_scope.empty() ? nullptr : udata->attn_scope.data(),
         /*.data         =*/ std::move(udata),
     };
+
+    if (tree_n > 0 && n_seqs == 1 && n_tokens == tree_n) {
+        res.has_tree    = true;
+        res.tree_parent = tree_parent;
+    }
 
     if (debug > 0) {
         LLAMA_LOG_DEBUG("%s: added ubatch to split:\n", __func__);

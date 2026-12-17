@@ -189,3 +189,16 @@ struct llama_sampling_outputs;
 // Borrowed sampling outputs from the last successful encode/decode. Do not use after the context outputs change or the context is freed.
 // Wait for the current batch and prepare its sampling outputs once. Does not copy output tensors.
 LLAMA_API const llama_sampling_outputs * llama_get_sampling_outputs(llama_context * ctx);
+
+// Single-sequence tree speculative decode: attach parent indices (-1 for root, 0 <= p < i for children)
+// to the next llama_decode() call (n_nodes in [2, 16]). Cleared automatically after decode().
+LLAMA_API void llama_set_decode_tree(struct llama_context * ctx, const int32_t * parents, int32_t n_nodes);
+
+// Commit a winning root-to-leaf path from the preceding tree decode: keeps cells at path_nodes[0..n_keep-1],
+// frees rejected tree cells in KV/idx caches, and records the winning path for recurrent rs_replay.
+LLAMA_API bool llama_memory_seq_accept_tree_path(
+        llama_memory_t  mem,
+          llama_seq_id  seq_id,
+         const int32_t * path_nodes,
+               int32_t  n_keep,
+             llama_pos  pos0);

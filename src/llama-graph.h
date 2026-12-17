@@ -350,14 +350,21 @@ public:
 
     // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
     bool          has_rep  = false;
+    bool          has_tree = false;
     int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
+    int64_t       n_conv_r = 0;       // delta-net conv window columns
+    int64_t       n_conv_p = 0;       // PLE conv window columns (0 if none)
+    int64_t       ple_kern = 0;       // PLE conv kernel size
+    int64_t       ple_dil  = 0;       // PLE conv dilation
     int64_t       n_pend   = 0;       // pending slots per seq
-    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
-    ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
+    ggml_tensor * rep_n    = nullptr; // I32 [65, n_seqs]: [n_r, rep_idx[0..31], tree_parent[0..31]]
+    ggml_tensor * rep_cols = nullptr; // I32 [n_conv_r + n_conv_p, n_seqs]
 
     // views of rep_cols for the delta-net conv and the PLE conv windows, computed once per graph and shared across layers
-    ggml_tensor * rep_cols_r = nullptr;
-    ggml_tensor * rep_cols_p = nullptr;
+    ggml_tensor * rep_cols_r      = nullptr;
+    ggml_tensor * rep_cols_p      = nullptr;
+    ggml_tensor * tree_parent     = nullptr; // I32 [16], only allocated when has_tree
+    ggml_tensor * ple_tree_gather = nullptr; // I32 [ple_kern * n_seq_tokens], only when has_tree && n_conv_p > 0
 
     void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
 
@@ -951,7 +958,8 @@ struct llm_graph_params {
                 (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
             ) &&
             (!ubatch.embd_state == !other.ubatch.embd_state) &&
-            (!ubatch.embd_row   == !other.ubatch.embd_row);
+            (!ubatch.embd_row   == !other.ubatch.embd_row) &&
+            (ubatch.has_tree    == other.ubatch.has_tree);
 
         // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
         //   the reason is because the set of attention streams would be different for different sequences

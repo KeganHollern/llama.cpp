@@ -87,6 +87,10 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // optional tree-speculative decode metadata (n_seqs == 1, n_tokens <= 16)
+    bool has_tree = false;
+    std::array<int32_t, 16> tree_parent = {};
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
@@ -203,6 +207,9 @@ public:
     llama_pos seq_pos_min(llama_seq_id seq_id) const;
     llama_pos seq_pos_max(llama_seq_id seq_id) const;
 
+    // attach single-sequence tree parent array (cleared automatically on next init())
+    void set_decode_tree(const int32_t * parents, uint32_t n_nodes);
+
     // call once before splitting the batch to reset the internal state
     void split_reset();
 
@@ -266,6 +273,10 @@ private:
     uint32_t                    n_spans = 0;
     std::vector<int32_t>        span_type;  // empty if no entry has a span
     std::vector<int32_t>        attn_scope; // empty if no entry has one
+
+    // optional single-sequence tree metadata for the current batch
+    uint32_t                tree_n = 0;
+    std::array<int32_t, 16> tree_parent = {};
 
     using pos_set_t = std::set<llama_pos>;
     using seq_cpl_t = std::vector<bool>;

@@ -601,15 +601,53 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_n->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_cols->buffer));
 
+    const int64_t col_stride = n_conv_r + n_conv_p;
     for (int64_t s = 0; s < n_seqs; ++s) {
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
-        reps[s] = n_rep;
+        int32_t * nr = reps + s * 65;
+        nr[0] = (int32_t) n_rep;
+        for (int32_t rt = 0; rt < 32; ++rt) {
+            nr[1 + rt] = (rt < n_rep) ? mctx->get_rs_rep_idx((int) s, rt) : rt;
+        }
+        for (int32_t t = 0; t < 32; ++t) {
+            nr[33 + t] = (ubatch->has_tree && t < (int32_t) ubatch->n_seq_tokens && t < 16)
+                ? ubatch->tree_parent[t]
+                : (t - 1);
+        }
 
-        // the conv history is [window | pending]: the window after the kept tokens
-        for (int64_t c = 0; c < n_conv; ++c) {
-            cols[s*n_conv + c] = n_rep + c;
+        // separate conv history columns for delta-net (n_conv_r) and PLE (n_conv_p)
+        int32_t * cs = cols + s * col_stride;
+        for (int64_t c = 0; c < n_conv_r; ++c) {
+            cs[c] = mctx->get_rs_rep_conv_col((int) s, (int32_t) n_conv_r, (int32_t) c);
+        }
+        for (int64_t c = 0; c < n_conv_p; ++c) {
+            cs[n_conv_r + c] = mctx->get_rs_rep_conv_col((int) s, (int32_t) n_conv_p, (int32_t) c);
+        }
+    }
+
+    if (tree_parent != nullptr) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(tree_parent->buffer));
+        int32_t * tp = (int32_t *) tree_parent->data;
+        for (int32_t t = 0; t < 16; ++t) {
+            tp[t] = (ubatch->has_tree && t < (int32_t) ubatch->n_seq_tokens) ? ubatch->tree_parent[t] : (t - 1);
+        }
+    }
+
+    if (ple_tree_gather != nullptr) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(ple_tree_gather->buffer));
+        int32_t * pg = (int32_t *) ple_tree_gather->data;
+        const int64_t nt = ubatch->n_seq_tokens;
+        for (int64_t t = 0; t < nt; ++t) {
+            int32_t anc[64];
+            anc[0] = (int32_t) t;
+            for (int64_t d = 1; d <= n_conv_p; ++d) {
+                anc[d] = (anc[d - 1] >= 0) ? ubatch->tree_parent[anc[d - 1]] : (anc[d - 1] - 1);
+            }
+            for (int64_t k = 0; k < ple_kern; ++k) {
+                pg[t * ple_kern + k] = (int32_t) (n_conv_p + anc[(ple_kern - 1 - k) * ple_dil]);
+            }
         }
     }
 }
@@ -628,6 +666,10 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
     res &= rs_in_place == mctx->get_rs_in_place();
+    res &= has_tree == params.ubatch.has_tree;
+    if (ple_tree_gather != nullptr) {
+        res &= ple_tree_gather->ne[0] == ple_kern * (int64_t) params.ubatch.n_seq_tokens;
+    }
 
     return res;
 }
@@ -4292,29 +4334,42 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->rs_in_place = mctx_cur->get_rs_in_place();
     inp->s_copy_rows = ggml_view_1d(ctx0, inp->s_copy, inp->rs_in_place ? 0 : n_rs, 0);
 
-    inp->has_rep = mctx_cur->get_rs_replay();
+    inp->has_rep  = mctx_cur->get_rs_replay();
+    inp->has_tree = ubatch.has_tree;
     if (inp->has_rep) {
-        // the widest conv window of the model: the delta-net conv, or the PLE n-gram conv (qwen4exp)
+        // separate conv windows for delta-net and PLE n-gram conv (qwen4exp) so non-contiguous tree paths replay exactly
         const int64_t n_conv_r = hparams.ssm_d_conv - 1;
         const int64_t n_conv_p = hparams.ple_conv_state() > 0 ? (int64_t) (hparams.ple_conv_kernel - 1)*hparams.ple_ngram_size : 0;
 
-        inp->n_conv = std::max(n_conv_r, n_conv_p);
-        inp->n_pend = cparams.n_rs_seq + 1;
+        inp->n_conv   = std::max(n_conv_r, n_conv_p);
+        inp->n_conv_r = n_conv_r;
+        inp->n_conv_p = n_conv_p;
+        inp->ple_kern = hparams.ple_conv_kernel;
+        inp->ple_dil  = hparams.ple_ngram_size;
+        inp->n_pend   = cparams.n_rs_seq + 1;
 
-        inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
+        inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_conv_r + n_conv_p, n_seqs);
         ggml_set_input(inp->rep_cols);
         ggml_set_name(inp->rep_cols, "rs_rep_cols");
 
-        const auto win = [&](int64_t n) {
-            return n == inp->n_conv ? inp->rep_cols : ggml_view_2d(ctx0, inp->rep_cols, n, n_seqs, inp->rep_cols->nb[1], 0);
-        };
+        inp->rep_cols_r = n_conv_p == 0 ? inp->rep_cols : ggml_view_2d(ctx0, inp->rep_cols, n_conv_r, n_seqs, inp->rep_cols->nb[1], 0);
+        inp->rep_cols_p = n_conv_p > 0 ? ggml_view_2d(ctx0, inp->rep_cols, n_conv_p, n_seqs, inp->rep_cols->nb[1], n_conv_r * inp->rep_cols->nb[0]) : nullptr;
 
-        inp->rep_cols_r = win(n_conv_r);
-        inp->rep_cols_p = n_conv_p > 0 ? win(n_conv_p) : nullptr;
-
-        inp->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+        inp->rep_n = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 65, n_seqs);
         ggml_set_input(inp->rep_n);
         ggml_set_name(inp->rep_n, "rs_rep_n");
+
+        if (ubatch.has_tree) {
+            inp->tree_parent = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 16);
+            ggml_set_input(inp->tree_parent);
+            ggml_set_name(inp->tree_parent, "rs_tree_parent");
+
+            if (n_conv_p > 0) {
+                inp->ple_tree_gather = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, inp->ple_kern * ubatch.n_seq_tokens);
+                ggml_set_input(inp->ple_tree_gather);
+                ggml_set_name(inp->ple_tree_gather, "rs_ple_tree_gather");
+            }
+        }
     }
 
     return inp;

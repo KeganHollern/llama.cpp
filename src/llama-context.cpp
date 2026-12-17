@@ -2751,7 +2751,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    const int32_t cur_tree_n = pending_tree_n;
+    pending_tree_n = 0;
+
+    if (cur_tree_n >= 2 && cur_tree_n <= 16 && (int32_t) batch_inp.tokens.size() == cur_tree_n) {
+        balloc->set_decode_tree(pending_tree_parent.data(), (uint32_t) cur_tree_n);
+    } else {
+        balloc->set_decode_tree(nullptr, 0);
+    }
+
     if (!balloc->init(batch_inp, vocab, output_all)) {
+        balloc->set_decode_tree(nullptr, 0);
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
@@ -5732,6 +5742,35 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
     }
 
     mem->clear(data);
+}
+
+void llama_context::set_decode_tree(const int32_t * parents, int32_t n_nodes) {
+    if (parents == nullptr || n_nodes < 2 || n_nodes > 16) {
+        pending_tree_n = 0;
+        return;
+    }
+    pending_tree_n = n_nodes;
+    for (int32_t i = 0; i < n_nodes; ++i) {
+        pending_tree_parent[i] = parents[i];
+    }
+}
+
+void llama_set_decode_tree(llama_context * ctx, const int32_t * parents, int32_t n_nodes) {
+    if (ctx) {
+        ctx->set_decode_tree(parents, n_nodes);
+    }
+}
+
+bool llama_memory_seq_accept_tree_path(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+         const int32_t * path_nodes,
+               int32_t n_keep,
+             llama_pos pos0) {
+    if (!mem) {
+        return false;
+    }
+    return mem->seq_accept_tree_path(seq_id, path_nodes, n_keep, pos0);
 }
 
 bool llama_memory_seq_rm(

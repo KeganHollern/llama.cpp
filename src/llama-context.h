@@ -204,6 +204,7 @@ struct llama_context {
     // compat version
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
+    void set_decode_tree(const int32_t * parents, int32_t n_nodes);
 
     //
     // state save/load
@@ -454,6 +455,10 @@ private:
 
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
+
+    // pending single-sequence tree metadata for the next decode() call
+    int32_t                 pending_tree_n = 0;
+    std::array<int32_t, 16> pending_tree_parent = {};
 
     uint32_t n_input_tensors = 0; // number of tensors marked as input during the last graph reserve
     uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
