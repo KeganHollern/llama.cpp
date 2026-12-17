@@ -233,6 +233,11 @@ uint32_t llama_hparams::n_embd_r() const {
         return 3 * (ssm_d_conv > 0 ? ssm_d_conv - 1 : 3) * d_inner;
     }
 
+    if (ssm_householder_count) {
+        const uint32_t q = ssm_n_group * ssm_d_state;
+        return (ssm_d_conv - 1) * (q + ssm_householder_count * (q + ssm_d_inner));
+    }
+
     // TODO: maybe support other convolution strides than 1
     // NOTE: since the first column of the conv_state is shifted out each time, it's not actually needed
     // Corresponds to Mamba's conv_states size
@@ -271,6 +276,10 @@ uint32_t llama_hparams::n_embd_s() const {
     if (n_sconv_channels != 0) {
         // for Inkling2 models: mirrored post-attention and post-FFN shortconv histories
         return 2 * n_embd * (n_shortconv_l_cache - 1);
+    }
+
+    if (ssm_householder_count) {
+        return ssm_d_state * ssm_d_state * ssm_n_group;
     }
 
     // corresponds to Mamba's ssm_states size
