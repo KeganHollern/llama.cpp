@@ -102,6 +102,30 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(common_sampler * gsm
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
 std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(common_sampler * gsmpl, const llama_sampling_outputs * outputs, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q, bool grammar_first = false);
 
+struct common_sampler_tree_result {
+    std::vector<llama_token> tokens;     // accepted draft tokens + final bonus token (>= 1)
+    std::vector<int32_t>     path_nodes; // tree node indices in [0 .. draft.size()] along winning path (size == tokens.size())
+};
+
+// lossless tree verification (draft_parent[i] is the parent node index in [0..i] of tree node i+1; node 0 is the root)
+common_sampler_tree_result common_sampler_sample_and_accept_tree(
+        common_sampler * gsmpl,
+        const llama_sampling_outputs * outputs,
+        const std::vector<int> & idxs,
+        const llama_tokens & draft,
+        const std::vector<int32_t> & draft_parent,
+        bool grammar_first = false);
+
+// exact lossless SpecInfer/Sequoia sequential without-replacement residual rejection sampling for tree drafts (temp > 0)
+common_sampler_tree_result common_sampler_sample_and_accept_tree_rejection(
+        common_sampler * gsmpl,
+        const llama_sampling_outputs * outputs,
+        const std::vector<int> & idxs,
+        const llama_tokens & draft,
+        const std::vector<int32_t> & draft_parent,
+        const std::vector<std::vector<llama_token_data>> & draft_q,
+        bool grammar_first = false);
+
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 

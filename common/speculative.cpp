@@ -210,6 +210,10 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    virtual bool process_rows(llama_seq_id /*seq_id*/, const std::vector<int32_t> & /*rows*/, const std::vector<llama_pos> & /*positions*/) {
+        return true;
+    }
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -1406,6 +1410,66 @@ public:
         return true;
     }
 
+    bool process_rows(llama_seq_id seq_id, const std::vector<int32_t> & rows, const std::vector<llama_pos> & positions) override {
+        if (rows.empty()) {
+            return true;
+        }
+        GGML_ASSERT(rows.size() == positions.size());
+        auto & ctx_dft = params.ctx_dft;
+        auto & ctx_tgt = params.ctx_tgt;
+        const int32_t n_ubatch = llama_n_ubatch(ctx_dft);
+
+        const llama_pos p_last = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+        if (p_last >= 0 && positions[0] != p_last + 1) {
+            llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+        }
+
+        for (size_t offset = 0; offset < rows.size(); offset += (size_t) n_ubatch) {
+            const int32_t n_chunk = (int32_t) std::min<size_t>((size_t) n_ubatch, rows.size() - offset);
+            if (use_dev_features) {
+                batch_inject.clear();
+                for (int32_t i = 0; i < n_chunk; ++i) {
+                    const llama_pos p = positions[offset + i];
+                    const llama_pos pos_arr[4] = { p, p, p, 0 };
+                    batch_inject.add_embd_row(rows[offset + i], pos_arr, seq_id, false);
+                }
+                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (rc != 0) {
+                    LOG_ERR("%s: process_rows llama_process(ctx_dft) failed rc=%d (n_tokens=%d)\n", __func__, rc, n_chunk);
+                    return false;
+                }
+                store_context_features(seq_id, n_chunk);
+                continue;
+            }
+
+            features_buf.resize((size_t) n_chunk * n_embd_enc);
+            for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+                if (!layer) {
+                    GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
+                }
+                for (int32_t i = 0; i < n_chunk; ++i) {
+                    float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
+                    const float * src = layer + (size_t) rows[offset + i] * n_embd_tgt;
+                    std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+                }
+            }
+            batch_inject.clear();
+            for (int32_t i = 0; i < n_chunk; ++i) {
+                const llama_pos p = positions[offset + i];
+                const llama_pos pos_arr[4] = { p, p, p, 0 };
+                batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+            }
+            const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+            if (rc != 0) {
+                LOG_ERR("%s: process_rows llama_process(ctx_dft) failed rc=%d (n_tokens=%d)\n", __func__, rc, n_chunk);
+                return false;
+            }
+            store_context_features(seq_id, n_chunk);
+        }
+        return true;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -1948,9 +2012,74 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             // Discrete verify draft lengths L (default 4 hot shapes: 3, 5, 7, 13 => T = 4, 6, 8, 14)
             static const uint32_t dyn_mask = []() {
                 const char * e = std::getenv("LLAMA_DFLASH2_DYN_MASK");
+                return e ? (uint32_t) std::strtoul(e, nullptr, 0) : ((1u<<3)|(1u<<5)|(1u<<7));
+            }();
+            // Verified lossless dynamic draft truncation for temp > 0 (1 = max_prob, default ON)
+            static const int dyn_sample_mode = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DYN_SAMPLE");
+                return e ? std::atoi(e) : 1;
+            }();
+            // Lossless DDTree (best-first Markov lattice tree + DFS pre-order for Tree-GDN)
+            static const int ddtree_mode = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE");
+                return e ? std::atoi(e) : 1;
+            }();
+            static const int ddtree_max_forks = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_FORKS");
+                return e ? std::clamp(std::atoi(e), 1, 6) : 3;
+            }();
+            static const int ddtree_max_sibs = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_SIBS");
+                return e ? std::clamp(std::atoi(e), 2, 8) : 4;
+            }();
+            static const float ddtree_min_alt_p = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MIN_ALT_P");
+                return e ? (float) std::atof(e) : 0.05f;
+            }();
+            static const float ddtree_margin = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MARGIN");
+                return e ? (float) std::atof(e) : 1.015f;
+            }();
+            static const uint32_t ddtree_mask = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MASK");
                 return e ? (uint32_t) std::strtoul(e, nullptr, 0) : ((1u<<3)|(1u<<5)|(1u<<7)|(1u<<13));
             }();
-            const bool use_dyn = (dyn_mode >= 1 && n_drafting == 1 && n_block_tokens >= 5 && !sample);
+            static const float ddtree_alt_gamma = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_ALT_GAMMA");
+                return e ? (float) std::atof(e) : 0.85f;
+            }();
+            static const float ddtree_c0_pen = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_C0_PEN");
+                return e ? (float) std::atof(e) : 0.20f;
+            }();
+            static const float ddtree_max_top1 = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_TOP1");
+                return e ? (float) std::atof(e) : 0.82f;
+            }();
+            static const int ddtree_max_lin_L = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_LIN_L");
+                return e ? std::atoi(e) : 5;
+            }();
+            static const int ddtree_max_fork_depth = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_FORK_DEPTH");
+                return e ? std::atoi(e) : 3;
+            }();
+            static const float ddtree_long_ctx_pen = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_LONG_CTX_PEN");
+                return e ? (float) std::atof(e) : 0.20f;
+            }();
+
+            if (dp.result_parent != nullptr) {
+                dp.result_parent->clear();
+            }
+
+            const float gamma_eff = dyn_gamma * (dp.temp > 0.0f ? dyn_temp_gamma : 1.0f);
+            const auto cal_p = [&](float p_raw) -> float {
+                const float pr = std::clamp(p_raw, 0.0f, 1.0f);
+                return (dyn_alpha == 1.0f ? pr : std::pow(pr, dyn_alpha)) * gamma_eff;
+            };
+
+            const bool use_dyn = (dyn_mode >= 1 && n_drafting == 1 && n_block_tokens >= 5 && (!sample || dyn_sample_mode > 0));
             const bool use_low_p = (!use_dyn && n_drafting == 1 && n_block_tokens >= 7 &&
                                     ((low_cum_p > 0.0f && low_p_step >= 2 && params.n_min <= low_p_step - 1) ||
                                      (low_p4 > 0.0f && params.n_min <= 3) ||
@@ -1958,6 +2087,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             float cum_p = 1.0f;
             float dyn_step_p[32];
             int32_t dyn_n_cand = 0;
+
+            // Save RNG state before linear sampling so DDTree can reuse identical RNG stream if selected
+            const std::mt19937 rng_before_linear = sample ? dflash2_rng[seq_id] : std::mt19937{};
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -1984,9 +2116,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] /= sum;
                     }
                 }
-                if (use_dyn && dyn_n_cand < 32) {
-                    dyn_step_p[dyn_n_cand++] = step_p;
-                }
+                const float argmax_p = step_p;
                 if (use_low_p) {
                     cum_p *= step_p;
                     if (low_p4 > 0.0f && i == 4 && params.n_min <= 3 && cum_p < low_p4) {
@@ -2023,32 +2153,313 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         q.push_back({ (llama_token) row[k], scores[k], probs[k] });
                     }
                 }
+                if (use_dyn && dyn_n_cand < 32) {
+                    float sp_use = argmax_p;
+                    if (sample) {
+                        const float sampled_p = probs[predecessor];
+                        if (dyn_sample_mode == 2) {
+                            sp_use = sampled_p;
+                        } else if (dyn_sample_mode == 3) {
+                            sp_use = std::sqrt(argmax_p * sampled_p);
+                        }
+                    }
+                    dyn_step_p[dyn_n_cand++] = sp_use;
+                }
                 result.push_back((llama_token) row[predecessor]);
             }
 
+            float best_linear_rate = -1.0f;
+            int32_t best_L = (int32_t) result.size();
             if (use_dyn && dyn_n_cand > 0) {
-                const float gamma_eff = dyn_gamma * (dp.temp > 0.0f ? dyn_temp_gamma : 1.0f);
                 const int32_t min_L = std::max<int32_t>(1, params.n_min);
                 float dyn_cum = 1.0f;
                 float exp_tok = 1.0f;
-                float best_rate = -1.0f;
-                int32_t best_L = dyn_n_cand;
+                best_L = dyn_n_cand;
                 for (int32_t L = 1; L <= dyn_n_cand; ++L) {
-                    const float p_raw = std::clamp(dyn_step_p[L - 1], 0.0f, 1.0f);
-                    const float p_cal = (dyn_alpha == 1.0f ? p_raw : std::pow(p_raw, dyn_alpha)) * gamma_eff;
-                    dyn_cum *= p_cal;
+                    dyn_cum *= cal_p(dyn_step_p[L - 1]);
                     exp_tok += dyn_cum;
                     const bool shape_ok = (L == dyn_n_cand) || (L < 32 && ((dyn_mask >> L) & 1u) != 0u);
                     if (L >= min_L && shape_ok) {
                         const float rate = exp_tok / (dyn_c0 + dyn_c1 * (float) (L + 1));
-                        if (rate > best_rate) {
-                            best_rate = rate;
+                        if (rate > best_linear_rate) {
+                            best_linear_rate = rate;
                             best_L = L;
                         }
                     }
                 }
                 if (best_L < (int32_t) result.size()) {
                     result.resize(best_L);
+                    if (sample && dp.result_q && dp.result_q->size() > (size_t) best_L) {
+                        dp.result_q->resize(best_L);
+                    }
+                }
+            }
+
+            // Lossless DDTree: build best-first Markov lattice tree when branching beats linear throughput rate
+            const int32_t max_B = std::min<int32_t>(15, n_block_tokens - 1);
+            if (ddtree_mode > 0 && n_drafting == 1 && dp.result_parent != nullptr && max_B >= 3 && selector_top_k >= 2 && best_L <= ddtree_max_lin_L) {
+                struct tree_cand {
+                    int32_t parent;     // node index in tnodes (0 = root)
+                    int32_t depth;      // 1 .. max_B
+                    int32_t cand_k;     // index in [0, top_k)
+                    int32_t draw_rank;  // 0, 1, ... order among siblings of parent
+                    llama_token tok;
+                    float   p_raw;      // unconditional transition prob q_u(k)
+                    float   surv;       // cumulative path survival P(reach and accept)
+                    std::vector<llama_token_data> q_cond; // conditional distribution q^{(r)} (when sample)
+                };
+                struct tree_node {
+                    int32_t parent;
+                    int32_t depth;
+                    int32_t cand_k;
+                    int32_t draw_rank;
+                    int32_t n_children;
+                    llama_token tok;
+                    float   surv;
+                    std::vector<llama_token_data> q_cond;
+                    // Remaining ordered candidates for this node (for sequential without-replacement sibling expansion)
+                    std::vector<tree_cand> next_sibs;
+                    size_t next_sib_pos = 0;
+                };
+
+                std::mt19937 tree_rng = rng_before_linear;
+                const int32_t top_k = selector_top_k;
+
+                std::vector<tree_node> tnodes;
+                tnodes.reserve((size_t) max_B + 1);
+                tnodes.push_back({ -1, 0, 0, 0, 0, dp.id_last, 1.0f, {}, {}, 0 });
+
+                std::vector<tree_cand> frontier;
+                frontier.reserve(64);
+
+                auto populate_children = [&](int32_t u_idx) {
+                    const int32_t next_depth = tnodes[u_idx].depth + 1;
+                    if (next_depth >= n_block_tokens) {
+                        return;
+                    }
+                    const float * row    = lattice + (size_t) (beg + next_depth) * n_embd_dec;
+                    const float * scores = row + top_k + (size_t) tnodes[u_idx].cand_k * top_k;
+
+                    int32_t best_k = 0;
+                    for (int32_t k = 1; k < top_k; ++k) {
+                        if (scores[k] > scores[best_k]) best_k = k;
+                    }
+                    float p_stack[64];
+                    std::vector<float> p_vec;
+                    float * p = top_k <= 64 ? p_stack : (p_vec.resize(top_k), p_vec.data());
+                    float sum = 0.0f;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        p[k] = std::exp((scores[k] - scores[best_k]) / temp);
+                        sum += p[k];
+                    }
+                    const float inv_s = 1.0f / sum;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        p[k] *= inv_s;
+                    }
+
+                    const int32_t max_c = std::min<int32_t>(top_k, ddtree_max_sibs);
+                    auto & sibs = tnodes[u_idx].next_sibs;
+                    sibs.clear();
+
+                    if (!sample) {
+                        int32_t ord_stack[64];
+                        std::vector<int32_t> ord_vec;
+                        int32_t * ord = top_k <= 64 ? ord_stack : (ord_vec.resize(top_k), ord_vec.data());
+                        for (int32_t k = 0; k < top_k; ++k) ord[k] = k;
+                        std::sort(ord, ord + top_k, [&](int32_t a, int32_t b) { return p[a] > p[b]; });
+                        const float top1_p = p[ord[0]];
+                        const int32_t eff_max_c = (next_depth <= ddtree_max_fork_depth) ? max_c : 1;
+                        float sc_sum = 0.0f;
+                        for (int32_t r = 0; r < eff_max_c; ++r) {
+                            const int32_t k = ord[r];
+                            if (r > 0 && (top1_p > ddtree_max_top1 || p[k] < ddtree_min_alt_p)) break;
+                            if (r == 0 && params.p_min > 0.0f && p[k] < params.p_min) break;
+                            float sc = (r == 0) ? cal_p(p[k]) : (cal_p(p[k]) * ddtree_alt_gamma);
+                            sc = std::min(sc, std::max(0.0f, 0.98f - sc_sum));
+                            if (r > 0 && sc <= 1e-4f) break;
+                            sc_sum += sc;
+                            tree_cand c;
+                            c.parent    = u_idx;
+                            c.depth     = next_depth;
+                            c.cand_k    = k;
+                            c.draw_rank = r;
+                            c.tok       = (llama_token) row[k];
+                            c.p_raw     = p[k];
+                            c.surv      = tnodes[u_idx].surv * sc;
+                            sibs.push_back(std::move(c));
+                        }
+                    } else {
+                        // Sequential without-replacement sampling from q_u: exact conditional q^{(r)} per child!
+                        int32_t id_stack[64];
+                        std::vector<int32_t> id_vec;
+                        int32_t * id_ord = top_k <= 64 ? id_stack : (id_vec.resize(top_k), id_vec.data());
+                        for (int32_t k = 0; k < top_k; ++k) id_ord[k] = k;
+                        std::sort(id_ord, id_ord + top_k, [row](int32_t a, int32_t b) { return row[a] < row[b]; });
+
+                        float rem_stack[64];
+                        std::vector<float> rem_vec;
+                        float * rem_p = top_k <= 64 ? rem_stack : (rem_vec.resize(top_k), rem_vec.data());
+                        for (int32_t k = 0; k < top_k; ++k) rem_p[k] = p[k];
+                        float rem_mass = 1.0f;
+                        const int32_t eff_max_c = (next_depth <= ddtree_max_fork_depth) ? max_c : 1;
+                        float sc_sum = 0.0f;
+                        for (int32_t r = 0; r < eff_max_c; ++r) {
+                            if (rem_mass < 1e-5f) break;
+                            const float inv_m = 1.0f / rem_mass;
+                            double u = std::uniform_real_distribution<double>(0.0, 1.0)(tree_rng);
+                            int32_t picked = -1;
+                            for (int32_t idx_o = 0; idx_o < top_k; ++idx_o) {
+                                const int32_t k = id_ord[idx_o];
+                                if (rem_p[k] <= 0.0f) continue;
+                                picked = k;
+                                u -= (double) (rem_p[k] * inv_m);
+                                if (u < 0.0) break;
+                            }
+                            if (picked < 0) break;
+                            if (r > 0 && (p[best_k] > ddtree_max_top1 || p[picked] < ddtree_min_alt_p)) break;
+
+                            // Apples-to-apples with linear DYN_SAMPLE=1: r==0 uses argmax_p; r>0 captures residual rejection mass
+                            float sc = (r == 0) ? cal_p(p[best_k]) : (cal_p(p[picked]) * ddtree_alt_gamma);
+                            sc = std::min(sc, std::max(0.0f, 0.98f - sc_sum));
+                            if (r > 0 && sc <= 1e-4f) break;
+                            sc_sum += sc;
+                            tree_cand c;
+                            c.parent    = u_idx;
+                            c.depth     = next_depth;
+                            c.cand_k    = picked;
+                            c.draw_rank = r;
+                            c.tok       = (llama_token) row[picked];
+                            c.p_raw     = p[picked];
+                            c.surv      = tnodes[u_idx].surv * sc;
+                            c.q_cond.reserve(top_k);
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                c.q_cond.push_back({ (llama_token) row[k], scores[k], rem_p[k] * inv_m });
+                            }
+                            sibs.push_back(std::move(c));
+
+                            rem_mass -= rem_p[picked];
+                            rem_p[picked] = 0.0f;
+                        }
+                    }
+
+                    tnodes[u_idx].next_sib_pos = 0;
+                    if (!sibs.empty()) {
+                        frontier.push_back(sibs[0]);
+                        tnodes[u_idx].next_sib_pos = 1;
+                    }
+                };
+
+                populate_children(0);
+
+                int32_t n_forks = 0;
+                float exp_acc_tree = 1.0f;
+                float best_tree_rate = -1.0f;
+                int32_t best_B = 0;
+                int32_t best_B_forks = 0;
+                const int32_t min_B = std::max<int32_t>(1, params.n_min);
+
+                while ((int32_t) tnodes.size() - 1 < max_B && !frontier.empty()) {
+                    // Pick highest-survival feasible candidate in frontier
+                    int32_t best_fi = -1;
+                    float best_surv = -1.0f;
+                    for (int32_t fi = 0; fi < (int32_t) frontier.size(); ++fi) {
+                        const auto & fc = frontier[fi];
+                        const bool adds_fork = (tnodes[fc.parent].n_children == 1);
+                        if (adds_fork && n_forks >= ddtree_max_forks) {
+                            continue;
+                        }
+                        if (fc.surv > best_surv) {
+                            best_surv = fc.surv;
+                            best_fi = fi;
+                        }
+                    }
+                    if (best_fi < 0) {
+                        break;
+                    }
+
+                    tree_cand chosen = std::move(frontier[best_fi]);
+                    frontier.erase(frontier.begin() + best_fi);
+
+                    const int32_t p_idx = chosen.parent;
+                    if (tnodes[p_idx].n_children == 1) {
+                        n_forks++;
+                    }
+                    tnodes[p_idx].n_children++;
+
+                    // Push next sibling of p_idx now that chosen (rank r) is committed
+                    if (tnodes[p_idx].next_sib_pos < tnodes[p_idx].next_sibs.size()) {
+                        frontier.push_back(tnodes[p_idx].next_sibs[tnodes[p_idx].next_sib_pos++]);
+                    }
+
+                    const int32_t new_idx = (int32_t) tnodes.size();
+                    exp_acc_tree += chosen.surv;
+                    tnodes.push_back({
+                        p_idx, chosen.depth, chosen.cand_k, chosen.draw_rank, 0,
+                        chosen.tok, chosen.surv, std::move(chosen.q_cond), {}, 0
+                    });
+
+                    populate_children(new_idx);
+
+                    const int32_t cur_B = new_idx;
+                    const bool shape_ok = (cur_B == max_B) || (cur_B < 32 && ((ddtree_mask >> cur_B) & 1u) != 0u);
+                    if (cur_B >= min_B && shape_ok) {
+                        const float c_pen = (n_forks > 0) ? (ddtree_c0_pen + (dp.pos0 > 2048 ? ddtree_long_ctx_pen : 0.0f)) : 0.0f;
+                        const float rate = exp_acc_tree / (dyn_c0 + c_pen + dyn_c1 * (float) (cur_B + 1));
+                        if (rate > best_tree_rate) {
+                            best_tree_rate = rate;
+                            best_B         = cur_B;
+                            best_B_forks   = n_forks;
+                        }
+                    }
+                }
+
+                // Commit DDTree only if it actually forks AND beats the best linear throughput rate by margin
+                const float lin_ref = (best_linear_rate > 0.0f) ? best_linear_rate : 0.0f;
+                if (best_B >= min_B && best_B_forks > 0 && best_tree_rate > lin_ref * ddtree_margin) {
+                    // Build adjacency lists for nodes [0..best_B] preserving draw_rank order (exact for without-replacement!)
+                    std::vector<std::vector<int32_t>> adj((size_t) best_B + 1);
+                    for (int32_t u = 1; u <= best_B; ++u) {
+                        adj[tnodes[u].parent].push_back(u);
+                    }
+                    for (int32_t u = 0; u <= best_B; ++u) {
+                        std::sort(adj[u].begin(), adj[u].end(), [&](int32_t a, int32_t b) {
+                            return tnodes[a].draw_rank < tnodes[b].draw_rank;
+                        });
+                    }
+
+                    // Relabel in DFS pre-order so 0 <= parent_dfs < idx_dfs and primary spine stays in GDN registers
+                    result.clear();
+                    result.reserve(best_B);
+                    dp.result_parent->clear();
+                    dp.result_parent->reserve(best_B);
+                    if (sample && dp.result_q) {
+                        dp.result_q->clear();
+                        dp.result_q->reserve(best_B);
+                    }
+
+                    std::vector<int32_t> dfs_id((size_t) best_B + 1, -1);
+                    dfs_id[0] = 0;
+                    std::vector<int32_t> stk;
+                    for (int32_t i = (int32_t) adj[0].size() - 1; i >= 0; --i) {
+                        stk.push_back(adj[0][i]);
+                    }
+                    while (!stk.empty()) {
+                        const int32_t u = stk.back();
+                        stk.pop_back();
+                        const int32_t new_id = (int32_t) result.size() + 1;
+                        dfs_id[u] = new_id;
+                        result.push_back(tnodes[u].tok);
+                        dp.result_parent->push_back(dfs_id[tnodes[u].parent]);
+                        if (sample && dp.result_q) {
+                            dp.result_q->push_back(std::move(tnodes[u].q_cond));
+                        }
+                        for (int32_t i = (int32_t) adj[u].size() - 1; i >= 0; --i) {
+                            stk.push_back(adj[u][i]);
+                        }
+                    }
+                    if (sample) {
+                        dflash2_rng[seq_id] = tree_rng;
+                    }
                 }
             }
 
@@ -4183,6 +4594,24 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 
     for (auto & impl : spec->impls) {
         result = result && impl->process(batch);
+    }
+
+    return result;
+}
+
+bool common_speculative_process_rows(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        const std::vector<int32_t> & rows,
+        const std::vector<llama_pos> & positions) {
+    bool result = true;
+
+    if (spec == nullptr) {
+        return result;
+    }
+
+    for (auto & impl : spec->impls) {
+        result = result && impl->process_rows(seq_id, rows, positions);
     }
 
     return result;

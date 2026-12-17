@@ -1408,6 +1408,174 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(common_sam
     return result;
 }
 
+common_sampler_tree_result common_sampler_sample_and_accept_tree(
+        common_sampler * gsmpl,
+        const llama_sampling_outputs * outputs,
+        const std::vector<int> & idxs,
+        const llama_tokens & draft,
+        const std::vector<int32_t> & draft_parent,
+        bool grammar_first) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1);
+    GGML_ASSERT(draft_parent.size() == draft.size());
+
+    common_sampler_tree_result res;
+    res.tokens.reserve(idxs.size());
+    res.path_nodes.reserve(idxs.size());
+
+    int32_t cur_node = 0;
+    res.path_nodes.push_back(0);
+
+    while (true) {
+        const llama_token id = common_sampler_sample_from_outputs(gsmpl, outputs, idxs[cur_node], grammar_first);
+        common_sampler_accept(gsmpl, id, true);
+        res.tokens.push_back(id);
+
+        int32_t matched_child = -1;
+        for (size_t i = 0; i < draft.size(); ++i) {
+            if (draft_parent[i] == cur_node && draft[i] == id) {
+                matched_child = (int32_t) (i + 1);
+                break;
+            }
+        }
+        if (matched_child >= 0) {
+            res.path_nodes.push_back(matched_child);
+            cur_node = matched_child;
+        } else {
+            break;
+        }
+    }
+
+    return res;
+}
+
+common_sampler_tree_result common_sampler_sample_and_accept_tree_rejection(
+        common_sampler * gsmpl,
+        const llama_sampling_outputs * outputs,
+        const std::vector<int> & idxs,
+        const llama_tokens & draft,
+        const std::vector<int32_t> & draft_parent,
+        const std::vector<std::vector<llama_token_data>> & draft_q,
+        bool grammar_first) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1);
+    GGML_ASSERT(draft_parent.size() == draft.size());
+    GGML_ASSERT(draft_q.size() == draft.size());
+
+    common_sampler_tree_result res;
+    res.tokens.reserve(idxs.size());
+    res.path_nodes.reserve(idxs.size());
+
+    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
+    std::vector<llama_token_data> cand;
+    std::vector<float> p_res;
+    std::vector<int32_t> children;
+
+    int32_t cur_node = 0;
+    res.path_nodes.push_back(0);
+
+    while (true) {
+        children.clear();
+        for (size_t i = 0; i < draft.size(); ++i) {
+            if (draft_parent[i] == cur_node) {
+                children.push_back((int32_t) (i + 1));
+            }
+        }
+
+        const llama_token id_tgt = common_sampler_sample_from_outputs(gsmpl, outputs, idxs[cur_node], grammar_first);
+
+        if (children.empty()) {
+            common_sampler_accept(gsmpl, id_tgt, true);
+            res.tokens.push_back(id_tgt);
+            break;
+        }
+
+        const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+        const bool masked = !grammar_first && grammar_should_apply(gsmpl);
+        if (masked) {
+            cand.assign(cur_p->data, cur_p->data + cur_p->size);
+            llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
+            llama_sampler_apply(gsmpl->grmr, &arr);
+        }
+
+        p_res.resize(cur_p->size);
+        float p_sum = 0.0f;
+        for (size_t k = 0; k < cur_p->size; ++k) {
+            const float pr = (masked && cand[k].logit == -INFINITY) ? 0.0f : cur_p->data[k].p;
+            p_res[k] = pr;
+            p_sum += pr;
+        }
+        if (p_sum > 0.0f) {
+            const float inv = 1.0f / p_sum;
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                p_res[k] *= inv;
+            }
+            p_sum = 1.0f;
+        }
+
+        int32_t accepted_child = -1;
+        for (const int32_t child : children) {
+            const llama_token x = draft[child - 1];
+            const auto & q      = draft_q[child - 1];
+            const float q_x     = prob_of(q.data(), q.size(), x);
+
+            float p_x = 0.0f;
+            if (p_sum > 0.0f) {
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    if (cur_p->data[k].id == x) {
+                        p_x = p_res[k] / p_sum;
+                        break;
+                    }
+                }
+            }
+
+            if (q_x > 0.0f && p_sum > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+                accepted_child = child;
+                common_sampler_accept(gsmpl, x, true);
+                res.tokens.push_back(x);
+                res.path_nodes.push_back(child);
+                cur_node = child;
+                break;
+            }
+
+            // reject child: exact residual p_res <- max(0, p_res / p_sum - q)
+            if (p_sum > 0.0f) {
+                const float inv_s = 1.0f / p_sum;
+                float new_sum = 0.0f;
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    const float pk = p_res[k] * inv_s;
+                    const float r  = pk > 0.0f ? (pk - prob_of(q.data(), q.size(), cur_p->data[k].id)) : 0.0f;
+                    p_res[k] = r > 0.0f ? r : 0.0f;
+                    new_sum += p_res[k];
+                }
+                p_sum = new_sum;
+            }
+            if (p_sum <= 1e-12f) {
+                break;
+            }
+        }
+
+        if (accepted_child < 0) {
+            llama_token id = id_tgt;
+            if (p_sum > 0.0f) {
+                float u = uni(gsmpl->rng) * p_sum;
+                for (size_t k = 0; k < cur_p->size; ++k) {
+                    if (p_res[k] > 0.0f) {
+                        id = cur_p->data[k].id;
+                        u -= p_res[k];
+                        if (u <= 0.0f) {
+                            break;
+                        }
+                    }
+                }
+            }
+            common_sampler_accept(gsmpl, id, true);
+            res.tokens.push_back(id);
+            break;
+        }
+    }
+
+    return res;
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first) {
     std::vector<int> idxs(draft.size() + 1);
     for (size_t i = 0; i < idxs.size(); ++i) {

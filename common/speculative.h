@@ -76,6 +76,10 @@ struct common_speculative_draft_params {
     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
 
+    // optional tree parent array (length == result->size(), parent node in [0..i], 0 == root id_last);
+    // left empty when the drafter outputs a linear draft
+    std::vector<int32_t> * result_parent = nullptr;
+
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
@@ -91,6 +95,13 @@ bool common_speculative_need_prompt(const common_speculative * spec);
 
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
+
+// inject specific target batch rows (winning tree path) at explicit positions into the draft context
+bool common_speculative_process_rows(
+        common_speculative * spec,
+        llama_seq_id seq_id,
+        const std::vector<int32_t> & rows,
+        const std::vector<llama_pos> & positions);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
