@@ -10142,26 +10142,44 @@ static void ggml_compute_forward_ssm_conv_t(
     const int ir1 = MIN(ir0 + dr, nr);
     const int ir  = ir1 - ir0;
 
+    const int32_t * tp = (dst->src[2] != nullptr && n_t <= 16) ? (const int32_t *) dst->src[2]->data : nullptr;
     for (int i3 = 0; i3 < n_s; ++i3) {
         for (int i2 = 0; i2 < n_t; ++i2) {
             // {d_conv - 1 + n_t, d_inner, n_seqs}
-            // sliding window
-            const T * s = (const T *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
+            // sliding window (or tree parent walk when src[2] is present)
+            const T * s_seq = (const T *) ((const char *) src0->data + ir0*(src0->nb[1]) + i3*(src0->nb[2]));
+            const T * s = s_seq + i2; // {d_conv, d_inner, n_s}
             const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
             T * x = (T *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
 
-            // TODO: transpose the output for smaller strides for big batches?
-            // d_inner
-            for (int i1 = 0; i1 < ir; ++i1) {
-                // rowwise dot product
-                // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
-                float sumf = 0.0f;
-
-                // d_conv
-                for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += type_conversion_table<T>::to_f32(s[i0 + i1*ncs]) * c[i0 + i1*nc];
+            if (tp != nullptr) {
+                int tap_col[16];
+                int cur = i2;
+                for (int k = nc - 1; k >= 0; --k) {
+                    tap_col[k] = (nc - 1) + cur;
+                    cur = (cur >= 0) ? tp[cur] : (cur - 1);
                 }
-                x[i1] = type_conversion_table<T>::from_f32(sumf);
+                for (int i1 = 0; i1 < ir; ++i1) {
+                    float sumf = 0.0f;
+                    for (int i0 = 0; i0 < nc; ++i0) {
+                        sumf += type_conversion_table<T>::to_f32(s_seq[tap_col[i0] + i1*ncs]) * c[i0 + i1*nc];
+                    }
+                    x[i1] = type_conversion_table<T>::from_f32(sumf);
+                }
+            } else {
+                // TODO: transpose the output for smaller strides for big batches?
+                // d_inner
+                for (int i1 = 0; i1 < ir; ++i1) {
+                    // rowwise dot product
+                    // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
+                    float sumf = 0.0f;
+
+                    // d_conv
+                    for (int i0 = 0; i0 < nc; ++i0) {
+                        sumf += type_conversion_table<T>::to_f32(s[i0 + i1*ncs]) * c[i0 + i1*nc];
+                    }
+                    x[i1] = type_conversion_table<T>::from_f32(sumf);
+                }
             }
         }
     }
@@ -11439,8 +11457,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
         memcpy(s_out, s_in, S_v * S_v * sizeof(float));
 
+        const bool has_ext = src_pk && src_n_rep && src_n_rep->ne[0] == 65 && src_n_rep->ne[1] == n_seqs;
+        const int32_t * nr_row = (src_pk && src_n_rep) ? ((const int32_t *) src_n_rep->data + (has_ext ? iv3 * 65 : iv3)) : nullptr;
+
         if (src_pk) {
-            const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
+            const int64_t n_r = nr_row[0];
             GGML_ASSERT(n_r >= 0 && n_r <= n_pend);
 
             const char * pk  = (const char *) src_pk->data  + iv3*src_pk->nb[3]  + ik1*src_pk->nb[1];
@@ -11448,10 +11469,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             const char * pgb = (const char *) src_pgb->data + iv3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
 
             for (int64_t t = 0; t < n_r; t++) {
-                const float * k_d    = (const float *) (pk  + t*src_pk->nb[2]);
-                const float * v_d    = (const float *) (pv  + t*src_pv->nb[2]);
-                const float * g_d    = (const float *) (pgb + t*src_pgb->nb[2]);
-                const float beta_val = *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]);
+                const int64_t rslot  = (has_ext && t < 32) ? (int64_t) nr_row[1 + t] : t;
+                const float * k_d    = (const float *) (pk  + rslot*src_pk->nb[2]);
+                const float * v_d    = (const float *) (pv  + rslot*src_pv->nb[2]);
+                const float * g_d    = (const float *) (pgb + rslot*src_pgb->nb[2]);
+                const float beta_val = *(const float *) (pgb + (n_pend + rslot)*src_pgb->nb[2]);
 
                 if (kda) {
                     for (int64_t i = 0; i < S_v; ++i) {
@@ -11484,7 +11506,74 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // attn output pointer for first token of this (head, seq)
         float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
 
+        bool is_tree = false;
+        int8_t save_slot[16];
+        int8_t load_slot[16];
+        int8_t root_slot = -1;
+        std::vector<float> fork_states;
+        if (has_ext && n_tokens >= 2 && n_tokens <= 16) {
+            const int32_t * tp = nr_row + 33;
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                if (tp[t] != t - 1) {
+                    is_tree = true;
+                    break;
+                }
+            }
+            if (is_tree) {
+                int8_t last_reload[16];
+                for (int64_t i = 0; i < n_tokens; ++i) {
+                    save_slot[i]   = -1;
+                    load_slot[i]   = -1;
+                    last_reload[i] = -1;
+                }
+                int8_t root_last = -1;
+                for (int64_t t = 1; t < n_tokens; ++t) {
+                    const int p = tp[t];
+                    if (p == -1) {
+                        root_last = (int8_t) t;
+                    } else if (p != t - 1) {
+                        last_reload[p] = (int8_t) t;
+                    }
+                }
+                uint32_t used_mask = 0;
+                if (root_last >= 0) {
+                    used_mask |= 1u;
+                    root_slot = 0;
+                }
+                for (int64_t t = 0; t < n_tokens; ++t) {
+                    const int p = tp[t];
+                    if (t > 0 && p != t - 1) {
+                        const int8_t sl = (p == -1) ? root_slot : save_slot[p];
+                        load_slot[t] = sl;
+                        if (p == -1) {
+                            if (t == root_last) used_mask &= ~(1u << sl);
+                        } else {
+                            if (t == last_reload[p]) used_mask &= ~(1u << sl);
+                        }
+                    }
+                    if (last_reload[t] >= 0) {
+                        int8_t sl = 0;
+                        for (int s = 0; s < 8; ++s) {
+                            if ((used_mask & (1u << s)) == 0) {
+                                used_mask |= (1u << s);
+                                sl = (int8_t) s;
+                                break;
+                            }
+                        }
+                        save_slot[t] = sl;
+                    }
+                }
+                fork_states.resize((size_t) 8 * (size_t) S_v * (size_t) S_v);
+                if (root_slot >= 0) {
+                    memcpy(fork_states.data() + (size_t) root_slot * S_v * S_v, s_out, S_v * S_v * sizeof(float));
+                }
+            }
+        }
+
         for (int64_t t = 0; t < n_tokens; t++) {
+            if (is_tree && load_slot[t] >= 0) {
+                memcpy(s_out, fork_states.data() + (size_t) load_slot[t] * S_v * S_v, S_v * S_v * sizeof(float));
+            }
             const T * q_t = (const T *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
             const T * k_t = (const T *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
             const T * v_t = (const T *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
@@ -11543,6 +11632,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 float sum = 0.0f;
                 ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
                 attn_data[j] = sum * scale;
+            }
+
+            if (is_tree && save_slot[t] >= 0) {
+                memcpy(fork_states.data() + (size_t) save_slot[t] * S_v * S_v, s_out, S_v * S_v * sizeof(float));
             }
 
             attn_data += S_v * H; // advance to next token

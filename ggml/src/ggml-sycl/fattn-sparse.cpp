@@ -447,7 +447,7 @@ static void qsa_build_kv_rows(sycl::queue * stream,
                         pos = out_stride;
                     }
                     if (extra && n_extra > 0) {
-                        int32_t seen[8];
+                        int32_t seen[32];
                         int32_t n_seen = 0;
                         for (int64_t e = 0; e < n_extra; ++e) {
                             const int32_t c = extra[e * se0 + i1 * se1 + i2 * se2 + i3 * se3];
@@ -463,7 +463,7 @@ static void qsa_build_kv_rows(sycl::queue * stream,
                             }
                             if (!dup && pos < out_stride) {
                                 dst_row[pos++] = c;
-                                if (n_seen < 8) {
+                                if (n_seen < 32) {
                                     seen[n_seen++] = c;
                                 }
                             }
@@ -524,11 +524,8 @@ bool ggml_sycl_flash_attn_ext_qsa_direct_supported(int device, const ggml_tensor
     const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
     const int64_t n_extra = extra ? extra->ne[0] : 0;
 
-    // vals[8] and seen[8] limit; also enforce n_extra < n_blk when blocks != nullptr (guaranteed tail-only disjointness).
-    if (n_blk < 1 || n_blk > 8 || n_extra < 0 || n_extra > 8) {
-        return false;
-    }
-    if (blocks && extra && n_extra >= n_blk) {
+    // vals[8] and seen[32] limit (tail/tree extras are disjoint from pooled blocks).
+    if (n_blk < 1 || n_blk > 8 || n_extra < 0 || n_extra > 24) {
         return false;
     }
 
@@ -790,8 +787,8 @@ static void qsa_build_kv_rows_grouped(sycl::queue * stream,
                         pos = out_stride;
                     }
                     if (extra && n_extra > 0) {
-                        int32_t seen_c[32];
-                        uint8_t seen_m[32];
+                        int32_t seen_c[64];
+                        uint8_t seen_m[64];
                         int32_t n_seen = 0;
                         for (int64_t qa = 0; qa < nq; ++qa) {
                             const int64_t c_q = c0 + qa;
@@ -814,7 +811,7 @@ static void qsa_build_kv_rows_grouped(sycl::queue * stream,
                                 }
                                 if (found >= 0) {
                                     seen_m[found] |= qbit;
-                                } else if (n_seen < 32) {
+                                } else if (n_seen < 64) {
                                     seen_c[n_seen] = c;
                                     seen_m[n_seen] = qbit;
                                     n_seen++;
@@ -912,10 +909,7 @@ bool ggml_sycl_flash_attn_ext_qsa_rows_direct_supported(int device, const ggml_t
     const int64_t n_top   = top_k->ne[0];
     const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
     const int64_t n_extra = extra ? extra->ne[0] : 0;
-    if (n_blk < 1 || n_blk > 8 || n_extra < 0 || n_extra > 8) {
-        return false;
-    }
-    if (blocks && extra && n_extra >= n_blk) {
+    if (n_blk < 1 || n_blk > 8 || n_extra < 0 || n_extra > 24) {
         return false;
     }
 
@@ -993,7 +987,7 @@ bool ggml_sycl_flash_attn_ext_qsa_rows_direct(ggml_backend_sycl_context & ctx, g
     const int64_t    q_ne3       = Q->ne[3];
     int64_t          nq_grp      = 1;
     if ((K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
-        pair_nq_env >= 2 && q_ne1 >= 2 && n_pick > 0 && n_pick <= 65536 && n_extra <= 8) {
+        pair_nq_env >= 2 && q_ne1 >= 2 && n_pick > 0 && n_pick <= 65536 && n_extra <= 24) {
         if (pair_nq_env >= 4 && q_ne1 >= 4 && 4 * G <= 32) {
             nq_grp = 4;
         } else if (2 * G <= 16) {

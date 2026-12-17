@@ -3,6 +3,8 @@
 #include "common.hpp"
 #include "ggml.h"
 #include "gated_delta_net.hpp"
+#include <mutex>
+#include <vector>
 #include <cmath>
 
 template <typename QKV_T>
@@ -240,7 +242,45 @@ struct gdn_replay_args {
     float           eps;
     float           qk_scale;
     const int32_t * pend_rows; // [n_seqs] cache row index when reading spk/spv/spgb directly
+
+    // optional extended replay + tree DFS: n_rep layout [65, n_seqs] = [n_r, rep_idx[0..31], tree_parent[0..31]]
+    bool            has_ext;
+    float *         fork_buf;  // [8, n_seqs, H, S_v, S_v] device scratch for tree state forks
 };
+
+struct gdn_fork_scratch {
+    dpct::queue_ptr stream = nullptr;
+    sycl::context   ctx;
+    sycl::device    dev;
+    float *         ptr    = nullptr;
+    size_t          elems  = 0;
+};
+
+static float * gdn_get_fork_buf(dpct::queue_ptr stream, size_t need_elems) {
+    static std::mutex mtx;
+    static std::vector<gdn_fork_scratch> pool;
+    std::lock_guard<std::mutex> lock(mtx);
+    for (auto & e : pool) {
+        if (e.stream == stream) {
+            if (e.elems < need_elems) {
+                if (e.ptr != nullptr) {
+                    sycl::free(e.ptr, e.ctx);
+                }
+                e.ptr   = sycl::malloc_device<float>(need_elems, e.dev, e.ctx);
+                e.elems = need_elems;
+            }
+            return e.ptr;
+        }
+    }
+    gdn_fork_scratch e;
+    e.stream = stream;
+    e.ctx    = stream->get_context();
+    e.dev    = stream->get_device();
+    e.ptr    = sycl::malloc_device<float>(need_elems, e.dev, e.ctx);
+    e.elems  = need_elems;
+    pool.push_back(e);
+    return e.ptr;
+}
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD
 // Zero-barrier (or 1-barrier for in-place direct pending cache replay) C=4 multi-column ESIMD GDN
@@ -391,7 +431,8 @@ static void launch_gated_delta_net_chunk_xmx_v16(const QKV_T *   q,
 
 
                 // Optional replay of kept pending tokens (e.g. DFlash2 prefill when n_r > 0; 0 cost when n_r == 0)
-                const int n_r = (rep.n_rep != nullptr) ? rep.n_rep[sequence] : 0;
+                const int32_t * nr_row = (rep.n_rep != nullptr) ? (rep.n_rep + (rep.has_ext ? (int64_t) sequence * 65 : (int64_t) sequence)) : nullptr;
+                const int n_r = (nr_row != nullptr) ? nr_row[0] : 0;
                 if (n_r > 0) {
                     const int     kb_g     = lid >> 1;
                     const int64_t p_seq    = (rep.pend_rows != nullptr) ? (int64_t) rep.pend_rows[sequence] : (int64_t) sequence;
@@ -399,7 +440,8 @@ static void launch_gated_delta_net_chunk_xmx_v16(const QKV_T *   q,
                     const float * pv_base  = rep.pv  + p_seq * rep.sv3 + (int64_t) h_idx * rep.sv1 + v0;
                     const float * pgb_base = rep.pgb + p_seq * rep.sg3 + (int64_t) h_idx * rep.sg1;
                     for (int rt = 0; rt < n_r; ++rt) {
-                        simd<float, 32> kt32 = block_load<float, 32>(pk_base + (int64_t) rt * rep.sk2 + sd_off);
+                        const int rslot = (rep.has_ext && rt < 32) ? nr_row[1 + rt] : rt;
+                        simd<float, 32> kt32 = block_load<float, 32>(pk_base + (int64_t) rslot * rep.sk2 + sd_off);
                         const simd<float, 16> kt0  = kt32.template select<16, 1>(0);
                         const simd<float, 16> kt1  = kt32.template select<16, 1>(16);
                         simd<float, 8> pdot;
@@ -415,9 +457,9 @@ static void launch_gated_delta_net_chunk_xmx_v16(const QKV_T *   q,
                             slm_block_load<float, 8>(SLM_LOWER + (uint32_t) ((v8_s * 4 + 1) * 32)) +
                             slm_block_load<float, 8>(SLM_LOWER + (uint32_t) ((v8_s * 4 + 2) * 32)) +
                             slm_block_load<float, 8>(SLM_LOWER + (uint32_t) ((v8_s * 4 + 3) * 32));
-                        const float g_val    = sycl::ext::intel::esimd::exp(simd<float, 1>(pgb_base[(int64_t) rt * rep.sg2]))[0];
-                        const float beta_val = pgb_base[(int64_t) (rep.n_pend + rt) * rep.sg2];
-                        const simd<float, 8> vv = block_load<float, 8>(pv_base + (int64_t) rt * rep.sv2 + sv_off);
+                        const float g_val    = sycl::ext::intel::esimd::exp(simd<float, 1>(pgb_base[(int64_t) rslot * rep.sg2]))[0];
+                        const float beta_val = pgb_base[(int64_t) (rep.n_pend + rslot) * rep.sg2];
+                        const simd<float, 8> vv = block_load<float, 8>(pv_base + (int64_t) rslot * rep.sv2 + sv_off);
                         const simd<float, 8> d  = (vv - g_val * dot) * beta_val;
 #pragma unroll
                         for (int i = 0; i < 8; ++i) {
@@ -1000,7 +1042,8 @@ static void launch_gated_delta_net_chunk_xmx_v32(const QKV_T *   q,
 
 
                 // Optional replay of kept pending tokens (e.g. DFlash2 prefill when n_r > 0; 0 cost when n_r == 0)
-                const int n_r = (rep.n_rep != nullptr) ? rep.n_rep[sequence] : 0;
+                const int32_t * nr_row = (rep.n_rep != nullptr) ? (rep.n_rep + (rep.has_ext ? (int64_t) sequence * 65 : (int64_t) sequence)) : nullptr;
+                const int n_r = (nr_row != nullptr) ? nr_row[0] : 0;
                 if (n_r > 0) {
                     const int     kb_g     = lid >> 1;
                     const int64_t p_seq    = (rep.pend_rows != nullptr) ? (int64_t) rep.pend_rows[sequence] : (int64_t) sequence;
@@ -1008,7 +1051,8 @@ static void launch_gated_delta_net_chunk_xmx_v32(const QKV_T *   q,
                     const float * pv_base  = rep.pv  + p_seq * rep.sv3 + (int64_t) h_idx * rep.sv1 + v0;
                     const float * pgb_base = rep.pgb + p_seq * rep.sg3 + (int64_t) h_idx * rep.sg1;
                     for (int rt = 0; rt < n_r; ++rt) {
-                        simd<float, 32> kt32 = block_load<float, 32>(pk_base + (int64_t) rt * rep.sk2 + sd_off);
+                        const int rslot = (rep.has_ext && rt < 32) ? nr_row[1 + rt] : rt;
+                        simd<float, 32> kt32 = block_load<float, 32>(pk_base + (int64_t) rslot * rep.sk2 + sd_off);
                         const simd<float, 16> kt0  = kt32.template select<16, 1>(0);
                         const simd<float, 16> kt1  = kt32.template select<16, 1>(16);
                         simd<float, 8> pdot0, pdot1;
@@ -1032,10 +1076,10 @@ static void launch_gated_delta_net_chunk_xmx_v32(const QKV_T *   q,
                             slm_block_load<float, 8>(SLM_LOWER + 256u + (uint32_t) ((v8_s * 4 + 1) * 32)) +
                             slm_block_load<float, 8>(SLM_LOWER + 256u + (uint32_t) ((v8_s * 4 + 2) * 32)) +
                             slm_block_load<float, 8>(SLM_LOWER + 256u + (uint32_t) ((v8_s * 4 + 3) * 32));
-                        const float g_val    = sycl::ext::intel::esimd::exp(simd<float, 1>(pgb_base[(int64_t) rt * rep.sg2]))[0];
-                        const float beta_val = pgb_base[(int64_t) (rep.n_pend + rt) * rep.sg2];
-                        const simd<float, 8> vv0 = block_load<float, 8>(pv_base + (int64_t) rt * rep.sv2 + sv_off);
-                        const simd<float, 8> vv1 = block_load<float, 8>(pv_base + (int64_t) rt * rep.sv2 + 16 + sv_off);
+                        const float g_val    = sycl::ext::intel::esimd::exp(simd<float, 1>(pgb_base[(int64_t) rslot * rep.sg2]))[0];
+                        const float beta_val = pgb_base[(int64_t) (rep.n_pend + rslot) * rep.sg2];
+                        const simd<float, 8> vv0 = block_load<float, 8>(pv_base + (int64_t) rslot * rep.sv2 + sv_off);
+                        const simd<float, 8> vv1 = block_load<float, 8>(pv_base + (int64_t) rslot * rep.sv2 + 16 + sv_off);
                         const simd<float, 8> d0  = (vv0 - g_val * dot0) * beta_val;
                         const simd<float, 8> d1  = (vv1 - g_val * dot1) * beta_val;
 #pragma unroll
@@ -1548,16 +1592,18 @@ static void launch_gated_delta_net_esimd_c4_replay(const QKV_T *         q,
             float * state_col0 = state + head * S_v * S_v + (int64_t) col0 * S_v;
 
             // 1) Replay kept pending tokens (no attn output)
-            const int     n_r      = rep.n_rep[sequence];
+            const int32_t * nr_row = rep.n_rep + (rep.has_ext ? (int64_t) sequence * 65 : (int64_t) sequence);
+            const int     n_r      = nr_row[0];
             const int64_t p_seq    = DIRECT_PEND ? (int64_t) rep.pend_rows[sequence] : (int64_t) sequence;
             const float * pk_base  = rep.pk  + p_seq * rep.sk3 + (int64_t) iq1   * rep.sk1;
             const float * pv_base  = rep.pv  + p_seq * rep.sv3 + (int64_t) h_idx * rep.sv1 + col0;
             const float * pgb_base = rep.pgb + p_seq * rep.sg3 + (int64_t) h_idx * rep.sg1;
             for (int t = 0; t < n_r; ++t) {
-                const simd<float, S_v> k_t = block_load<float, S_v>(pk_base + (int64_t) t * rep.sk2);
-                const simd<float, 4>   vv  = block_load<float, 4>(pv_base + (int64_t) t * rep.sv2);
-                const float g_val          = sycl::ext::intel::esimd::exp(pgb_base[(int64_t) t * rep.sg2]);
-                const float beta_val       = pgb_base[(int64_t) (rep.n_pend + t) * rep.sg2];
+                const int rslot = (rep.has_ext && t < 32) ? nr_row[1 + t] : t;
+                const simd<float, S_v> k_t = block_load<float, S_v>(pk_base + (int64_t) rslot * rep.sk2);
+                const simd<float, 4>   vv  = block_load<float, 4>(pv_base + (int64_t) rslot * rep.sv2);
+                const float g_val          = sycl::ext::intel::esimd::exp(pgb_base[(int64_t) rslot * rep.sg2]);
+                const float beta_val       = pgb_base[(int64_t) (rep.n_pend + rslot) * rep.sg2];
 
                 const float d0 = ((float) vv[0] - g_val * reduce<float>(s0 * k_t, std::plus<>())) * beta_val;
                 const float d1 = ((float) vv[1] - g_val * reduce<float>(s1 * k_t, std::plus<>())) * beta_val;
@@ -1593,7 +1639,86 @@ static void launch_gated_delta_net_esimd_c4_replay(const QKV_T *         q,
             const float * g_base    = g + (int64_t) sequence * sb3 + (int64_t) h_idx * sb1;
             const float * b_base    = beta + (int64_t) sequence * sb3 + (int64_t) h_idx * sb1;
 
+            bool is_tree = false;
+            int8_t save_slot[16];
+            int8_t load_slot[16];
+            int8_t root_slot = -1;
+            const int64_t fork_slot_stride = n_seqs * H * S_v * S_v;
+            float * fork_head = (rep.fork_buf != nullptr)
+                ? (rep.fork_buf + head * S_v * S_v + (int64_t) col0 * S_v)
+                : nullptr;
+            if (rep.has_ext && fork_head != nullptr && n_tokens >= 2 && n_tokens <= 16) {
+                const int32_t * tp_src = nr_row + 33;
+                int8_t tp[16];
+                for (int t = 0; t < (int) n_tokens; ++t) {
+                    const int p = tp_src[t];
+                    tp[t] = (int8_t) p;
+                    if (p != t - 1) {
+                        is_tree = true;
+                    }
+                }
+                if (is_tree) {
+                    int8_t last_reload[16];
+                    for (int i = 0; i < (int) n_tokens; ++i) {
+                        save_slot[i]   = -1;
+                        load_slot[i]   = -1;
+                        last_reload[i] = -1;
+                    }
+                    int8_t root_last = -1;
+                    for (int t = 1; t < (int) n_tokens; ++t) {
+                        const int p = (int) tp[t];
+                        if (p == -1) {
+                            root_last = (int8_t) t;
+                        } else if (p != t - 1) {
+                            last_reload[p] = (int8_t) t;
+                        }
+                    }
+                    uint32_t used_mask = 0;
+                    if (root_last >= 0) {
+                        used_mask |= 1u;
+                        root_slot = 0;
+                    }
+                    for (int t = 0; t < (int) n_tokens; ++t) {
+                        const int p = (int) tp[t];
+                        if (t > 0 && p != t - 1) {
+                            const int8_t sl = (p == -1) ? root_slot : save_slot[p];
+                            load_slot[t] = sl;
+                            if (p == -1) {
+                                if (t == root_last) used_mask &= ~(1u << sl);
+                            } else {
+                                if (t == last_reload[p]) used_mask &= ~(1u << sl);
+                            }
+                        }
+                        if (last_reload[t] >= 0) {
+                            int8_t sl = 0;
+                            for (int s = 0; s < 8; ++s) {
+                                if ((used_mask & (1u << s)) == 0) {
+                                    used_mask |= (1u << s);
+                                    sl = (int8_t) s;
+                                    break;
+                                }
+                            }
+                            save_slot[t] = sl;
+                        }
+                    }
+                    if (root_slot >= 0) {
+                        float * fp = fork_head + (int64_t) root_slot * fork_slot_stride;
+                        block_store<float, S_v>(fp,           s0);
+                        block_store<float, S_v>(fp + S_v,     s1);
+                        block_store<float, S_v>(fp + 2 * S_v, s2);
+                        block_store<float, S_v>(fp + 3 * S_v, s3);
+                    }
+                }
+            }
+
             for (int t = 0; t < (int) n_tokens; ++t) {
+                if (is_tree && load_slot[t] >= 0) {
+                    const float * fp = fork_head + (int64_t) load_slot[t] * fork_slot_stride;
+                    s0 = block_load<float, S_v>(fp);
+                    s1 = block_load<float, S_v>(fp + S_v);
+                    s2 = block_load<float, S_v>(fp + 2 * S_v);
+                    s3 = block_load<float, S_v>(fp + 3 * S_v);
+                }
                 simd<float, S_v> q_t = gdn_load_f32<QKV_T, S_v>(q_base + (int64_t) t * sq2);
                 simd<float, S_v> k_t = gdn_load_f32<QKV_T, S_v>(k_base + (int64_t) t * sk2);
                 if constexpr (PROLOGUE) {
@@ -1634,6 +1759,14 @@ static void launch_gated_delta_net_esimd_c4_replay(const QKV_T *         q,
                 out4[2] = reduce<float>(s2 * q_t, std::plus<>()) * scale;
                 out4[3] = reduce<float>(s3 * q_t, std::plus<>()) * scale;
                 block_store<float, 4>(attn_base + (int64_t) t * S_v * H, out4);
+
+                if (is_tree && save_slot[t] >= 0) {
+                    float * fp = fork_head + (int64_t) save_slot[t] * fork_slot_stride;
+                    block_store<float, S_v>(fp,           s0);
+                    block_store<float, S_v>(fp + S_v,     s1);
+                    block_store<float, S_v>(fp + 2 * S_v, s2);
+                    block_store<float, S_v>(fp + 3 * S_v, s3);
+                }
             }
 
             if (!rep.keep) {
@@ -1715,19 +1848,21 @@ void gated_delta_net_sycl(const QKV_T *     q,
 
     if constexpr (replay) {
         // the same state update as the main loop below, without the attention output
-        const int     n_r = rep.n_rep[sequence];
+        const int32_t * nr_row = rep.n_rep + (rep.has_ext ? (int64_t) sequence * 65 : (int64_t) sequence);
+        const int       n_r    = nr_row[0];
         const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1 + lane;
         const float * pv  = rep.pv  + sequence * rep.sv3 + h_idx * rep.sv1 + col0;
         const float * pgb = rep.pgb + sequence * rep.sg3 + h_idx * rep.sg1;
 
         for (int t = 0; t < n_r; t++) {
-            const float * g_t      = pgb + t * rep.sg2;
-            const float   beta_val = pgb[(rep.n_pend + t) * rep.sg2];
+            const int     rslot    = (rep.has_ext && t < 32) ? nr_row[1 + t] : t;
+            const float * g_t      = pgb + rslot * rep.sg2;
+            const float   beta_val = pgb[(rep.n_pend + rslot) * rep.sg2];
 
             float k_reg[rows_per_lane];
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
-                k_reg[r] = pk[t * rep.sk2 + r * warp_size];
+                k_reg[r] = pk[rslot * rep.sk2 + r * warp_size];
             }
 
             if constexpr (!KDA) {
@@ -1740,7 +1875,7 @@ void gated_delta_net_sycl(const QKV_T *     q,
                         kv_shard += s_shard[c][r] * k_reg[r];
                     }
                     const float kv_col    = warp_reduce_sum<warp_size>(kv_shard);
-                    const float delta_col = (pv[t * rep.sv2 + c] - g_val * kv_col) * beta_val;
+                    const float delta_col = (pv[rslot * rep.sv2 + c] - g_val * kv_col) * beta_val;
 #pragma unroll
                     for (int r = 0; r < rows_per_lane; r++) {
                         s_shard[c][r] = g_val * s_shard[c][r] + k_reg[r] * delta_col;
@@ -1760,7 +1895,7 @@ void gated_delta_net_sycl(const QKV_T *     q,
                         kv_shard += g_reg[r] * s_shard[c][r] * k_reg[r];
                     }
                     const float kv_col    = warp_reduce_sum<warp_size>(kv_shard);
-                    const float delta_col = (pv[t * rep.sv2 + c] - kv_col) * beta_val;
+                    const float delta_col = (pv[rslot * rep.sv2 + c] - kv_col) * beta_val;
 #pragma unroll
                     for (int r = 0; r < rows_per_lane; r++) {
                         s_shard[c][r] = g_reg[r] * s_shard[c][r] + k_reg[r] * delta_col;
@@ -2185,13 +2320,19 @@ static void ggml_sycl_op_gated_delta_net_impl_t(ggml_backend_sycl_context & ctx,
         GGML_ASSERT(K == 1);
         GGML_ASSERT(src_pv != nullptr && src_pgb != nullptr && src_nr != nullptr);
         GGML_ASSERT(src_pk->type == GGML_TYPE_F32 && src_pv->type == GGML_TYPE_F32 && src_pgb->type == GGML_TYPE_F32);
-        GGML_ASSERT(src_nr->type == GGML_TYPE_I32 && ggml_is_contiguous(src_nr) && ggml_nelements(src_nr) == n_seqs);
+        const bool has_ext = (src_nr->ne[0] == 65 && src_nr->ne[1] == n_seqs);
+        GGML_ASSERT(src_nr->type == GGML_TYPE_I32 && ggml_is_contiguous(src_nr) &&
+                    (ggml_nelements(src_nr) == n_seqs || has_ext));
         GGML_ASSERT(src_pk->nb[0] == sizeof(float) && src_pv->nb[0] == sizeof(float) && src_pgb->nb[0] == sizeof(float));
 
         rep.pk        = use_dir_pend ? pro->pend_k : (const float *) src_pk->data;
         rep.pv        = use_dir_pend ? pro->pend_v : (const float *) src_pv->data;
         rep.pgb       = use_dir_pend ? pro->pend_gb : (const float *) src_pgb->data;
         rep.n_rep     = (const int32_t *) src_nr->data;
+        rep.has_ext   = has_ext;
+        rep.fork_buf  = (has_ext && n_tokens >= 2 && n_tokens <= 16)
+            ? gdn_get_fork_buf(stream, (size_t) 8 * (size_t) n_seqs * (size_t) H * (size_t) S_v * (size_t) S_v)
+            : nullptr;
         rep.sk1       = src_pk->nb[1] / sizeof(float);
         rep.sk2       = src_pk->nb[2] / sizeof(float);
         rep.sk3       = use_dir_pend ? pro->psk3 : (src_pk->nb[3] / sizeof(float));

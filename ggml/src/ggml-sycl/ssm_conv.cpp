@@ -426,6 +426,46 @@ inline void ggml_sycl_op_ssm_conv_t(ggml_backend_sycl_context & ctx, ggml_tensor
 
         GGML_ASSERT(src_data && weights && dst_data);
 
+        const int32_t * tp = (dst->src[2] != nullptr && n_t <= 16 && d_conv <= 16)
+            ? static_cast<const int32_t *>(dst->src[2]->data)
+            : nullptr;
+        if (tp != nullptr) {
+            const size_t total_work = static_cast<size_t>(d_inner) * static_cast<size_t>(n_t) * static_cast<size_t>(n_s);
+            const size_t wg         = 256;
+            const size_t gsz        = ((total_work + wg - 1) / wg) * wg;
+            q->parallel_for(nd_range<1>(range<1>(gsz), range<1>(wg)), [=](nd_item<1> item) {
+                const size_t idx = item.get_global_id(0);
+                if (idx >= total_work) {
+                    return;
+                }
+                const int token   = static_cast<int>(idx % n_t);
+                const int channel = static_cast<int>((idx / n_t) % d_inner);
+                const int seq     = static_cast<int>(idx / (static_cast<size_t>(n_t) * static_cast<size_t>(d_inner)));
+
+                const T * s_chan = src_data
+                    + static_cast<size_t>(seq) * static_cast<size_t>(src_stride_seq)
+                    + static_cast<size_t>(channel) * static_cast<size_t>(src_stride_inner);
+                const float * c = weights + static_cast<size_t>(channel) * static_cast<size_t>(d_conv);
+
+                float sumf = 0.0f;
+                int cur = token;
+                for (int k = d_conv - 1; k >= 0; --k) {
+                    const int col = (d_conv - 1) + cur;
+                    sumf += ssm_load_f32(s_chan[col]) * c[k];
+                    cur = (cur >= 0) ? tp[cur] : (cur - 1);
+                }
+                if (bias != nullptr) {
+                    sumf += bias[channel];
+                }
+                const size_t dst_idx =
+                    static_cast<size_t>(seq) * static_cast<size_t>(dst_stride_seq) +
+                    static_cast<size_t>(token) * static_cast<size_t>(dst_stride_token) +
+                    static_cast<size_t>(channel);
+                dst_data[dst_idx] = ssm_store_from_f32<T>(apply_silu ? op_silu(sumf) : sumf);
+            });
+            return;
+        }
+
         kernel_ssm_conv<T>(
             *q,
             src_data,
@@ -1438,6 +1478,9 @@ void ggml_sycl_ssm_conv_replay(ggml_backend_sycl_context & ctx, const ggml_sycl_
         bias_p = static_cast<const float *>(bt->data);
     }
     const bool apply_silu = m.apply_silu;
+    const int32_t * tp_p  = (m.conv->src[2] != nullptr && n_t <= 16)
+        ? static_cast<const int32_t *>(m.conv->src[2]->data)
+        : nullptr;
 
     const size_t total = (size_t) channels * (size_t) n_seqs;
     const size_t wg    = 256;
@@ -1480,17 +1523,37 @@ void ggml_sycl_ssm_conv_replay(ggml_backend_sycl_context & ctx, const ggml_sycl_
         const float * xp = x_p + (int64_t) s * x_st2 + c;
         float *       op = out_p + (int64_t) s * out_st2 + c;
 
-        for (int t = 0; t < n_t; ++t) {
-            const float xt = xp[(int64_t) t * x_st1];
-            const int col  = 3 + t;
-            if (col >= tail_c0) {
-                hdst[(int64_t) (col - tail_c0) * hdst_st1] = xt;
+        if (tp_p != nullptr) {
+            float hist_reg[19];
+            hist_reg[0] = w0;
+            hist_reg[1] = w1;
+            hist_reg[2] = w2;
+            for (int t = 0; t < n_t; ++t) {
+                const float xt = xp[(int64_t) t * x_st1];
+                hist_reg[3 + t] = xt;
+                const int col   = 3 + t;
+                if (col >= tail_c0) {
+                    hdst[(int64_t) (col - tail_c0) * hdst_st1] = xt;
+                }
+                const int p1 = tp_p[t];
+                const int p2 = (p1 >= 0) ? tp_p[p1] : (p1 - 1);
+                const int p3 = (p2 >= 0) ? tp_p[p2] : (p2 - 1);
+                float sum = hist_reg[3 + p3] * k0 + hist_reg[3 + p2] * k1 + hist_reg[3 + p1] * k2 + xt * k3 + bval;
+                op[(int64_t) t * out_st1] = apply_silu ? op_silu(sum) : sum;
             }
-            float sum = w0 * k0 + w1 * k1 + w2 * k2 + xt * k3 + bval;
-            op[(int64_t) t * out_st1] = apply_silu ? op_silu(sum) : sum;
-            w0 = w1;
-            w1 = w2;
-            w2 = xt;
+        } else {
+            for (int t = 0; t < n_t; ++t) {
+                const float xt = xp[(int64_t) t * x_st1];
+                const int col  = 3 + t;
+                if (col >= tail_c0) {
+                    hdst[(int64_t) (col - tail_c0) * hdst_st1] = xt;
+                }
+                float sum = w0 * k0 + w1 * k1 + w2 * k2 + xt * k3 + bval;
+                op[(int64_t) t * out_st1] = apply_silu ? op_silu(sum) : sum;
+                w0 = w1;
+                w1 = w2;
+                w2 = xt;
+            }
         }
     });
 }

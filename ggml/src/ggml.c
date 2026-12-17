@@ -6638,7 +6638,7 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
         GGML_ASSERT(pend_k->ne[0]  == k->ne[0] && pend_k->ne[1]  == k->ne[1] && pend_k->ne[3]  == n_seqs);
         GGML_ASSERT(pend_v->ne[0]  == S_v      && pend_v->ne[1]  == H        && pend_v->ne[2]  == n_pend   && pend_v->ne[3]  == n_seqs);
         GGML_ASSERT(pend_gb->ne[0] == g->ne[0] && pend_gb->ne[1] == H        && pend_gb->ne[2] == 2*n_pend && pend_gb->ne[3] == n_seqs);
-        GGML_ASSERT(ggml_is_contiguous(n_rep) && ggml_nelements(n_rep) == n_seqs);
+        GGML_ASSERT(ggml_is_contiguous(n_rep) && (ggml_nelements(n_rep) == n_seqs || (n_rep->ne[0] == 65 && n_rep->ne[1] == n_seqs)));
 
         ggml_set_op_params_i32(result, 1, (int32_t) n_pend);
         ggml_set_op_params_i32(result, 2, keep ? 1 : 0);

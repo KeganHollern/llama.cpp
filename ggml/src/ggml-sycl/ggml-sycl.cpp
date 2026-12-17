@@ -11859,10 +11859,13 @@ static inline void ggml_sycl_prescan_fingerprint(const ggml_cgraph * cgraph, uin
             h2 = ggml_sycl_mix64(h2, (uintptr_t) s1->data ^ ((uint64_t) s1->ne[0] << 1));
         }
         if (n->op == GGML_OP_GATED_DELTA_NET) {
-            for (int s = 4; s < 7; ++s) {
+            for (int s = 4; s < 10; ++s) {
                 const ggml_tensor * ss = n->src[s];
-                h2 = ggml_sycl_mix64(h2, (uintptr_t) ss ^ (ss ? (uintptr_t) ss->data : 0ULL));
+                h2 = ggml_sycl_mix64(h2, (uintptr_t) ss ^ (ss ? ((uintptr_t) ss->data ^ ((uint64_t) ss->ne[0] << 1)) : 0ULL));
             }
+        } else if (n->op == GGML_OP_SSM_CONV && n->src[2] != nullptr) {
+            const ggml_tensor * s2 = n->src[2];
+            h2 = ggml_sycl_mix64(h2, (uintptr_t) s2 ^ (uintptr_t) s2->data ^ ((uint64_t) s2->ne[0] << 1));
         }
         if (n->op == GGML_OP_GET_ROWS || n->op == GGML_OP_FILL || n->op == GGML_OP_TOP_K_MASK ||
             n->op == GGML_OP_CUSTOM || n->op == GGML_OP_CONCAT || n->op == GGML_OP_RMS_NORM ||
@@ -13649,7 +13652,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 const ggml_tensor * bias_t = crm.add ? ((crm.add->src[0] == crm.conv) ? crm.add->src[1] : crm.add->src[0]) : nullptr;
                 const ggml_tensor * cr_deps[] = {
                     crm.win_get_rows->src[0], crm.win_get_rows->src[1], crm.concat->src[1],
-                    crm.cpy->src[1], crm.conv->src[1], bias_t, hr_src, hr_idx
+                    crm.cpy->src[1], crm.conv->src[1], crm.conv->src[2], bias_t, hr_src, hr_idx
                 };
                 for (const ggml_tensor * t : cr_deps) {
                     add_compute_dep(t, crm.out);
