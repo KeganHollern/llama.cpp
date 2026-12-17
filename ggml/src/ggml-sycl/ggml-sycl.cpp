@@ -11801,15 +11801,127 @@ static int ggml_sycl_try_fuse_scale_tanh_scale(ggml_backend_sycl_context & ctx, 
 }
 
 
+struct ggml_sycl_li_gr_pair {
+    const ggml_tensor * k_src;
+    const ggml_tensor * k_rows;
+};
+
+struct ggml_sycl_prescan_plan {
+    uint64_t fp1 = 0;
+    uint64_t fp2 = 0;
+    int      n_nodes = -1;
+    std::vector<uint8_t> node_skip; // bit0=conv_gr bit1=li_gr bit2=gdn_pend_gr bit3=gdn_pro bit4=qsa_tkm bit5=const_fill bit6=conv_replay
+    std::unordered_set<const ggml_tensor *> skip_conv_get_rows;
+    std::unordered_map<const ggml_tensor *, float> const_fill_consumer_val;
+    std::unordered_map<const ggml_tensor *, ggml_sycl_li_gr_pair> li_get_rows_map;
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> fa_qsa_tkm_map;
+    std::unordered_map<const ggml_tensor *, std::pair<const ggml_tensor *, const ggml_tensor *>> fa_qsa_rows_map;
+    std::unordered_map<const ggml_tensor *, ggml_sycl_gated_delta_net_prologue> gdn_prologue_map;
+    std::unordered_map<const ggml_tensor *, ggml_sycl_conv_replay_match> conv_replay_at_conv;
+    bool has_const_fill  = false;
+    bool has_li_gr       = false;
+    bool has_fa_qsa_tkm  = false;
+    bool has_fa_qsa_rows = false;
+    bool has_gdn_pro     = false;
+    bool has_conv_replay = false;
+};
+
+static inline uint64_t ggml_sycl_mix64(uint64_t h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+static inline void ggml_sycl_prescan_fingerprint(const ggml_cgraph * cgraph, uint64_t & out_fp1, uint64_t & out_fp2) {
+    uint64_t h1 = ggml_sycl_mix64(0x243f6a8885a308d3ULL, (uint64_t) cgraph->n_nodes | ((uint64_t) cgraph->n_leafs << 32));
+    uint64_t h2 = ggml_sycl_mix64(0x13198a2e03707344ULL, ((uint64_t) g_ggml_sycl_enable_fusion << 1) | (uint64_t) g_ggml_sycl_fuse_conv_window);
+    const int n_nodes = cgraph->n_nodes;
+    for (int k = 0; k < n_nodes; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        const uint64_t meta = ((uint64_t) n->op) |
+                              ((uint64_t) n->type << 8) |
+                              ((uint64_t) n->flags << 16) |
+                              ((uint64_t) (uint32_t) n->op_params[0] << 32);
+        h1 = ggml_sycl_mix64(h1, (uintptr_t) n);
+        h1 = ggml_sycl_mix64(h1, meta);
+        h1 = ggml_sycl_mix64(h1, (uintptr_t) n->data ^ ((uintptr_t) n->view_src * 0x9e3779b97f4a7c15ULL) ^ (uint64_t) n->view_offs);
+        const uint64_t shape = (uint64_t) n->ne[0] ^ ((uint64_t) n->ne[1] << 17) ^ ((uint64_t) n->ne[2] << 34) ^ ((uint64_t) n->ne[3] << 51);
+        const uint64_t stride = (uint64_t) n->nb[0] ^ ((uint64_t) n->nb[1] << 16) ^ ((uint64_t) n->nb[2] << 32) ^ ((uint64_t) n->nb[3] << 48);
+        h2 = ggml_sycl_mix64(h2, shape ^ stride);
+        const ggml_tensor * s0 = n->src[0];
+        const ggml_tensor * s1 = n->src[1];
+        const ggml_tensor * s2 = n->src[2];
+        const ggml_tensor * s3 = n->src[3];
+        h2 = ggml_sycl_mix64(h2, (uintptr_t) s0 ^ ((uintptr_t) s1 << 7) ^ ((uintptr_t) s2 << 13) ^ ((uintptr_t) s3 << 19));
+        if (s0) {
+            h1 = ggml_sycl_mix64(h1, (uintptr_t) s0->data ^ ((uint64_t) s0->ne[0] << 1) ^ ((uint64_t) s0->ne[1] << 24));
+        }
+        if (s1) {
+            h2 = ggml_sycl_mix64(h2, (uintptr_t) s1->data ^ ((uint64_t) s1->ne[0] << 1));
+        }
+        if (n->op == GGML_OP_GATED_DELTA_NET) {
+            for (int s = 4; s < 7; ++s) {
+                const ggml_tensor * ss = n->src[s];
+                h2 = ggml_sycl_mix64(h2, (uintptr_t) ss ^ (ss ? (uintptr_t) ss->data : 0ULL));
+            }
+        }
+        if (n->op == GGML_OP_GET_ROWS || n->op == GGML_OP_FILL || n->op == GGML_OP_TOP_K_MASK ||
+            n->op == GGML_OP_CUSTOM || n->op == GGML_OP_CONCAT || n->op == GGML_OP_RMS_NORM ||
+            n->op == GGML_OP_SCALE || n->op == GGML_OP_CPY || n->op == GGML_OP_CONT) {
+            h2 = ggml_sycl_mix64(h2, (uint64_t) ggml_node_get_use_count(cgraph, k) ^
+                                     ((uint64_t) (uint32_t) n->op_params[1] << 16) ^
+                                     ((uint64_t) (uint32_t) n->op_params[2] << 40));
+        }
+    }
+    out_fp1 = h1;
+    out_fp2 = h2;
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     sycl_ctx->q8_1_cache.invalidate();
     struct q8_1_end_guard {
         ggml_backend_sycl_context * ctx;
         ~q8_1_end_guard() { ctx->q8_1_cache.invalidate(); }
     } q8_end { sycl_ctx };
+    static const int use_prescan_cache = ggml_sycl_get_env("GGML_SYCL_PRESCAN_CACHE", 1);
+    struct ggml_sycl_prescan_cache_tls {
+        std::unordered_map<const ggml_cgraph *, ggml_sycl_prescan_plan> plans;
+    };
+    thread_local ggml_sycl_prescan_cache_tls tls_prescan_cache;
+    ggml_sycl_prescan_plan local_plan;
+    ggml_sycl_prescan_plan * plan_ptr = &local_plan;
+    bool prescan_hit = false;
+    uint64_t fp1 = 0, fp2 = 0;
+    if (use_prescan_cache) {
+        ggml_sycl_prescan_fingerprint(cgraph, fp1, fp2);
+        auto it = tls_prescan_cache.plans.find(cgraph);
+        if (it != tls_prescan_cache.plans.end() &&
+            it->second.n_nodes == cgraph->n_nodes &&
+            it->second.fp1 == fp1 && it->second.fp2 == fp2) {
+            plan_ptr = &it->second;
+            prescan_hit = true;
+        } else {
+            if (tls_prescan_cache.plans.size() >= 4096) {
+                tls_prescan_cache.plans.clear();
+            }
+            plan_ptr = &tls_prescan_cache.plans[cgraph];
+            *plan_ptr = ggml_sycl_prescan_plan{};
+            plan_ptr->fp1 = fp1;
+            plan_ptr->fp2 = fp2;
+            plan_ptr->n_nodes = cgraph->n_nodes;
+        }
+    }
+    ggml_sycl_prescan_plan & plan = *plan_ptr;
+    auto & skip_conv_get_rows      = plan.skip_conv_get_rows;
+    auto & const_fill_consumer_val = plan.const_fill_consumer_val;
+    auto & li_get_rows_map         = plan.li_get_rows_map;
+    auto & fa_qsa_tkm_map          = plan.fa_qsa_tkm_map;
+    auto & fa_qsa_rows_map         = plan.fa_qsa_rows_map;
+    auto & gdn_prologue_map        = plan.gdn_prologue_map;
+    auto & conv_replay_at_conv     = plan.conv_replay_at_conv;
+
+    if (!prescan_hit) {
     // Pre-scan conv_window matches that can read directly from cache[rs_s_copy[0]] so we can
     // safely elide build_rs() GET_ROWS nodes whose only non-empty consumers are disjoint conv_windows.
-    std::unordered_set<const ggml_tensor *> skip_conv_get_rows;
     if (g_ggml_sycl_fuse_conv_window && g_ggml_sycl_enable_fusion) {
         struct gr_conv_group {
             int                                     gr_idx        = -1;
@@ -11893,7 +12005,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
     }
     std::unordered_set<const ggml_tensor *> skip_const_fill;
-    std::unordered_map<const ggml_tensor *, float> const_fill_consumer_val;
     {
         static const int fuse_qsa = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA", 15);
         if (g_ggml_sycl_enable_fusion && (fuse_qsa & 4)) {
@@ -11931,11 +12042,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 
     // Pre-scan GET_ROWS -> [optional RESHAPE] -> LIGHTNING_INDEXER fusion (read Q8_0/F16/etc. pooled K directly)
     std::unordered_set<const ggml_tensor *> skip_li_get_rows;
-    struct ggml_sycl_li_gr_pair {
-        const ggml_tensor * k_src;
-        const ggml_tensor * k_rows;
-    };
-    std::unordered_map<const ggml_tensor *, ggml_sycl_li_gr_pair> li_get_rows_map;
     {
         static const int fuse_li_gr = ggml_sycl_get_env("GGML_SYCL_FUSE_LI_GET_ROWS", 1);
         if (g_ggml_sycl_enable_fusion && fuse_li_gr) {
@@ -12027,8 +12133,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     // Pre-scan TOP_K_MASK(const 0.0f) -> [optional RESHAPE] -> FLASH_ATTN_EXT direct QSA bypass
     // and ggml_internal_top_k_rows (I32 + F16) -> FLASH_ATTN_EXT(kv_rows) direct QSA bypass
     std::unordered_set<const ggml_tensor *> skip_qsa_tkm;
-    std::unordered_map<const ggml_tensor *, const ggml_tensor *> fa_qsa_tkm_map;
-    std::unordered_map<const ggml_tensor *, std::pair<const ggml_tensor *, const ggml_tensor *>> fa_qsa_rows_map;
     {
         static const int fuse_qsa_tkm_fa = ggml_sycl_get_env("GGML_SYCL_FUSE_QSA_TKM_FA", 1);
         if (g_ggml_sycl_enable_fusion && fuse_qsa_tkm_fa) {
@@ -12190,7 +12294,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     // Pre-scan GDN prologue (q/k RMS_NORM+SCALE) and direct pending-cache replay (GET_ROWS spk/spv/spgb -> GDN)
     std::unordered_set<const ggml_tensor *> skip_gdn_prologue_nodes;
     std::unordered_set<const ggml_tensor *> skip_gdn_pend_get_rows;
-    std::unordered_map<const ggml_tensor *, ggml_sycl_gated_delta_net_prologue> gdn_prologue_map;
     {
         static const int fuse_gdn_pro  = ggml_sycl_get_env("GGML_SYCL_GDN_PROLOGUE", 1);
         static const int fuse_gdn_pend = ggml_sycl_get_env("GGML_SYCL_GDN_DIRECT_PEND", 1);
@@ -12436,7 +12539,6 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
 
     // Pre-scan build_conv_state_replay() + SSM_CONV [+ ADD] [+ SILU] matches
     std::unordered_set<const ggml_tensor *>                     skip_conv_replay_nodes;
-    std::unordered_map<const ggml_tensor *, ggml_sycl_conv_replay_match> conv_replay_at_conv;
     if (g_ggml_sycl_fuse_conv_window && g_ggml_sycl_enable_fusion) {
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             const ggml_tensor * n = cgraph->nodes[i];
@@ -12456,6 +12558,38 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
     }
 
+
+        plan.node_skip.assign((size_t) cgraph->n_nodes, 0);
+        const bool any_conv_gr = !skip_conv_get_rows.empty();
+        const bool any_li_gr   = !skip_li_get_rows.empty();
+        const bool any_gdn_pgr = !skip_gdn_pend_get_rows.empty();
+        const bool any_gdn_pro = !skip_gdn_prologue_nodes.empty();
+        const bool any_qsa_tkm = !skip_qsa_tkm.empty();
+        const bool any_cfill   = !skip_const_fill.empty();
+        const bool any_creplay = !skip_conv_replay_nodes.empty();
+        if (any_conv_gr || any_li_gr || any_gdn_pgr || any_gdn_pro || any_qsa_tkm || any_cfill || any_creplay) {
+            for (int k = 0; k < cgraph->n_nodes; ++k) {
+                const ggml_tensor * nk = cgraph->nodes[k];
+                uint8_t m = 0;
+                if (nk->op == GGML_OP_GET_ROWS) {
+                    if (any_conv_gr && skip_conv_get_rows.count(nk)) m |= 1;
+                    if (any_li_gr   && skip_li_get_rows.count(nk))   m |= 2;
+                    if (any_gdn_pgr && skip_gdn_pend_get_rows.count(nk)) m |= 4;
+                }
+                if (any_gdn_pro && skip_gdn_prologue_nodes.count(nk)) m |= 8;
+                if (any_qsa_tkm && (nk->op == GGML_OP_TOP_K_MASK || nk->op == GGML_OP_CUSTOM) && skip_qsa_tkm.count(nk)) m |= 16;
+                if (any_cfill   && nk->op == GGML_OP_FILL && skip_const_fill.count(nk)) m |= 32;
+                if (any_creplay && skip_conv_replay_nodes.count(nk)) m |= 64;
+                plan.node_skip[(size_t) k] = m;
+            }
+        }
+        plan.has_const_fill  = !const_fill_consumer_val.empty();
+        plan.has_li_gr       = !li_get_rows_map.empty();
+        plan.has_fa_qsa_tkm  = !fa_qsa_tkm_map.empty();
+        plan.has_fa_qsa_rows = !fa_qsa_rows_map.empty();
+        plan.has_gdn_pro     = !gdn_prologue_map.empty();
+        plan.has_conv_replay = !conv_replay_at_conv.empty();
+    }
     ggml_sycl_conv_window_match conv_window;
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
@@ -12465,20 +12599,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if (node->op == GGML_OP_GET_ROWS &&
-            (skip_conv_get_rows.count(node) || skip_li_get_rows.count(node) || skip_gdn_pend_get_rows.count(node))) {
-            continue;
-        }
-        if (!skip_gdn_prologue_nodes.empty() && skip_gdn_prologue_nodes.count(node)) {
-            continue;
-        }
-        if ((node->op == GGML_OP_TOP_K_MASK || node->op == GGML_OP_CUSTOM) && skip_qsa_tkm.count(node)) {
-            continue;
-        }
-        if (node->op == GGML_OP_FILL && skip_const_fill.count(node)) {
-            continue;
-        }
-        if (!skip_conv_replay_nodes.empty() && skip_conv_replay_nodes.count(node)) {
+        if (plan.node_skip[(size_t) i] != 0) {
             continue;
         }
         const int q8_op_start_i = i;
@@ -12571,11 +12692,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     if (ggml_sycl_is_view_or_noop(nj) || (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
                         continue;
                     }
-                    if (!skip_conv_replay_nodes.empty() && skip_conv_replay_nodes.count(nj)) {
-                        continue;
-                    }
-                    if (nj->op == GGML_OP_GET_ROWS &&
-                        (skip_conv_get_rows.count(nj) || skip_li_get_rows.count(nj) || skip_gdn_pend_get_rows.count(nj))) {
+                    if (plan.node_skip[(size_t) j] & (1 | 2 | 4 | 64)) {
                         continue;
                     }
                     if (nj->op != GGML_OP_GET_ROWS || nj->type != GGML_TYPE_F32 ||
@@ -12649,14 +12766,14 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 continue;
             }
         }
-        if (node->op == GGML_OP_TOP_K_MASK) {
+        if (plan.has_const_fill && node->op == GGML_OP_TOP_K_MASK) {
             auto it_cf = const_fill_consumer_val.find(node);
             if (it_cf != const_fill_consumer_val.end()) {
                 ggml_sycl_op_top_k_mask(*sycl_ctx, node, true, it_cf->second);
                 continue;
             }
         }
-        if (node->op == GGML_OP_LIGHTNING_INDEXER) {
+        if ((plan.has_const_fill || plan.has_li_gr) && node->op == GGML_OP_LIGHTNING_INDEXER) {
             auto it_cf = const_fill_consumer_val.find(node);
             auto it_gr = li_get_rows_map.find(node);
             if (it_cf != const_fill_consumer_val.end() || it_gr != li_get_rows_map.end()) {
@@ -12668,7 +12785,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 continue;
             }
         }
-        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+        if ((plan.has_fa_qsa_rows || plan.has_fa_qsa_tkm) && node->op == GGML_OP_FLASH_ATTN_EXT) {
             auto it_qsa_rows = fa_qsa_rows_map.find(node);
             if (it_qsa_rows != fa_qsa_rows_map.end()) {
                 if (ggml_sycl_flash_attn_ext_qsa_rows_direct(*sycl_ctx, node, it_qsa_rows->second.first)) {
@@ -12695,8 +12812,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (node->op == GGML_OP_GATED_DELTA_NET) {
             ggml_sycl_gated_delta_net_fused_cache fused_state_cpy;
             const int gdn_nodes_to_skip = ggml_sycl_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
-            auto it_gpro = gdn_prologue_map.find(node);
-            if (it_gpro != gdn_prologue_map.end()) {
+            auto it_gpro = plan.has_gdn_pro ? gdn_prologue_map.find(node) : gdn_prologue_map.end();
+            if (plan.has_gdn_pro && it_gpro != gdn_prologue_map.end()) {
                 ggml_sycl_op_gated_delta_net_prologue(
                     *sycl_ctx, node, gdn_nodes_to_skip > 0 ? &fused_state_cpy : nullptr, it_gpro->second);
                 i += gdn_nodes_to_skip;

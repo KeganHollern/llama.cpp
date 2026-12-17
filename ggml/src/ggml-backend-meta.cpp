@@ -2853,6 +2853,16 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     for (size_t i = 0; i < n_backends; i++) {
         ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i));
     }
+    auto * backend_ctx = (ggml_backend_meta_context *) backend->context;
+    if (!backend_ctx->topk_cache.empty()) {
+        backend_ctx->topk_cache.clear();
+    }
+    if (!backend_ctx->select_idx_bufs.empty()) {
+        backend_ctx->select_idx_bufs.clear();
+    }
+    if (!backend_ctx->select_fb_bufs.empty()) {
+        backend_ctx->select_fb_bufs.clear();
+    }
 }
 
 void ggml_backend_meta_plan_evict(ggml_backend_t backend, uint64_t uid) {
