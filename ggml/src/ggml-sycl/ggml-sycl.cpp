@@ -11672,6 +11672,53 @@ static int ggml_sycl_try_fuse_q8_0_mm_sigmoid(ggml_backend_sycl_context & ctx, c
     return 1;
 }
 
+static int ggml_sycl_try_fuse_q8_0_mm_add(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_add = ggml_sycl_get_env("GGML_SYCL_FUSE_Q8_ADD", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_add || !g_ggml_sycl_enable_esimd || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * mm  = cgraph->nodes[i + 0];
+    ggml_tensor * add = cgraph->nodes[i + 1];
+    if (mm->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD ||
+        ggml_get_src_scale(mm, 0) != nullptr) {
+        return 0;
+    }
+    const ggml_tensor * other = (add->src[0] == mm) ? add->src[1] : ((add->src[1] == mm) ? add->src[0] : nullptr);
+    const ggml_tensor * w     = mm->src[0];
+    const ggml_tensor * act   = mm->src[1];
+    if (!other || !w || !act ||
+        w->type != GGML_TYPE_Q8_0 || act->type != GGML_TYPE_F32 ||
+        mm->type != GGML_TYPE_F32 || other->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
+        w->ne[2] != 1 || w->ne[3] != 1 || act->ne[1] != 1 || act->ne[2] != 1 || act->ne[3] != 1 ||
+        act->ne[0] != w->ne[0] || (w->ne[0] % QK8_0) != 0 ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(act) || !ggml_is_contiguous(other) || !ggml_is_contiguous(add) ||
+        !ggml_are_same_shape(mm, other) || !ggml_are_same_shape(mm, add)) {
+        return 0;
+    }
+    if (!ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+        return 0;
+    }
+    if (ggml_backend_buffer_is_sycl_split(w->buffer) ||
+        ggml_backend_buffer_is_sycl_split(other->buffer) ||
+        ggml_sycl_ranges_overlap(add->data, ggml_nbytes(add), act->data, ggml_nbytes(act)) ||
+        (add->data != other->data && ggml_sycl_ranges_overlap(add->data, ggml_nbytes(add), other->data, ggml_nbytes(other)))) {
+        return 0;
+    }
+    opt_for_reorder(&ctx, w, act, mm, mul_mat_algo::DMMV);
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
+    if (!extra || !extra->optimized_feature.reorder) {
+        return 0;
+    }
+    scope_op_debug_print scope_dbg_print(__func__, add, /*num_src=*/2, " : fused q8_0_mm + add");
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    if (!ggml_sycl_dequantize_mul_mat_vec_q8_0_add_reorder_esimd(
+            w->data, (const float *) act->data, (const float *) other->data, (float *) add->data,
+            (int) w->ne[0], (int) w->ne[1], ctx.stream())) {
+        return 0;
+    }
+    return 1;
+}
+
 struct ggml_sycl_wide_res_read_info {
     const ggml_tensor * streams = nullptr;
     const ggml_tensor * read_w  = nullptr;
@@ -12810,10 +12857,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             for (int k = 0; k < cgraph->n_nodes; ++k) {
                 const ggml_tensor * n = cgraph->nodes[k];
                 node_pos[n] = k;
+                const bool mask_const_zero = n->src[0] && n->src[0]->op == GGML_OP_FILL &&
+                                             ggml_get_op_params_f32(n->src[0], 0) == 0.0f;
+                const bool mask_f16        = n->src[0] && n->src[0]->type == GGML_TYPE_F16 &&
+                                             n->src[2] == nullptr && n->src[3] == nullptr && n->src[4] == nullptr;
                 if (n->op == GGML_OP_TOP_K_MASK && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
                     !(n->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-                    n->src[0] && n->src[0]->op == GGML_OP_FILL &&
-                    ggml_get_op_params_f32(n->src[0], 0) == 0.0f &&
+                    (mask_const_zero || mask_f16) &&
                     ggml_node_get_use_count(cgraph, k) == 1) {
                     tkm_idx[n] = k;
                 }
@@ -12845,13 +12895,18 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     auto aliases = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
                         return a && b && (a == b || ggml_sycl_ranges_overlap(a->data, ggml_nbytes(a), b->data, ggml_nbytes(b)));
                     };
-                    const ggml_tensor * deps[4] = {
+                    const bool mask_const_zero = tkm->src[0] && tkm->src[0]->op == GGML_OP_FILL &&
+                                                 ggml_get_op_params_f32(tkm->src[0], 0) == 0.0f;
+                    const ggml_tensor * mask_dep = mask_const_zero ? nullptr : tkm->src[0];
+                    const ggml_tensor * deps[5] = {
+                        tensor_base(mask_dep),
                         tensor_base(tkm->src[1]),
                         tensor_base(tkm->src[2]),
                         tensor_base(tkm->src[3]),
                         tensor_base(tkm->src[4]),
                     };
-                    bool safe = !aliases(fa, tkm->src[1]) && !aliases(fa, tkm->src[2]) &&
+                    bool safe = !aliases(fa, mask_dep) &&
+                                !aliases(fa, tkm->src[1]) && !aliases(fa, tkm->src[2]) &&
                                 !aliases(fa, tkm->src[3]) && !aliases(fa, tkm->src[4]);
                     for (int j = itt->second + 1; j < k && safe; ++j) {
                         const ggml_tensor * nj = cgraph->nodes[j];
@@ -13797,6 +13852,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 i += shexp_skip;
                 continue;
             }
+            const int q8_add_skip = ggml_sycl_try_fuse_q8_0_mm_add(*sycl_ctx, cgraph, i);
+            if (q8_add_skip > 0) {
+                i += q8_add_skip;
+                continue;
+            }
             const int loop_ctrl_skip = ggml_sycl_try_fuse_loop_ctrl(*sycl_ctx, cgraph, i);
             if (loop_ctrl_skip > 0) {
                 i += loop_ctrl_skip;
@@ -14544,6 +14604,7 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             const ggml_tensor * m_in = n->src[3];
             const ggml_tensor * tkm  = (m_in->op == GGML_OP_RESHAPE && m_in->src[0]) ? m_in->src[0] : m_in;
             if (tkm->op == GGML_OP_TOP_K_MASK) {
+                add_compute_dep(tkm->src[0], n);
                 add_compute_dep(tkm->src[1], n);
                 add_compute_dep(tkm->src[2], n);
                 add_compute_dep(tkm->src[3], n);
@@ -14559,6 +14620,23 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     add_compute_dep(n->src[5]->src[3], n);
                 }
             }
+        }
+    }
+    // Keep wide-residual write_step inputs live across mm_mix so gallocr never aliases mm_mix onto u.
+    for (int i = 0; i + 2 < cgraph->n_nodes; ++i) {
+        ggml_tensor * mm_w   = cgraph->nodes[i + 0];
+        ggml_tensor * add    = cgraph->nodes[i + 1];
+        ggml_tensor * mm_mix = cgraph->nodes[i + 2];
+        if (mm_w->op == GGML_OP_MUL_MAT && add->op == GGML_OP_ADD && mm_mix->op == GGML_OP_MUL_MAT &&
+            mm_w->src[0] && mm_w->src[1] &&
+            mm_w->src[0]->type == GGML_TYPE_F32 && mm_w->src[0]->ne[0] == 1 &&
+            mm_w->src[0]->ne[1] >= 2 && mm_w->src[0]->ne[1] <= 8 &&
+            (add->src[0] == mm_w || add->src[1] == mm_w) &&
+            mm_mix->src[1] == add && mm_mix->src[0] &&
+            mm_mix->src[0]->ne[0] == mm_w->src[0]->ne[1] && mm_mix->src[0]->ne[1] == mm_w->src[0]->ne[1]) {
+            ggml_tensor * mp = (add->src[0] == mm_w) ? add->src[1] : add->src[0];
+            add_compute_dep(mm_w->src[1], mm_mix);
+            add_compute_dep(mp, mm_mix);
         }
     }
     ggml_sycl_topk_moe_add_alloc_deps(cgraph, params);

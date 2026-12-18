@@ -2485,6 +2485,41 @@ bool ggml_sycl_dequantize_mul_mat_vec_q8_0_sigmoid_reorder_esimd(
     return true;
 }
 
+struct esimd_dmmv_q8_0_add_policy {
+    const void *  vx;
+    const float * add_src;
+    float *       dst;
+
+    ESIMD_INLINE const void * w_a() const { return vx; }
+    ESIMD_INLINE const void * w_b() const { return vx; }
+
+    ESIMD_INLINE int  row_a(int g) const { return g * 2; }
+    ESIMD_INLINE int  row_b(int g) const { return g * 2 + 1; }
+    ESIMD_INLINE bool has_b(int g, int nrows) const { return row_b(g) < nrows; }
+
+    ESIMD_INLINE void epilogue(int g, int nrows, float sum_a, float sum_b) const {
+        const int ra = row_a(g);
+        dst[ra] = sum_a + add_src[ra];
+        if (has_b(g, nrows)) {
+            const int rb = row_b(g);
+            dst[rb] = sum_b + add_src[rb];
+        }
+    }
+};
+
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_add_reorder_esimd(
+        const void * vx, const float * y, const float * add_src, float * dst,
+        int ncols, int nrows, dpct::queue_ptr stream) {
+    if (!g_ggml_sycl_enable_esimd || ncols <= 0 || (ncols % QK8_0) != 0 || nrows <= 0 ||
+        !add_src || ((uintptr_t) vx % 16) != 0 || ((uintptr_t) y % 16) != 0) {
+        return false;
+    }
+    q8_0_esimd_launch_scaled(
+        esimd_dmmv_q8_0_add_policy{ vx, add_src, dst },
+        y, ncols, nrows, (nrows + 1) / 2, stream);
+    return true;
+}
+
 template <int WG>
 ESIMD_INLINE void dequantize_mul_mat_vec_q8_0_qkv_concat3_reorder_esimd_kernel(
         const void * vx0, const void * vx1, const void * vx2,

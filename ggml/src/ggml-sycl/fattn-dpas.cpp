@@ -531,7 +531,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         }
                     }
                     // Exact mask-driven tile skip (causal upper-triangle, SWA out-of-window, and padded KV slots).
-                    if (mrow && p.mask_skip && !p.kv_cnt) {
+                    if (mrow && p.mask_skip && !p.kv_cnt && !p.mask_indirect) {
                         const int c_end = sycl::min(c0 + p.nq, p.ne01);
                         const int nc    = c_end - c0;
                         const int nk    = sycl::min(t0 + TK, k_end) - t0;
@@ -770,7 +770,7 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
     const ggml_tensor * Q       = dst->src[0];
     const ggml_tensor * K       = dst->src[1];
     const ggml_tensor * V       = dst->src[2];
-    const ggml_tensor * mask    = (sp && sp->ignore_mask) ? nullptr : dst->src[3];
+    const ggml_tensor * mask    = (sp && sp->ignore_mask) ? nullptr : ((sp && sp->mask_override) ? sp->mask_override : dst->src[3]);
     const ggml_tensor * kv_rows = sp ? nullptr : dst->src[5];
 
     const int ne01 = Q->ne[1];
@@ -1021,6 +1021,7 @@ static void fattn_dpas_f16_kernel(const fa_dpas_params p, const int nkvh, const 
                 const int chunk_idx     = it.get_group(0) % p.nqc;
                 const int list_idx      = p.kv_per_chunk ? (seq * p.nqc + chunk_idx) : seq;
                 const int32_t * rows    = p.kv_rows ? p.kv_rows + (int64_t) list_idx * p.kv_stride : nullptr;
+                const uint8_t * qmask   = p.kv_qmask ? p.kv_qmask + (int64_t) list_idx * p.kv_stride : nullptr;
                 const int actual_n_kv   = p.kv_cnt ? sycl::min(p.kv_cnt[list_idx], p.ne11) : p.ne11;
                 const int ntiles_dyn    = (actual_n_kv + TK - 1) / TK;
                 const int chunk_dyn     = p.kv_cnt ? (ntiles_dyn > 0 ? ((ntiles_dyn + p.nsplit - 1) / p.nsplit) * TK : TK) : p.chunk;
@@ -1129,7 +1130,7 @@ static void fattn_dpas_f16_kernel(const fa_dpas_params p, const int nkvh, const 
 
                 for (int t0 = k_begin; t0 < k_end; t0 += TK) {
                     // Exact mask-driven tile skip (causal upper-triangle, SWA out-of-window, and padded KV slots).
-                    if (mrow && (p.mask_skip || p.ne01 >= 16) && !p.kv_cnt) {
+                    if (mrow && (p.mask_skip || p.ne01 >= 16) && !p.kv_cnt && !p.mask_indirect) {
                         const int c_end = sycl::min(c0 + p.nq, p.ne01);
                         const int nc    = c_end - c0;
                         const int nk    = sycl::min(t0 + TK, k_end) - t0;
@@ -1157,9 +1158,10 @@ static void fattn_dpas_f16_kernel(const fa_dpas_params p, const int nkvh, const 
                     for (int job = w; job < KG * nch; job += FA_DPAS_NSG) {
                         const int  kg = job % KG;
                         const int  ch = job / KG;
-                        const int  j  = t0 + kg * 16 + lane;
-                        const int  jr = rows ? (j < k_end ? rows[j] : -1) : (j < k_end ? j : -1);
-                        const bool jv = jr >= 0;
+                        const int     j  = t0 + kg * 16 + lane;
+                        const int     jr = rows ? (j < k_end ? rows[j] : -1) : (j < k_end ? j : -1);
+                        const bool    jv = jr >= 0;
+                        const uint8_t qm = (qmask && jv) ? qmask[j] : 0xffu;
                         const uint32_t * kr = (const uint32_t *) (Kh + (int64_t) (jv ? jr : (rows ? 0 : k_begin)) * p.nb11);
                         fa_dpas_float8 s[TC];
 #pragma unroll
@@ -1195,7 +1197,7 @@ static void fattn_dpas_f16_kernel(const fa_dpas_params p, const int nkvh, const 
                                     const int r = t * 8 + m;
                                     const int c = c0 + r / G;
                                     if (r < R) {
-                                        const bool ok = jv && c < p.ne01;
+                                        const bool ok = jv && c < p.ne01 && (!qmask || (((qm >> (r / G)) & 1u) != 0u));
                                         const int  mj = p.mask_indirect ? jr : j;
                                         float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + mj]) : 0.0f;
                                         if constexpr (BIAS) {
@@ -1341,7 +1343,7 @@ static void fattn_dpas_f16_case(ggml_backend_sycl_context & ctx, ggml_tensor * d
     const ggml_tensor * Q       = dst->src[0];
     const ggml_tensor * K       = dst->src[1];
     const ggml_tensor * V       = dst->src[2];
-    const ggml_tensor * mask    = (sp && sp->ignore_mask) ? nullptr : dst->src[3];
+    const ggml_tensor * mask    = (sp && sp->ignore_mask) ? nullptr : ((sp && sp->mask_override) ? sp->mask_override : dst->src[3]);
     const ggml_tensor * kv_rows = sp ? nullptr : dst->src[5];
 
     const int ne01 = Q->ne[1];
@@ -1357,13 +1359,14 @@ static void fattn_dpas_f16_case(ggml_backend_sycl_context & ctx, ggml_tensor * d
     p.sinks         = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
     p.kv_rows       = sp ? sp->kv_rows : (kv_rows ? (const int32_t *) kv_rows->data : nullptr);
     p.kv_cnt        = sp ? sp->kv_cnt : nullptr;
+    p.kv_qmask      = sp ? sp->kv_qmask : nullptr;
     p.kv_stride     = sp ? sp->kv_stride : (kv_rows ? (int) kv_rows->ne[0] : 0);
     p.kv_per_chunk  = sp ? sp->kv_per_chunk : false;
     p.mask_indirect = sp ? sp->mask_indirect : false;
     p.dst           = (float *) dst->data;
     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
     p.G     = Q->ne[2] / K->ne[2];
-    p.nq    = (sp && sp->force_nq1) ? 1 : std::max(1, std::min(ne01, 16 * NR16 / p.G));
+    p.nq    = (sp && sp->force_nq > 0) ? sp->force_nq : ((sp && sp->force_nq1) ? 1 : std::max(1, std::min(ne01, 16 * NR16 / p.G)));
     p.nqc   = (ne01 + p.nq - 1) / p.nq;
     p.ne01  = ne01;
     p.ne02  = Q->ne[2];
@@ -1455,7 +1458,8 @@ template <bool BIAS> static void fattn_dpas_f16_dispatch(ggml_backend_sycl_conte
     const int  G      = Q->ne[2] / K->ne[2];
     const int  ne01   = Q->ne[1];
     const int  nrows  = ne01 * G;
-    const bool rows16 = (sp && sp->force_nq1) ? (G <= 16) : (nrows <= 16);
+    const int  sp_nq  = (sp && sp->force_nq > 0) ? sp->force_nq : ((sp && sp->force_nq1) ? 1 : 0);
+    const bool rows16 = (sp_nq > 0) ? (sp_nq * G <= 16) : (nrows <= 16);
 
     bool aligned16 = true;
     for (const ggml_tensor * t : { K, V }) {
@@ -1468,7 +1472,7 @@ template <bool BIAS> static void fattn_dpas_f16_dispatch(ggml_backend_sycl_conte
     // where direct global loads (ST=0) with wider KG=8 tiles halve barrier/softmax overhead.
     // Decode and speculative verify (nrows <= 128 for D <= 256; nrows <= 32 for D == 512 where TK=32) use 16-byte coalesced SLM staging (ST=1).
     const int st1_max_rows = (D <= 256) ? 128 : 32;
-    if (aligned16 && (nrows <= st1_max_rows || (sp && sp->force_nq1))) {
+    if (aligned16 && (nrows <= st1_max_rows || sp_nq > 0)) {
         switch (D) {
             case 64:
                 if (rows16) {

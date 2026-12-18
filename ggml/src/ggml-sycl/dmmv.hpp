@@ -47,6 +47,10 @@ bool ggml_sycl_dequantize_mul_mat_vec_q8_0_sigmoid_reorder_esimd(
     const void * vx, const float * y, float * dst,
     int ncols, int nrows, dpct::queue_ptr stream);
 
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_add_reorder_esimd(
+    const void * vx, const float * y, const float * add_src, float * dst,
+    int ncols, int nrows, dpct::queue_ptr stream);
+
 bool ggml_sycl_dequantize_mul_mat_vec_q8_0_qkv_concat3_reorder_esimd(
     const void * vx0, const void * vx1, const void * vx2,
     const float * y, float * dst,

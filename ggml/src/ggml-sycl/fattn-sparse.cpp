@@ -350,6 +350,7 @@ static void qsa_build_kv_rows(sycl::queue * stream,
                               const float * __restrict__ score,
                               const int32_t * __restrict__ blocks,
                               const int32_t * __restrict__ extra,
+                              const sycl::half * __restrict__ mask_f16,
                               int32_t * __restrict__ out_rows,
                               int32_t * __restrict__ out_cnt,
                               const int64_t n_rows,
@@ -357,6 +358,8 @@ static void qsa_build_kv_rows(sycl::queue * stream,
                               const int64_t n_kv,
                               const int64_t ne1,
                               const int64_t ne2,
+                              const int64_t mask_ne2,
+                              const int64_t mask_ne3,
                               const int64_t n_top,
                               const int64_t n_pick,
                               const int64_t n_blk,
@@ -365,7 +368,8 @@ static void qsa_build_kv_rows(sycl::queue * stream,
                               const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
                               const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
                               const int64_t sb0, const int64_t sb1,
-                              const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+                              const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3,
+                              const int64_t sm1, const int64_t sm2, const int64_t sm3) {
     constexpr int32_t WG = 256;
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<int32_t, 1> wg_cnt(sycl::range<1>(1), cgh);
@@ -406,7 +410,9 @@ static void qsa_build_kv_rows(sycl::queue * stream,
                     if (i < n_top) {
                         const int32_t p = top_k_row[i * sk0];
                         if (p >= 0 && p < n_pick &&
-                            (!score || !qsa_is_dead_score(score[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3]))) {
+                            (!score || !qsa_is_dead_score(score[p * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3])) &&
+                            (!mask_f16 || !qsa_is_dead_score(static_cast<float>(
+                                mask_f16[p + i1 * sm1 + (i2 % mask_ne2) * sm2 + (i3 % mask_ne3) * sm3])))) {
                             if (!blocks) {
                                 if (p < n_kv) {
                                     vals[0] = p;
@@ -501,16 +507,24 @@ bool ggml_sycl_flash_attn_ext_qsa_direct_supported(int device, const ggml_tensor
         return false;
     }
 
-    // Check TOP_K_MASK inputs: mask must be const 0.0f FILL, blocks/extra disjointness guarantees.
+    // Check TOP_K_MASK inputs: mask is either const 0.0f FILL (QSA) or causal F16 mask (DSA, e.g. NemoChonk).
     const ggml_tensor * mask   = tkm->src[0];
     const ggml_tensor * top_k  = tkm->src[1];
     const ggml_tensor * score  = tkm->src[2];
     const ggml_tensor * blocks = tkm->src[3];
     const ggml_tensor * extra  = tkm->src[4];
-    if (!mask || !top_k || mask->op != GGML_OP_FILL) {
+    if (!mask || !top_k) {
         return false;
     }
-    if (ggml_get_op_params_f32(mask, 0) != 0.0f) {
+    const bool mask_const_zero = (mask->op == GGML_OP_FILL && ggml_get_op_params_f32(mask, 0) == 0.0f);
+    const bool mask_f16        = (!mask_const_zero && mask->type == GGML_TYPE_F16 &&
+                                  score == nullptr && blocks == nullptr && extra == nullptr &&
+                                  mask->ne[1] == Q->ne[1] && mask->ne[2] == 1 &&
+                                  (mask->ne[3] == 1 || mask->ne[3] == Q->ne[3]) &&
+                                  mask->nb[0] == sizeof(sycl::half) &&
+                                  (mask->nb[1] % sizeof(sycl::half)) == 0 &&
+                                  (mask->nb[3] % sizeof(sycl::half)) == 0);
+    if (!mask_const_zero && !mask_f16) {
         return false;
     }
 
@@ -552,23 +566,54 @@ bool ggml_sycl_flash_attn_ext_qsa_direct_supported(int device, const ggml_tensor
     }
 
     static const int min_kv = ggml_sycl_get_env("GGML_SYCL_QSA_DIRECT_MIN_KV", 3072);
-    if (n_kv < min_kv) {
+    const int64_t eff_min_kv = mask_const_zero ? (int64_t) min_kv : std::min<int64_t>((int64_t) min_kv, cap + 1);
+    if (n_kv < eff_min_kv) {
         return false;
     }
 
     return true;
 }
 
+static void qsa_build_kv_rows_grouped(sycl::queue * stream,
+                                      const int32_t * __restrict__ top_k,
+                                      const float * __restrict__ score,
+                                      const int32_t * __restrict__ blocks,
+                                      const int32_t * __restrict__ extra,
+                                      const sycl::half * __restrict__ mask_f16,
+                                      int32_t * __restrict__ out_rows,
+                                      uint8_t * __restrict__ out_qmask,
+                                      int32_t * __restrict__ out_cnt,
+                                      int64_t q_ne1, int64_t q_ne3, int64_t nq, int64_t nqc,
+                                      int64_t nt, int64_t n_kv, int64_t mask_ne3,
+                                      int64_t n_top, int64_t n_pick, int64_t n_blk, int64_t n_extra,
+                                      int32_t out_stride,
+                                      int64_t sk0, int64_t sk1, int64_t sk3,
+                                      int64_t ss0, int64_t ss1, int64_t ss3,
+                                      int64_t sb0, int64_t sb1,
+                                      int64_t se0, int64_t se1,
+                                      int64_t sm1, int64_t sm3);
+
 bool ggml_sycl_flash_attn_ext_qsa_direct(ggml_backend_sycl_context & ctx, ggml_tensor * fa, const ggml_tensor * tkm) {
     if (!ggml_sycl_flash_attn_ext_qsa_direct_supported(ctx.device, fa, tkm)) {
         return false;
     }
 
+    const ggml_tensor * Q      = fa->src[0];
     const ggml_tensor * K      = fa->src[1];
+    const ggml_tensor * mask   = tkm->src[0];
     const ggml_tensor * top_k  = tkm->src[1];
     const ggml_tensor * score  = tkm->src[2];
     const ggml_tensor * blocks = tkm->src[3];
     const ggml_tensor * extra  = tkm->src[4];
+
+    const bool mask_const_zero = (mask->op == GGML_OP_FILL && ggml_get_op_params_f32(mask, 0) == 0.0f);
+    const sycl::half * mask_f16 = mask_const_zero ? nullptr : (const sycl::half *) mask->data;
+    const size_t sh = sizeof(sycl::half);
+    const int64_t mask_ne2 = mask_f16 ? std::max<int64_t>(1, mask->ne[2]) : 1;
+    const int64_t mask_ne3 = mask_f16 ? std::max<int64_t>(1, mask->ne[3]) : 1;
+    const int64_t sm1 = mask_f16 ? (int64_t) (mask->nb[1] / sh) : 0;
+    const int64_t sm2 = mask_f16 ? (int64_t) (mask->nb[2] / sh) : 0;
+    const int64_t sm3 = mask_f16 ? (int64_t) (mask->nb[3] / sh) : 0;
 
     const int64_t n_kv    = K->ne[1];
     const int64_t n_rows  = ggml_nrows(tkm);
@@ -603,6 +648,71 @@ bool ggml_sycl_flash_attn_ext_qsa_direct(ggml_backend_sycl_context & ctx, ggml_t
     const int64_t se3 = extra ? extra->nb[3] / si : 0;
 
     dpct::queue_ptr stream = ctx.stream();
+
+    // Group NQ (2 or 4) adjacent queries into one union KV row list + bitmask for multi-token batches (pp4 / prefill).
+    static const int pair_nq_env = ggml_sycl_get_env("GGML_SYCL_QSA_PAIR_NQ", 2);
+    const int64_t    G           = Q->ne[2] / K->ne[2];
+    const int64_t    q_ne1       = Q->ne[1];
+    const int64_t    q_ne3       = Q->ne[3];
+    int64_t          nq_grp      = 1;
+    if (mask_f16 != nullptr && pair_nq_env >= 2 && q_ne1 >= 2 &&
+        n_pick > 0 && n_pick <= 65536 && n_extra <= 24) {
+        if (pair_nq_env >= 4 && q_ne1 >= 4 && 4 * G <= 32) {
+            nq_grp = 4;
+        } else if (2 * G <= 16) {
+            nq_grp = 2;
+        }
+    }
+
+    if (nq_grp > 1) {
+        const int64_t nqc     = (q_ne1 + nq_grp - 1) / nq_grp;
+        const int64_t n_lists = q_ne3 * nqc;
+        const int32_t cap_grp = (int32_t) std::min<int64_t>(nq_grp * n_sel, n_kv);
+        if (n_lists * (int64_t) cap_grp <= (16LL << 20)) {
+            ggml_sycl_pool_alloc<int32_t> rows_alloc(ctx.pool(), (size_t) n_lists * (size_t) cap_grp);
+            ggml_sycl_pool_alloc<uint8_t> mask_alloc(ctx.pool(), (size_t) n_lists * (size_t) cap_grp);
+            ggml_sycl_pool_alloc<int32_t> cnt_alloc(ctx.pool(),  (size_t) n_lists);
+
+            int32_t * d_rows  = rows_alloc.get();
+            uint8_t * d_qmask = mask_alloc.get();
+            int32_t * d_cnt   = cnt_alloc.get();
+
+            qsa_build_kv_rows_grouped(stream,
+                                      (const int32_t *) top_k->data,
+                                      score ? (const float *) score->data : nullptr,
+                                      blocks ? (const int32_t *) blocks->data : nullptr,
+                                      extra ? (const int32_t *) extra->data : nullptr,
+                                      mask_f16,
+                                      d_rows, d_qmask, d_cnt,
+                                      q_ne1, q_ne3, nq_grp, nqc,
+                                      n_rows, n_kv, mask_ne3, n_top, n_pick, n_blk, n_extra, cap_grp,
+                                      sk0, sk1, sk3, ss0, ss1, ss3, sb0, sb1, se0, se1, sm1, sm3);
+
+            if (sparse_fa_debug() && stream->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording) {
+                int32_t h_cnt0 = 0;
+                SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(&h_cnt0, d_cnt, sizeof(int32_t))));
+                SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
+                fprintf(stderr, "[QSA-DIRECT-GRP] n_kv=%lld q_ne1=%lld nq=%lld cap_grp=%d cnt[0]=%d\n",
+                        (long long) n_kv, (long long) q_ne1, (long long) nq_grp, (int) cap_grp, (int) h_cnt0);
+            }
+
+            ggml_sycl_fa_dpas_sparse_args sp;
+            sp.kv_rows       = d_rows;
+            sp.kv_cnt        = d_cnt;
+            sp.kv_qmask      = d_qmask;
+            sp.mask_override = mask;
+            sp.kv_stride     = cap_grp;
+            sp.ne11_cap      = cap_grp;
+            sp.force_nq      = (int) nq_grp;
+            sp.kv_per_chunk  = true;
+            sp.mask_indirect = true;
+            sp.force_nq1     = false;
+            sp.ignore_mask   = false;
+
+            return ggml_sycl_flash_attn_ext_dpas_sparse(ctx, fa, sp);
+        }
+    }
+
     ggml_sycl_pool_alloc<int32_t> rows_alloc(ctx.pool(), (size_t) n_rows * (size_t) cap);
     ggml_sycl_pool_alloc<int32_t> cnt_alloc(ctx.pool(), (size_t) n_rows);
 
@@ -614,30 +724,33 @@ bool ggml_sycl_flash_attn_ext_qsa_direct(ggml_backend_sycl_context & ctx, ggml_t
                       score ? (const float *) score->data : nullptr,
                       blocks ? (const int32_t *) blocks->data : nullptr,
                       extra ? (const int32_t *) extra->data : nullptr,
+                      mask_f16,
                       d_rows, d_cnt,
-                      n_rows, n_rows, n_kv, ne1, ne2, n_top, n_pick, n_blk, n_extra, cap,
+                      n_rows, n_rows, n_kv, ne1, ne2, mask_ne2, mask_ne3, n_top, n_pick, n_blk, n_extra, cap,
                       sk0, sk1, sk2, sk3,
                       ss0, ss1, ss2, ss3,
                       sb0, sb1,
-                      se0, se1, se2, se3);
+                      se0, se1, se2, se3,
+                      sm1, sm2, sm3);
 
     if (sparse_fa_debug() && stream->ext_oneapi_get_state() != sycl::ext::oneapi::experimental::queue_state::recording) {
         int32_t h_cnt0 = 0;
         SYCL_CHECK(CHECK_TRY_ERROR(stream->memcpy(&h_cnt0, d_cnt, sizeof(int32_t))));
         SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
-        fprintf(stderr, "[QSA-DIRECT] n_kv=%lld n_rows=%lld cap=%d cnt[0]=%d\n",
-                (long long) n_kv, (long long) n_rows, (int) cap, (int) h_cnt0);
+        fprintf(stderr, "[QSA-DIRECT] n_kv=%lld n_rows=%lld cap=%d cnt[0]=%d mask_f16=%d\n",
+                (long long) n_kv, (long long) n_rows, (int) cap, (int) h_cnt0, mask_f16 ? 1 : 0);
     }
 
     ggml_sycl_fa_dpas_sparse_args sp;
     sp.kv_rows       = d_rows;
     sp.kv_cnt        = d_cnt;
+    sp.mask_override = mask_const_zero ? nullptr : mask;
     sp.kv_stride     = cap;
     sp.ne11_cap      = cap;
     sp.kv_per_chunk  = true;
-    sp.mask_indirect = false;
+    sp.mask_indirect = !mask_const_zero;
     sp.force_nq1     = true;
-    sp.ignore_mask   = true;
+    sp.ignore_mask   = mask_const_zero;
 
     return ggml_sycl_flash_attn_ext_dpas_sparse(ctx, fa, sp);
 }
@@ -651,17 +764,19 @@ static void qsa_build_kv_rows_grouped(sycl::queue * stream,
                                       const float * __restrict__ score,
                                       const int32_t * __restrict__ blocks,
                                       const int32_t * __restrict__ extra,
+                                      const sycl::half * __restrict__ mask_f16,
                                       int32_t * __restrict__ out_rows,
                                       uint8_t * __restrict__ out_qmask,
                                       int32_t * __restrict__ out_cnt,
                                       int64_t q_ne1, int64_t q_ne3, int64_t nq, int64_t nqc,
-                                      int64_t nt, int64_t n_kv,
+                                      int64_t nt, int64_t n_kv, int64_t mask_ne3,
                                       int64_t n_top, int64_t n_pick, int64_t n_blk, int64_t n_extra,
                                       int32_t out_stride,
-                                      int64_t sk0, int64_t sk1,
-                                      int64_t ss0, int64_t ss1,
+                                      int64_t sk0, int64_t sk1, int64_t sk3,
+                                      int64_t ss0, int64_t ss1, int64_t ss3,
                                       int64_t sb0, int64_t sb1,
-                                      int64_t se0, int64_t se1) {
+                                      int64_t se0, int64_t se1,
+                                      int64_t sm1, int64_t sm3) {
     constexpr int32_t WG = 256;
     const int64_t n_lists   = q_ne3 * nqc;
     const size_t  slm_words = (size_t) ((n_pick + 7) / 8);
@@ -693,14 +808,16 @@ static void qsa_build_kv_rows_grouped(sycl::queue * stream,
                     if (c_q >= q_ne1 || ir >= nt) {
                         continue;
                     }
-                    const int32_t * top_k_row = top_k + ir * sk1;
+                    const int32_t * top_k_row = top_k + c_q * sk1 + seq * sk3;
                     const uint32_t  qbit      = 1u << (uint32_t) qa;
                     for (int64_t base = 0; base < n_top; base += WG) {
                         const int64_t i = base + tid;
                         if (i < n_top) {
                             const int32_t p = top_k_row[i * sk0];
                             if (p >= 0 && p < n_pick &&
-                                (!score || !qsa_is_dead_score(score[p * ss0 + ir * ss1]))) {
+                                (!score || !qsa_is_dead_score(score[p * ss0 + c_q * ss1 + seq * ss3])) &&
+                                (!mask_f16 || !qsa_is_dead_score(static_cast<float>(
+                                    mask_f16[p + c_q * sm1 + (seq % mask_ne3) * sm3])))) {
                                 sycl::atomic_ref<uint32_t,
                                                  sycl::memory_order::relaxed,
                                                  sycl::memory_scope::work_group,
@@ -727,7 +844,7 @@ static void qsa_build_kv_rows_grouped(sycl::queue * stream,
                     if (c_q >= q_ne1 || ir >= nt) {
                         continue;
                     }
-                    const int32_t * top_k_row  = top_k + ir * sk1;
+                    const int32_t * top_k_row  = top_k + c_q * sk1 + seq * sk3;
                     const uint32_t  lower_mask = (1u << (uint32_t) qa) - 1u;
 
                     for (int64_t base = 0; base < n_top; base += WG) {
@@ -739,7 +856,9 @@ static void qsa_build_kv_rows_grouped(sycl::queue * stream,
                         if (i < n_top) {
                             const int32_t p = top_k_row[i * sk0];
                             if (p >= 0 && p < n_pick &&
-                                (!score || !qsa_is_dead_score(score[p * ss0 + ir * ss1]))) {
+                                (!score || !qsa_is_dead_score(score[p * ss0 + c_q * ss1 + seq * ss3])) &&
+                                (!mask_f16 || !qsa_is_dead_score(static_cast<float>(
+                                    mask_f16[p + c_q * sm1 + (seq % mask_ne3) * sm3])))) {
                                 const uint32_t pm = (slm_bits[(size_t) (p >> 3)] >> ((uint32_t) (p & 7) * 4u)) & 0xFu;
                                 if ((pm & lower_mask) == 0u) {
                                     my_mask = (uint8_t) pm;
@@ -1013,10 +1132,11 @@ bool ggml_sycl_flash_attn_ext_qsa_rows_direct(ggml_backend_sycl_context & ctx, g
                                       score ? (const float *) score->data : nullptr,
                                       blocks ? (const int32_t *) blocks->data : nullptr,
                                       extra ? (const int32_t *) extra->data : nullptr,
+                                      nullptr,
                                       d_rows, d_qmask, d_cnt,
                                       q_ne1, q_ne3, nq_grp, nqc,
-                                      nt, n_kv, n_top, n_pick, n_blk, n_extra, cap_grp,
-                                      sk0, sk1, ss0, ss1, sb0, sb1, se0, se1);
+                                      nt, n_kv, 1, n_top, n_pick, n_blk, n_extra, cap_grp,
+                                      sk0, sk1, q_ne1 * sk1, ss0, ss1, q_ne1 * ss1, sb0, sb1, se0, se1, 0, 0);
 
             ggml_sycl_fa_dpas_sparse_args sp;
             sp.kv_rows       = d_rows;
@@ -1045,12 +1165,14 @@ bool ggml_sycl_flash_attn_ext_qsa_rows_direct(ggml_backend_sycl_context & ctx, g
                       score ? (const float *) score->data : nullptr,
                       blocks ? (const int32_t *) blocks->data : nullptr,
                       extra ? (const int32_t *) extra->data : nullptr,
+                      nullptr,
                       d_rows, d_cnt,
-                      n_q_slots, nt, n_kv, nt, 1, n_top, n_pick, n_blk, n_extra, cap,
+                      n_q_slots, nt, n_kv, nt, 1, 1, 1, n_top, n_pick, n_blk, n_extra, cap,
                       sk0, sk1, sk2, sk3,
                       ss0, ss1, ss2, ss3,
                       sb0, sb1,
-                      se0, se1, se2, se3);
+                      se0, se1, se2, se3,
+                      0, 0, 0);
 
     ggml_sycl_fa_dpas_sparse_args sp;
     sp.kv_rows       = d_rows;

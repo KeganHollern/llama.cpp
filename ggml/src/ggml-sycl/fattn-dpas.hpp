@@ -5,16 +5,17 @@
 #include <cstdint>
 
 struct ggml_sycl_fa_dpas_sparse_args {
-    const int32_t * kv_rows       = nullptr;
-    const int32_t * kv_cnt        = nullptr;
-    const uint8_t * kv_qmask      = nullptr;
-    int             kv_stride     = 0;
-    int             ne11_cap      = 0;
-    int             force_nq      = 0;
-    bool            kv_per_chunk  = false;
-    bool            mask_indirect = false;
-    bool            force_nq1     = false;
-    bool            ignore_mask   = false;
+    const int32_t *     kv_rows       = nullptr;
+    const int32_t *     kv_cnt        = nullptr;
+    const uint8_t *     kv_qmask      = nullptr;
+    const ggml_tensor * mask_override = nullptr;
+    int                 kv_stride     = 0;
+    int                 ne11_cap      = 0;
+    int                 force_nq      = 0;
+    bool                kv_per_chunk  = false;
+    bool                mask_indirect = false;
+    bool                force_nq1     = false;
+    bool                ignore_mask   = false;
 };
 
 // q4_0 / q8_0 / f16 K/V flash attention for decode and small batches on Xe2 XMX (DPAS)
