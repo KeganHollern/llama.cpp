@@ -1230,6 +1230,7 @@ extern "C" {
     // Unroll N greedy MTP draft steps in a single graph for shared-KV assistants (e.g. Gemma-4)
     LLAMA_API void llama_set_mtp_draft_steps(struct llama_context * ctx, int32_t n_steps);
     LLAMA_API const llama_token * llama_get_mtp_draft_tokens(struct llama_context * ctx, int32_t * n_out);
+    LLAMA_API const float *       llama_get_mtp_draft_probs (struct llama_context * ctx, int32_t * n_out);
 
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.

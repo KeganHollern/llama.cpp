@@ -609,10 +609,12 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
         int32_t * nr = reps + s * 65;
         nr[0] = (int32_t) (n_rep * n_upd);
         for (int32_t rt = 0; rt < 32; ++rt) {
-            nr[1 + rt] = (n_upd == 1 && rt < n_rep) ? mctx->get_rs_rep_idx((int) s, rt) : rt;
+            const int32_t tok_i = rt / (int32_t) n_upd;
+            const int32_t sub_i = rt % (int32_t) n_upd;
+            nr[1 + rt] = (tok_i < n_rep) ? (mctx->get_rs_rep_idx((int) s, tok_i) * (int32_t) n_upd + sub_i) : rt;
         }
         for (int32_t t = 0; t < 32; ++t) {
-            nr[33 + t] = (ubatch->has_tree && n_upd == 1 && t < (int32_t) ubatch->n_seq_tokens && t < 16)
+            nr[33 + t] = (ubatch->has_tree && t < (int32_t) ubatch->n_seq_tokens && t < 16)
                 ? ubatch->tree_parent[t]
                 : (t - 1);
         }
@@ -1694,6 +1696,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_mtp_draft.clear();
+    t_mtp_draft_p.clear();
     t_moe_ids.clear();
 
     params = {};
@@ -1758,6 +1761,11 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
         }
     }
     for (auto * tensor : t_mtp_draft) {
+        if (tensor != nullptr) {
+            ggml_set_output(tensor);
+        }
+    }
+    for (auto * tensor : t_mtp_draft_p) {
         if (tensor != nullptr) {
             ggml_set_output(tensor);
         }

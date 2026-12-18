@@ -1977,6 +1977,14 @@ const llama_token * llama_context::get_mtp_draft_tokens(int32_t * n_out) {
     return mtp_draft_tokens.empty() ? nullptr : mtp_draft_tokens.data();
 }
 
+const float * llama_context::get_mtp_draft_probs(int32_t * n_out) {
+    synchronize();
+    if (n_out) {
+        *n_out = (int32_t) mtp_draft_probs.size();
+    }
+    return mtp_draft_probs.empty() ? nullptr : mtp_draft_probs.data();
+}
+
 bool llama_context::set_ctx_state_src(llama_context * ctx_src) {
     if (cparams.ctx_state_src != ctx_src) {
         sched_need_reserve = true;
@@ -3134,6 +3142,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 ggml_backend_t backend_t = ggml_backend_sched_get_tensor_backend(sched.get(), t);
                 GGML_ASSERT(backend_t != nullptr);
                 ggml_backend_tensor_get_async(backend_t, t, &mtp_draft_tokens[s], 0, sizeof(llama_token));
+            }
+        }
+        mtp_draft_probs.clear();
+        if (!res->t_mtp_draft_p.empty()) {
+            mtp_draft_probs.resize(res->t_mtp_draft_p.size(), 0.0f);
+            for (size_t s = 0; s < res->t_mtp_draft_p.size(); ++s) {
+                ggml_tensor * t = res->t_mtp_draft_p[s];
+                ggml_backend_t backend_t = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                GGML_ASSERT(backend_t != nullptr);
+                ggml_backend_tensor_get_async(backend_t, t, &mtp_draft_probs[s], 0, sizeof(float));
             }
         }
 
@@ -5586,6 +5604,10 @@ void llama_set_mtp_draft_steps(llama_context * ctx, int32_t n_steps) {
 
 const llama_token * llama_get_mtp_draft_tokens(llama_context * ctx, int32_t * n_out) {
     return ctx->get_mtp_draft_tokens(n_out);
+}
+
+const float * llama_get_mtp_draft_probs(llama_context * ctx, int32_t * n_out) {
+    return ctx->get_mtp_draft_probs(n_out);
 }
 
 bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {

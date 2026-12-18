@@ -1101,6 +1101,7 @@ public:
 
     // unrolled greedy MTP draft token outputs (1 int32 per step)
     std::vector<ggml_tensor *> t_mtp_draft;
+    std::vector<ggml_tensor *> t_mtp_draft_p;
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;

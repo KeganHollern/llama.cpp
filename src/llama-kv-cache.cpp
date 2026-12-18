@@ -1774,6 +1774,10 @@ struct args_set_input_attn_mask {
 
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
+
+    // optional single-sequence tree cells for causal ancestor masking
+    const uint32_t * tree_cells;
+    uint32_t         tree_n;
 };
 
 template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
@@ -1795,6 +1799,20 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
+
+    uint16_t tree_anc[16] = {};
+    const uint32_t tree_n = (causal && !args.block_uniform && args.tree_cells != nullptr &&
+                             args.tree_n == ubatch->n_tokens && args.tree_n <= 16)
+        ? args.tree_n : 0;
+    if (tree_n > 0) {
+        for (uint32_t q = 0; q < tree_n; ++q) {
+            uint16_t m = 0;
+            for (int32_t cur = (int32_t) q; cur >= 0 && cur < (int32_t) tree_n; cur = ubatch->tree_parent[cur]) {
+                m |= (uint16_t) (1u << cur);
+            }
+            tree_anc[q] = m;
+        }
+    }
 
     // the min position in the batch for each sequence
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
@@ -1906,6 +1924,18 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     // mask future tokens
                     if (p0 > p1) {
                         goto skip;
+                    }
+
+                    // tree-speculative causal mask: mask non-ancestor tree siblings
+                    if (tree_n > 0 && p0 >= seq_pos_min[seq_id]) {
+                        for (uint32_t t = 0; t < tree_n; ++t) {
+                            if (args.tree_cells[t] == (uint32_t) j) {
+                                if (((tree_anc[iq] >> t) & 1u) == 0) {
+                                    goto skip;
+                                }
+                                break;
+                            }
+                        }
                     }
 
                     // M-RoPE causal mask
@@ -2041,6 +2071,8 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
             /*.block_uniform    =*/ attn_mask.block_uniform,
+            /*.tree_cells       =*/ (ubatch->has_tree && last_tree_n == ubatch->n_tokens && last_tree_n <= 16 && n_stream == 1) ? last_tree_cells.data() : nullptr,
+            /*.tree_n           =*/ (ubatch->has_tree && last_tree_n == ubatch->n_tokens && last_tree_n <= 16 && n_stream == 1) ? last_tree_n : 0u,
         };
 
         if (dst->type == GGML_TYPE_F16) {

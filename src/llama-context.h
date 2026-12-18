@@ -170,6 +170,7 @@ struct llama_context {
     void set_skip_h_nextn_extract(bool value);
     void set_mtp_draft_steps(int32_t n_steps);
     const llama_token * get_mtp_draft_tokens(int32_t * n_out);
+    const float *       get_mtp_draft_probs (int32_t * n_out);
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
@@ -419,6 +420,7 @@ private:
     // sets llm_graph_result::t_h_nextn
     buffer_view<float> embd_nextn = {nullptr, 0};
     std::vector<llama_token> mtp_draft_tokens;
+    std::vector<float>       mtp_draft_probs;
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true

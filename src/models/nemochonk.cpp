@@ -343,14 +343,28 @@ void llama_model_nemochonk::graph::build_mtp_unrolled(llm_graph_input_mem_hybrid
         ggml_tensor * logits = build_lora_mm(model.output, cur_out);
         cb(logits, "result_output", -1);
 
-        ggml_tensor * tok_s = ggml_argmax(ctx0, logits);
+        constexpr int32_t k_prob = 16;
+        ggml_tensor * logits_1d  = ggml_reshape_1d(ctx0, logits, logits->ne[0]);
+        ggml_tensor * top_k      = ggml_top_k(ctx0, logits_1d, k_prob);
+        ggml_tensor * top_logits = ggml_reshape_1d(ctx0,
+                ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, logits_1d, 1, logits_1d->ne[0]), top_k), k_prob);
+        ggml_tensor * best_i     = ggml_argmax(ctx0, top_logits);
+        ggml_tensor * tok_s      = ggml_reshape_1d(ctx0,
+                ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, top_k, 1, k_prob), best_i), 1);
         cb(tok_s, "mtp_draft_tok", step);
         ggml_build_forward_expand(gf, tok_s);
         res->t_mtp_draft.push_back(tok_s);
 
+        ggml_tensor * top_probs = ggml_soft_max(ctx0, top_logits);
+        ggml_tensor * p_s       = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, top_probs, 1, k_prob), best_i);
+        ggml_build_forward_expand(gf, p_s);
+        res->t_mtp_draft_p.push_back(p_s);
+
         if (step + 1 < n_unroll) {
             step_tok = tok_s;
             step_h   = cur_out;
+        } else {
+            res->t_h_nextn = cur_out;
         }
     }
 }
@@ -547,7 +561,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         ggml_build_forward_expand(gf, qkv);
         qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
         auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, d_conv, channels, il);
-        auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+        auto * conv_out = ggml_ssm_conv(ctx0, conv, l.ssm_conv1d);
+        if (inp && inp->tree_parent != nullptr) {
+            conv_out->src[2] = inp->tree_parent;
+        }
+        auto * mixed = ggml_silu(ctx0, conv_out);
 
         if (t == 1 && s == 1) {
             auto * q_in = ggml_view_4d(ctx0, mixed, d, h, 1, 1, d*mixed->nb[0], d*h*mixed->nb[0], mixed->nb[1], 0);
@@ -598,7 +616,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
                 conv_in = ggml_concat(ctx0, cs_3d, ggml_transpose(ctx0, xp), 0);
                 build_conv_state_store(inp, conv_states_all, conv_in, n_conv, n_conv * ch_off * elem_sz);
             }
-            return ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv_in, cw));
+            auto * conv_out = ggml_ssm_conv(ctx0, conv_in, cw);
+            if (inp && inp->tree_parent != nullptr) {
+                conv_out->src[2] = inp->tree_parent;
+            }
+            return ggml_silu(ctx0, conv_out);
         };
 
         auto * mixed_q = run_conv(l.wq, 0,         q_ch);
