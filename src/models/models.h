@@ -1750,9 +1750,12 @@ struct llama_model_nemochonk : public llama_model_base {
         graph(const llm_graph_params & params);
         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
         ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp);
+        void          build_mtp_unrolled(llm_graph_input_mem_hybrid * inp, int32_t n_unroll);
         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_mqa_step(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t t0, int64_t nt, int64_t n_fut_zero);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
         ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_indexer_mask_step(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t t0, int64_t nt, int64_t n_fut_zero, ggml_tensor * k_idxs_s, ggml_tensor * raw_mask_s);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
     };
 };

@@ -2771,11 +2771,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const char * env_unroll = getenv("GGML_MTP_UNROLL");
         defer_catchup = !is_mem_shared && !chain_heads && (env_defer == nullptr || atoi(env_defer) != 0);
         char dft_arch[64] = {0};
-        const bool is_qwen4exp = llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", dft_arch, sizeof(dft_arch)) > 0 &&
-                                 std::strcmp(dft_arch, "qwen4exp") == 0;
+        const bool is_unroll_kv_arch = llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", dft_arch, sizeof(dft_arch)) > 0 &&
+                                       (std::strcmp(dft_arch, "qwen4exp") == 0 || std::strcmp(dft_arch, "nemochonk") == 0);
         const bool env_unroll_on = (env_unroll == nullptr || atoi(env_unroll) != 0);
         unroll_greedy = is_mem_shared && this->params.backend_sampling && this->params.n_max > 1 && env_unroll_on;
-        unroll_kv     = !is_mem_shared && !chain_heads && is_qwen4exp &&
+        unroll_kv     = !is_mem_shared && !chain_heads && is_unroll_kv_arch &&
                         this->params.backend_sampling && this->params.n_max > 1 && env_unroll_on;
         if (unroll_greedy) {
             llama_set_mtp_draft_steps(ctx_dft, this->params.n_max);

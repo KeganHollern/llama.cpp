@@ -436,14 +436,15 @@ struct common_sampler * common_sampler_init(
         llama_sampler_chain_add(chain, smpl);
     }
 
-    const bool opt_gpu_grammar = common_sampler_gpu_grammar_optimistic() && params.n_probs == 0 && rbudget == nullptr;
+    const bool rbudget_unlimited = rbudget == nullptr || (params.reasoning_budget_tokens < 0 && !params.reasoning_control);
+    const bool opt_gpu_grammar = common_sampler_gpu_grammar_optimistic() && params.n_probs == 0 && rbudget_unlimited;
     if (grmr && params.backend_sampling && !llama_sampler_grammar_is_unconstrained(grmr) && !opt_gpu_grammar) {
         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
 
         params.backend_sampling = false;
     }
 
-    if (rbudget && params.backend_sampling) {
+    if (!rbudget_unlimited && params.backend_sampling) {
         LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
 
         params.backend_sampling = false;
@@ -627,11 +628,12 @@ bool common_sampler_reinit(
         throw;
     }
 
-    const bool opt_gpu_grammar = common_sampler_gpu_grammar_optimistic() && params.n_probs == 0 && new_rbudget == nullptr;
+    const bool rbudget_unlimited = new_rbudget == nullptr || (params.reasoning_budget_tokens < 0 && !params.reasoning_control);
+    const bool opt_gpu_grammar = common_sampler_gpu_grammar_optimistic() && params.n_probs == 0 && rbudget_unlimited;
     if (new_grmr && params.backend_sampling && !llama_sampler_grammar_is_unconstrained(new_grmr) && !opt_gpu_grammar) {
         params.backend_sampling = false;
     }
-    if (new_rbudget && params.backend_sampling) {
+    if (!rbudget_unlimited && params.backend_sampling) {
         params.backend_sampling = false;
     }
 
@@ -1068,7 +1070,10 @@ llama_token common_sampler_sample_from_outputs(common_sampler * gsmpl, const lla
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'.\n", __func__, id);
 
-            GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
+            const bool rbudget_constraining = gsmpl->rbudget &&
+                (common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING ||
+                 common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_WAITING_UTF8);
+            GGML_ASSERT(!rbudget_constraining && "using active reasoning budget forcing in combination with backend sampling is not supported");
 
             const bool grmr_active = grammar_should_apply(gsmpl);
             if (!grmr_active) {
