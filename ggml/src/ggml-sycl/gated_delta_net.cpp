@@ -1815,9 +1815,11 @@ static void launch_gated_delta_net_gdp_esimd(
         int64_t               sq3,
         int64_t               sk1,
         int64_t               sk2,
+        int64_t               sk_tok,
         int64_t               sk3,
         int64_t               sv1,
         int64_t               sv2,
+        int64_t               sv_tok,
         int64_t               sv3,
         int64_t               sg1,
         int64_t               sg2,
@@ -1906,15 +1908,96 @@ static void launch_gated_delta_net_gdp_esimd(
 
             const bool fuse_pend_st = REPLAY && (rep.st[0] != nullptr);
 
+            bool is_tree = false;
+            int8_t save_slot[16];
+            int8_t load_slot[16];
+            int8_t root_slot = -1;
+            const int64_t fork_slot_stride = n_seqs * H * S_k * S_v;
+            float * fork_head = (rep.fork_buf != nullptr)
+                ? (rep.fork_buf + head * (S_k * S_v) + (int64_t) col0 * S_k)
+                : nullptr;
+            if constexpr (REPLAY) {
+                if (rep.has_ext && fork_head != nullptr && n_out >= 2 && n_out <= 16) {
+                    const int32_t * tp_src = rep.n_rep + (int64_t) sequence * 65 + 33;
+                    int8_t tp[16];
+                    for (int tk = 0; tk < (int) n_out; ++tk) {
+                        const int p = tp_src[tk];
+                        tp[tk] = (int8_t) p;
+                        if (p != tk - 1) {
+                            is_tree = true;
+                        }
+                    }
+                    if (is_tree) {
+                        int8_t last_reload[16];
+                        for (int i = 0; i < (int) n_out; ++i) {
+                            save_slot[i]   = -1;
+                            load_slot[i]   = -1;
+                            last_reload[i] = -1;
+                        }
+                        int8_t root_last = -1;
+                        for (int tk = 1; tk < (int) n_out; ++tk) {
+                            const int p = (int) tp[tk];
+                            if (p == -1) {
+                                root_last = (int8_t) tk;
+                            } else if (p != tk - 1) {
+                                last_reload[p] = (int8_t) tk;
+                            }
+                        }
+                        uint32_t used_mask = 0;
+                        if (root_last >= 0) {
+                            used_mask |= 1u;
+                            root_slot = 0;
+                        }
+                        for (int tk = 0; tk < (int) n_out; ++tk) {
+                            const int p = (int) tp[tk];
+                            if (tk > 0 && p != tk - 1) {
+                                const int8_t sl = (p == -1) ? root_slot : save_slot[p];
+                                load_slot[tk] = sl;
+                                if (p == -1) {
+                                    if (tk == root_last) used_mask &= ~(1u << sl);
+                                } else {
+                                    if (tk == last_reload[p]) used_mask &= ~(1u << sl);
+                                }
+                            }
+                            if (last_reload[tk] >= 0) {
+                                int8_t sl = 0;
+                                for (int s = 0; s < 8; ++s) {
+                                    if ((used_mask & (1u << s)) == 0) {
+                                        used_mask |= (1u << s);
+                                        sl = (int8_t) s;
+                                        break;
+                                    }
+                                }
+                                save_slot[tk] = sl;
+                            }
+                        }
+                        if (root_slot >= 0) {
+                            float * fp = fork_head + (int64_t) root_slot * fork_slot_stride;
+                            block_store<float, S_k>(fp,       s0);
+                            block_store<float, S_k>(fp + S_k, s1);
+                        }
+                    }
+                }
+            }
+
             for (int tok = 0; tok < (int) n_out; ++tok) {
+                if constexpr (REPLAY) {
+                    if (is_tree && load_slot[tok] >= 0) {
+                        const float * fp = fork_head + (int64_t) load_slot[tok] * fork_slot_stride;
+                        s0 = block_load<float, S_k>(fp);
+                        s1 = block_load<float, S_k>(fp + S_k);
+                    }
+                }
                 const float g_raw = g_base[(int64_t) tok * sg2];
                 const float g_val = sycl::ext::intel::esimd::exp(g_raw);
                 const int   st0   = tok * 3;
+                const float * k_tok = k_base + (int64_t) tok * sk_tok;
+                const float * v_tok = v_base + (int64_t) tok * sv_tok;
 
                 // Householder step 0: decay + rank-1 delta update
                 {
-                    simd<float, S_k> k0 = gdp_load_norm_128<PROLOGUE>(k_base + (int64_t) st0 * sk2, eps, qk_scale);
-                    simd<float, 2>   v0 = block_load<float, 2>(v_base + (int64_t) st0 * sv2);
+                    simd<float, S_k> k0 = gdp_load_norm_128<PROLOGUE>(k_tok, eps, qk_scale);
+                    simd<float, 2>   v0 = block_load<float, 2>(v_tok);
                     const float      b0 = b_base[(int64_t) st0 * sb2];
                     if (fuse_pend_st && st0 < rep.n_pend) {
                         if (col0 == 0 && h_idx < neqk1) {
@@ -1937,8 +2020,8 @@ static void launch_gated_delta_net_gdp_esimd(
                 // Householder step 1: pure delta update (no decay, no query read)
                 {
                     const int st1 = st0 + 1;
-                    simd<float, S_k> k1 = gdp_load_norm_128<PROLOGUE>(k_base + (int64_t) st1 * sk2, eps, qk_scale);
-                    simd<float, 2>   v1 = block_load<float, 2>(v_base + (int64_t) st1 * sv2);
+                    simd<float, S_k> k1 = gdp_load_norm_128<PROLOGUE>(k_tok + sk2, eps, qk_scale);
+                    simd<float, 2>   v1 = block_load<float, 2>(v_tok + sv2);
                     const float      b1 = b_base[(int64_t) st1 * sb2];
                     if (fuse_pend_st && st1 < rep.n_pend) {
                         if (col0 == 0 && h_idx < neqk1) {
@@ -1958,8 +2041,8 @@ static void launch_gated_delta_net_gdp_esimd(
                 // Householder step 2: pure delta update + query read
                 {
                     const int st2 = st0 + 2;
-                    simd<float, S_k> k2 = gdp_load_norm_128<PROLOGUE>(k_base + (int64_t) st2 * sk2, eps, qk_scale);
-                    simd<float, 2>   v2 = block_load<float, 2>(v_base + (int64_t) st2 * sv2);
+                    simd<float, S_k> k2 = gdp_load_norm_128<PROLOGUE>(k_tok + 2 * sk2, eps, qk_scale);
+                    simd<float, 2>   v2 = block_load<float, 2>(v_tok + 2 * sv2);
                     const float      b2 = b_base[(int64_t) st2 * sb2];
                     if (fuse_pend_st && st2 < rep.n_pend) {
                         if (col0 == 0 && h_idx < neqk1) {
@@ -1982,7 +2065,13 @@ static void launch_gated_delta_net_gdp_esimd(
                     block_store<float, 2>(attn_base + (int64_t) tok * S_v * H, out2);
                 }
 
-                if constexpr (!REPLAY) {
+                if constexpr (REPLAY) {
+                    if (is_tree && save_slot[tok] >= 0) {
+                        float * fp = fork_head + (int64_t) save_slot[tok] * fork_slot_stride;
+                        block_store<float, S_k>(fp,       s0);
+                        block_store<float, S_k>(fp + S_k, s1);
+                    }
+                } else {
                     const int slot = (int) n_out - 1 - tok;
                     if (slot < K) {
                         float * dst_s = state_col0 + (int64_t) slot * state_slot_stride;
@@ -2080,7 +2169,80 @@ static void launch_gated_delta_net_gdp_generic(
             const float * g_base    = g + seq * sg3 + h_idx * sg1;
             const float * b_base    = beta + seq * sb3 + h_idx * sb1;
 
+            bool is_tree = false;
+            int8_t save_slot[16];
+            int8_t load_slot[16];
+            int8_t root_slot = -1;
+            const int64_t fork_slot_stride = n_seqs * H * S_state;
+            float * fork_col = (rep.fork_buf != nullptr)
+                ? (rep.fork_buf + head * S_state + col * S_k)
+                : nullptr;
+            if (replay && rep.has_ext && fork_col != nullptr && n_out >= 2 && n_out <= 16) {
+                const int32_t * tp_src = rep.n_rep + seq * 65 + 33;
+                int8_t tp[16];
+                for (int tk = 0; tk < (int) n_out; ++tk) {
+                    const int p = tp_src[tk];
+                    tp[tk] = (int8_t) p;
+                    if (p != tk - 1) {
+                        is_tree = true;
+                    }
+                }
+                if (is_tree) {
+                    int8_t last_reload[16];
+                    for (int i = 0; i < (int) n_out; ++i) {
+                        save_slot[i]   = -1;
+                        load_slot[i]   = -1;
+                        last_reload[i] = -1;
+                    }
+                    int8_t root_last = -1;
+                    for (int tk = 1; tk < (int) n_out; ++tk) {
+                        const int p = (int) tp[tk];
+                        if (p == -1) {
+                            root_last = (int8_t) tk;
+                        } else if (p != tk - 1) {
+                            last_reload[p] = (int8_t) tk;
+                        }
+                    }
+                    uint32_t used_mask = 0;
+                    if (root_last >= 0) {
+                        used_mask |= 1u;
+                        root_slot = 0;
+                    }
+                    for (int tk = 0; tk < (int) n_out; ++tk) {
+                        const int p = (int) tp[tk];
+                        if (tk > 0 && p != tk - 1) {
+                            const int8_t sl = (p == -1) ? root_slot : save_slot[p];
+                            load_slot[tk] = sl;
+                            if (p == -1) {
+                                if (tk == root_last) used_mask &= ~(1u << sl);
+                            } else {
+                                if (tk == last_reload[p]) used_mask &= ~(1u << sl);
+                            }
+                        }
+                        if (last_reload[tk] >= 0) {
+                            int8_t sl = 0;
+                            for (int s = 0; s < 8; ++s) {
+                                if ((used_mask & (1u << s)) == 0) {
+                                    used_mask |= (1u << s);
+                                    sl = (int8_t) s;
+                                    break;
+                                }
+                            }
+                            save_slot[tk] = sl;
+                        }
+                    }
+                    if (root_slot >= 0) {
+                        float * fp = fork_col + (int64_t) root_slot * fork_slot_stride;
+                        for (int64_t i = 0; i < S_k; ++i) fp[i] = s_loc[i];
+                    }
+                }
+            }
+
             for (int64_t tok = 0; tok < n_out; ++tok) {
+                if (is_tree && load_slot[tok] >= 0) {
+                    const float * fp = fork_col + (int64_t) load_slot[tok] * fork_slot_stride;
+                    for (int64_t i = 0; i < S_k; ++i) s_loc[i] = fp[i];
+                }
                 const float g_raw = g_base[tok * sg2];
                 const float g_val = sycl::exp(g_raw);
                 for (int64_t u = 0; u < r_upd; ++u) {
@@ -2099,6 +2261,10 @@ static void launch_gated_delta_net_gdp_generic(
                 for (int64_t i = 0; i < S_k; ++i) qdot += s_loc[i] * gdn_read_f32(qt[i]);
                 attn_base[tok * S_v * H] = qdot * scale;
 
+                if (is_tree && save_slot[tok] >= 0) {
+                    float * fp = fork_col + (int64_t) save_slot[tok] * fork_slot_stride;
+                    for (int64_t i = 0; i < S_k; ++i) fp[i] = s_loc[i];
+                }
                 if (!replay) {
                     const int64_t slot = n_out - 1 - tok;
                     if (slot < K) {
@@ -2606,10 +2772,11 @@ static void ggml_sycl_op_gated_delta_net_impl_t(ggml_backend_sycl_context & ctx,
     const int64_t rq3 = nev3 / neq3;
 
     const bool use_pro_qk   = is_f32 && (pro != nullptr && pro->use_qk_norm);
+    const bool use_raw_v    = is_f32 && (pro != nullptr && pro->use_raw_v);
     const bool use_dir_pend = (pro != nullptr && pro->use_direct_pend);
     const ESIMD_QKV_T * q_d = use_pro_qk ? (const ESIMD_QKV_T *) pro->raw_q : (const ESIMD_QKV_T *) src_q->data;
     const ESIMD_QKV_T * k_d = use_pro_qk ? (const ESIMD_QKV_T *) pro->raw_k : (const ESIMD_QKV_T *) src_k->data;
-    const ESIMD_QKV_T * v_d = (const ESIMD_QKV_T *) src_v->data;
+    const ESIMD_QKV_T * v_d = use_raw_v  ? (const ESIMD_QKV_T *) pro->raw_v : (const ESIMD_QKV_T *) src_v->data;
     const SYCL_QKV_T *  q_s = (const SYCL_QKV_T *) q_d;
     const SYCL_QKV_T *  k_s = (const SYCL_QKV_T *) k_d;
     const SYCL_QKV_T *  v_s = (const SYCL_QKV_T *) v_d;
@@ -2633,12 +2800,14 @@ static void ggml_sycl_op_gated_delta_net_impl_t(ggml_backend_sycl_context & ctx,
     const int64_t sq2 = use_pro_qk ? pro->sq2 : nbq2 / qkv_ts;
     const int64_t sq3 = use_pro_qk ? pro->sq3 : nbq3 / qkv_ts;
     // k can have its own layout (a permuted or padded view), only its rows must be contiguous
-    const int64_t sk1 = use_pro_qk ? pro->sk1 : nbk1 / qkv_ts;
-    const int64_t sk2 = use_pro_qk ? pro->sk2 : nbk2 / qkv_ts;
-    const int64_t sk3 = use_pro_qk ? pro->sk3 : nbk3 / qkv_ts;
-    const int64_t sv1 = nbv1 / qkv_ts;
-    const int64_t sv2 = nbv2 / qkv_ts;
-    const int64_t sv3 = nbv3 / qkv_ts;
+    const int64_t sk1    = use_pro_qk ? pro->sk1 : nbk1 / qkv_ts;
+    const int64_t sk2    = use_pro_qk ? pro->sk2 : nbk2 / qkv_ts;
+    const int64_t sk_tok = (use_pro_qk && pro->sk_tok > 0) ? pro->sk_tok : (r_upd * sk2);
+    const int64_t sk3    = use_pro_qk ? pro->sk3 : nbk3 / qkv_ts;
+    const int64_t sv1    = use_raw_v ? pro->sv1 : nbv1 / qkv_ts;
+    const int64_t sv2    = use_raw_v ? pro->sv2 : nbv2 / qkv_ts;
+    const int64_t sv_tok = (use_raw_v && pro->sv_tok > 0) ? pro->sv_tok : (r_upd * sv2);
+    const int64_t sv3    = use_raw_v ? pro->sv3 : nbv3 / qkv_ts;
     const int64_t sg1 = src_g->nb[1] / sizeof(float);
     const int64_t sg2 = src_g->nb[2] / sizeof(float);
     const int64_t sg3 = src_g->nb[3] / sizeof(float);
@@ -2682,8 +2851,8 @@ static void ggml_sycl_op_gated_delta_net_impl_t(ggml_backend_sycl_context & ctx,
         rep.pgb       = use_dir_pend ? pro->pend_gb : (const float *) src_pgb->data;
         rep.n_rep     = (const int32_t *) src_nr->data;
         rep.has_ext   = has_ext;
-        rep.fork_buf  = (has_ext && n_tokens >= 2 && n_tokens <= 16)
-            ? gdn_get_fork_buf(stream, (size_t) 8 * (size_t) n_seqs * (size_t) H * (size_t) S_v * (size_t) S_v)
+        rep.fork_buf  = (has_ext && n_out >= 2 && n_out <= 16)
+            ? gdn_get_fork_buf(stream, (size_t) 8 * (size_t) n_seqs * (size_t) H * (size_t) S_k * (size_t) S_v)
             : nullptr;
         rep.sk1       = src_pk->nb[1] / sizeof(float);
         rep.sk2       = src_pk->nb[2] / sizeof(float);
@@ -2719,24 +2888,24 @@ static void ggml_sycl_op_gated_delta_net_impl_t(ggml_backend_sycl_context & ctx,
                         if (use_dir_pend) {
                             launch_gated_delta_net_gdp_esimd<true, true, true>(
                                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
-                                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                                sq1, sq2, sq3, sk1, sk2, sk_tok, sk3, sv1, sv2, sv_tok, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
                                 neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
                         } else {
                             launch_gated_delta_net_gdp_esimd<true, true, false>(
                                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
-                                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                                sq1, sq2, sq3, sk1, sk2, sk_tok, sk3, sv1, sv2, sv_tok, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
                                 neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
                         }
                     } else {
                         if (use_dir_pend) {
                             launch_gated_delta_net_gdp_esimd<false, true, true>(
                                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
-                                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                                sq1, sq2, sq3, sk1, sk2, sk_tok, sk3, sv1, sv2, sv_tok, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
                                 neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
                         } else {
                             launch_gated_delta_net_gdp_esimd<false, true, false>(
                                 q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
-                                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                                sq1, sq2, sq3, sk1, sk2, sk_tok, sk3, sv1, sv2, sv_tok, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
                                 neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
                         }
                     }
@@ -2744,12 +2913,12 @@ static void ggml_sycl_op_gated_delta_net_impl_t(ggml_backend_sycl_context & ctx,
                     if (use_pro_qk) {
                         launch_gated_delta_net_gdp_esimd<true, false, false>(
                             q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
-                            sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                            sq1, sq2, sq3, sk1, sk2, sk_tok, sk3, sv1, sv2, sv_tok, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
                             neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
                     } else {
                         launch_gated_delta_net_gdp_esimd<false, false, false>(
                             q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
-                            sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                            sq1, sq2, sq3, sk1, sk2, sk_tok, sk3, sv1, sv2, sv_tok, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
                             neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
                     }
                 }

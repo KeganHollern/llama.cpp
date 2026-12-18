@@ -23,9 +23,13 @@ struct ggml_sycl_gated_delta_net_prologue {
     const float * raw_q       = nullptr;
     const float * raw_k       = nullptr;
     int64_t       sq1 = 0, sq2 = 0, sq3 = 0;
-    int64_t       sk1 = 0, sk2 = 0, sk3 = 0;
+    int64_t       sk1 = 0, sk2 = 0, sk_tok = 0, sk3 = 0;
     float         eps         = 0.0f;
     float         qk_scale    = 1.0f;
+
+    bool          use_raw_v   = false;
+    const float * raw_v       = nullptr;
+    int64_t       sv1 = 0, sv2 = 0, sv_tok = 0, sv3 = 0;
 
     bool            use_direct_pend = false;
     const float *   pend_k          = nullptr;

@@ -11501,28 +11501,28 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         int8_t load_slot[16];
         int8_t root_slot = -1;
         std::vector<float> fork_states;
-        if (has_ext && r_upd == 1 && n_steps >= 2 && n_steps <= 16) {
+        if (has_ext && n_out >= 2 && n_out <= 16) {
             const int32_t * tp = nr_row + 33;
-            for (int64_t t = 0; t < n_steps; ++t) {
-                if (tp[t] != t - 1) {
+            for (int64_t tk = 0; tk < n_out; ++tk) {
+                if (tp[tk] != tk - 1) {
                     is_tree = true;
                     break;
                 }
             }
             if (is_tree) {
                 int8_t last_reload[16];
-                for (int64_t i = 0; i < n_steps; ++i) {
+                for (int64_t i = 0; i < n_out; ++i) {
                     save_slot[i]   = -1;
                     load_slot[i]   = -1;
                     last_reload[i] = -1;
                 }
                 int8_t root_last = -1;
-                for (int64_t t = 1; t < n_steps; ++t) {
-                    const int p = tp[t];
+                for (int64_t tk = 1; tk < n_out; ++tk) {
+                    const int p = tp[tk];
                     if (p == -1) {
-                        root_last = (int8_t) t;
-                    } else if (p != t - 1) {
-                        last_reload[p] = (int8_t) t;
+                        root_last = (int8_t) tk;
+                    } else if (p != tk - 1) {
+                        last_reload[p] = (int8_t) tk;
                     }
                 }
                 uint32_t used_mask = 0;
@@ -11530,18 +11530,18 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                     used_mask |= 1u;
                     root_slot = 0;
                 }
-                for (int64_t t = 0; t < n_steps; ++t) {
-                    const int p = tp[t];
-                    if (t > 0 && p != t - 1) {
+                for (int64_t tk = 0; tk < n_out; ++tk) {
+                    const int p = tp[tk];
+                    if (tk > 0 && p != tk - 1) {
                         const int8_t sl = (p == -1) ? root_slot : save_slot[p];
-                        load_slot[t] = sl;
+                        load_slot[tk] = sl;
                         if (p == -1) {
-                            if (t == root_last) used_mask &= ~(1u << sl);
+                            if (tk == root_last) used_mask &= ~(1u << sl);
                         } else {
-                            if (t == last_reload[p]) used_mask &= ~(1u << sl);
+                            if (tk == last_reload[p]) used_mask &= ~(1u << sl);
                         }
                     }
-                    if (last_reload[t] >= 0) {
+                    if (last_reload[tk] >= 0) {
                         int8_t sl = 0;
                         for (int s = 0; s < 8; ++s) {
                             if ((used_mask & (1u << s)) == 0) {
@@ -11550,7 +11550,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                                 break;
                             }
                         }
-                        save_slot[t] = sl;
+                        save_slot[tk] = sl;
                     }
                 }
                 fork_states.resize((size_t) 8 * (size_t) S_state);
@@ -11563,8 +11563,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         for (int64_t t = 0; t < n_steps; t++) {
             const int64_t tok     = t / r_upd;
             const bool    do_read = (t % r_upd) == (r_upd - 1);
-            if (is_tree && load_slot[t] >= 0) {
-                memcpy(s_out, fork_states.data() + (size_t) load_slot[t] * S_state, S_state * sizeof(float));
+            if (is_tree && (t % r_upd) == 0 && load_slot[tok] >= 0) {
+                memcpy(s_out, fork_states.data() + (size_t) load_slot[tok] * S_state, S_state * sizeof(float));
             }
             const T * q_t = (const T *)((const char *)src_q->data + iq3 * nbq3 + tok * nbq2 + iq1 * nbq1);
             const T * k_t = (const T *)((const char *)src_k->data + ik3 * nbk3 + t   * nbk2 + ik1 * nbk1);
@@ -11638,8 +11638,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 }
             }
 
-            if (is_tree && save_slot[t] >= 0) {
-                memcpy(fork_states.data() + (size_t) save_slot[t] * S_state, s_out, S_state * sizeof(float));
+            if (is_tree && do_read && save_slot[tok] >= 0) {
+                memcpy(fork_states.data() + (size_t) save_slot[tok] * S_state, s_out, S_state * sizeof(float));
             }
         }
     }

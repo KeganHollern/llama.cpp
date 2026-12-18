@@ -4243,3 +4243,106 @@ bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_bf16_xmx(
     return false;
 #endif
 }
+
+bool ggml_sycl_mul_mat_vec_q8_0_qkv_concat3_xmx(
+        int device, const void * vx0, const void * vx1, const void * vx2,
+        const void * vy, float * dst,
+        int ncols, int nrows0, int nrows1, int nrows2,
+        int ncols_dst, int stride_col_y_bytes, dpct::queue_ptr stream) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    if (!ggml_sycl_xmx_enabled(device) || ncols_dst < 2 || ncols_dst > g_ggml_sycl_xmx_max_cols) {
+        return false;
+    }
+    if (ncols < 4 * QK_K || (nrows0 % 16) != 0 || (nrows1 % 16) != 0 ||
+        !ggml_sycl_esimd::xmx_supported(vx0, ncols) ||
+        !ggml_sycl_esimd::xmx_supported(vx1, ncols) ||
+        !ggml_sycl_esimd::xmx_supported(vx2, ncols) ||
+        (uintptr_t) vy % 64 != 0 || stride_col_y_bytes % 16 != 0) {
+        return false;
+    }
+    ggml_sycl_esimd::xmx_mul_mat_qkv_concat3_ncols<ggml_sycl_esimd::xmx_traits_q8_0<false>>(
+        vx0, vx1, vx2, (const char *) vy, dst, ncols, nrows0, nrows1, nrows2,
+        ncols_dst, stride_col_y_bytes, stream);
+    return true;
+#else
+    GGML_UNUSED_VARS(device, vx0, vx1, vx2, vy, dst, ncols, nrows0, nrows1, nrows2,
+                     ncols_dst, stride_col_y_bytes, stream);
+    return false;
+#endif
+}
+
+bool ggml_sycl_mul_mat_vec_q8_0_sigmoid_xmx(
+        int device, const void * vx, const void * vy, float * dst,
+        int ncols, int nrows, int ncols_dst, int stride_col_y_bytes, int ldd,
+        dpct::queue_ptr stream) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    if (!ggml_sycl_xmx_enabled(device) || ncols_dst < 2 || ncols_dst > g_ggml_sycl_xmx_max_cols) {
+        return false;
+    }
+    if (ncols < 4 * QK_K || !ggml_sycl_esimd::xmx_supported(vx, ncols) ||
+        (uintptr_t) vy % 64 != 0 || stride_col_y_bytes % 16 != 0) {
+        return false;
+    }
+    ggml_sycl_esimd::xmx_mul_mat_epilogue_ncols<ggml_sycl_esimd::xmx_traits_q8_0<false>, 1>(
+        vx, (const char *) vy, dst, nullptr, 0.0f, 0.0f, ncols, nrows, ncols_dst,
+        stride_col_y_bytes, ldd, stream);
+    return true;
+#else
+    GGML_UNUSED_VARS(device, vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y_bytes, ldd, stream);
+    return false;
+#endif
+}
+
+bool ggml_sycl_mul_mat_vec_q8_0_add_xmx(
+        int device, const void * vx, const void * vy, const float * other, float * dst,
+        int ncols, int nrows, int ncols_dst, int stride_col_y_bytes, int ldd,
+        dpct::queue_ptr stream) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    if (!ggml_sycl_xmx_enabled(device) || ncols_dst < 2 || ncols_dst > g_ggml_sycl_xmx_max_cols) {
+        return false;
+    }
+    if (!ggml_sycl_esimd::xmx_supported(vx, ncols) ||
+        (uintptr_t) vy % 64 != 0 || stride_col_y_bytes % 16 != 0) {
+        return false;
+    }
+    if (ncols < 4 * QK_K) {
+        if (ncols_dst > 8) {
+            return false;
+        }
+        ggml_sycl_esimd::xmx_mul_mat_epilogue_ncols<ggml_sycl_esimd::xmx_traits_q8_0<true>, 2>(
+            vx, (const char *) vy, dst, other, 0.0f, 0.0f, ncols, nrows, ncols_dst,
+            stride_col_y_bytes, ldd, stream);
+    } else {
+        ggml_sycl_esimd::xmx_mul_mat_epilogue_ncols<ggml_sycl_esimd::xmx_traits_q8_0<false>, 2>(
+            vx, (const char *) vy, dst, other, 0.0f, 0.0f, ncols, nrows, ncols_dst,
+            stride_col_y_bytes, ldd, stream);
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(device, vx, vy, other, dst, ncols, nrows, ncols_dst, stride_col_y_bytes, ldd, stream);
+    return false;
+#endif
+}
+
+bool ggml_sycl_mul_mat_vec_q8_0_relu_clamp_sqr_xmx(
+        int device, const void * vx, const void * vy, float * dst,
+        int ncols, int nrows, int ncols_dst, int stride_col_y_bytes, int ldd,
+        float k0, float k1, dpct::queue_ptr stream) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    if (!ggml_sycl_xmx_enabled(device) || ncols_dst < 2 || ncols_dst > g_ggml_sycl_xmx_max_cols) {
+        return false;
+    }
+    if (ncols < 4 * QK_K || k0 <= 0.0f || k1 <= 0.0f ||
+        !ggml_sycl_esimd::xmx_supported(vx, ncols) ||
+        (uintptr_t) vy % 64 != 0 || stride_col_y_bytes % 16 != 0) {
+        return false;
+    }
+    ggml_sycl_esimd::xmx_mul_mat_epilogue_ncols<ggml_sycl_esimd::xmx_traits_q8_0<false>, 3>(
+        vx, (const char *) vy, dst, nullptr, k0, k1, ncols, nrows, ncols_dst,
+        stride_col_y_bytes, ldd, stream);
+    return true;
+#else
+    GGML_UNUSED_VARS(device, vx, vy, dst, ncols, nrows, ncols_dst, stride_col_y_bytes, ldd, k0, k1, stream);
+    return false;
+#endif
+}

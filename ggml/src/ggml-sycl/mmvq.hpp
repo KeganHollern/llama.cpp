@@ -267,4 +267,58 @@ bool ggml_sycl_mul_mat_vec_q8_0_hc_scale_silu_bf16_xmx(
     bool               write_scale,
     dpct::queue_ptr    stream);
 
+bool ggml_sycl_mul_mat_vec_q8_0_qkv_concat3_xmx(
+    int             device,
+    const void *    vx0,
+    const void *    vx1,
+    const void *    vx2,
+    const void *    vy,
+    float *         dst,
+    int             ncols,
+    int             nrows0,
+    int             nrows1,
+    int             nrows2,
+    int             ncols_dst,
+    int             stride_col_y_bytes,
+    dpct::queue_ptr stream);
+
+bool ggml_sycl_mul_mat_vec_q8_0_sigmoid_xmx(
+    int             device,
+    const void *    vx,
+    const void *    vy,
+    float *         dst,
+    int             ncols,
+    int             nrows,
+    int             ncols_dst,
+    int             stride_col_y_bytes,
+    int             ldd,
+    dpct::queue_ptr stream);
+
+bool ggml_sycl_mul_mat_vec_q8_0_add_xmx(
+    int             device,
+    const void *    vx,
+    const void *    vy,
+    const float *   other,
+    float *         dst,
+    int             ncols,
+    int             nrows,
+    int             ncols_dst,
+    int             stride_col_y_bytes,
+    int             ldd,
+    dpct::queue_ptr stream);
+
+bool ggml_sycl_mul_mat_vec_q8_0_relu_clamp_sqr_xmx(
+    int             device,
+    const void *    vx,
+    const void *    vy,
+    float *         dst,
+    int             ncols,
+    int             nrows,
+    int             ncols_dst,
+    int             stride_col_y_bytes,
+    int             ldd,
+    float           k0,
+    float           k1,
+    dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_MMVQ_HPP
