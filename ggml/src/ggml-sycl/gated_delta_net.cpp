@@ -1781,6 +1781,338 @@ static void launch_gated_delta_net_esimd_c4_replay(const QKV_T *         q,
 
 
 // C is the number of state columns per warp: a token's q/k shard is loaded once and shared by these columns.
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+// Native rectangular Gated DeltaProduct (S_k=128, S_v=64, r=3 Householder updates per token).
+// Zero state padding (half state DRAM traffic), decay once on u=0, query read once on u=2,
+// optional in-register L2_NORM prologue on q & k, and full rs_replay + fused pending-input stores.
+template <bool PROLOGUE>
+SYCL_ESIMD_FUNCTION static inline sycl::ext::intel::esimd::simd<float, 128> gdp_load_norm_128(
+        const float * ptr, float eps, float qk_scale) {
+    using namespace sycl::ext::intel::esimd;
+    simd<float, 128> vec = block_load<float, 128>(ptr);
+    if constexpr (PROLOGUE) {
+        const float inv = rsqrt(simd<float, 1>(reduce<float>(vec * vec, std::plus<>()) * (1.0f / 128.0f) + eps))[0];
+        vec = (vec * inv) * qk_scale;
+    }
+    return vec;
+}
+
+template <bool PROLOGUE = false, bool REPLAY = false, bool DIRECT_PEND = false>
+static void launch_gated_delta_net_gdp_esimd(
+        const float *         q,
+        const float *         k,
+        const float *         v,
+        const float *         g,
+        const float *         beta,
+        const float *         curr_state,
+        float *               dst,
+        float *               state,
+        int64_t               H,
+        int64_t               n_out,
+        int64_t               n_seqs,
+        int64_t               sq1,
+        int64_t               sq2,
+        int64_t               sq3,
+        int64_t               sk1,
+        int64_t               sk2,
+        int64_t               sk3,
+        int64_t               sv1,
+        int64_t               sv2,
+        int64_t               sv3,
+        int64_t               sg1,
+        int64_t               sg2,
+        int64_t               sg3,
+        int64_t               sb1,
+        int64_t               sb2,
+        int64_t               sb3,
+        int64_t               neqk1,
+        int64_t               rq3,
+        float                 scale,
+        int64_t               state_slot_stride,
+        int                   K,
+        float                 eps,
+        float                 qk_scale,
+        const gdn_replay_args rep,
+        dpct::queue_ptr       stream) {
+    constexpr int S_k = 128;
+    constexpr int S_v = 64;
+    constexpr int C   = 2;
+    constexpr int NT  = S_v / C; // 32 ESIMD threads/head
+    constexpr int WG  = DIRECT_PEND ? NT : 16;
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, (size_t) NT),
+                          sycl::range<3>(1, 1, (size_t) WG)),
+        [=](sycl::nd_item<3> it) [[intel::sycl_explicit_simd]] {
+            using namespace sycl::ext::intel::esimd;
+            const int sequence = (int) it.get_group(0);
+            const int h_idx    = (int) it.get_group(1);
+            const int col0     = (int) it.get_global_id(2) * C;
+            const int iq1      = h_idx % (int) neqk1;
+            const int iq3      = sequence / (int) rq3;
+
+            const int64_t head  = (int64_t) sequence * H + h_idx;
+            const float * s_in0 = curr_state + head * (S_k * S_v) + (int64_t) col0 * S_k;
+            simd<float, S_k> s0 = block_load<float, S_k>(s_in0);
+            simd<float, S_k> s1 = block_load<float, S_k>(s_in0 + S_k);
+
+            float * state_col0 = state + head * (S_k * S_v) + (int64_t) col0 * S_k;
+
+            if constexpr (REPLAY) {
+                const int32_t * nr_row = rep.n_rep + (rep.has_ext ? (int64_t) sequence * 65 : (int64_t) sequence);
+                const int       n_r    = nr_row[0];
+                const int64_t   pseq   = DIRECT_PEND ? (int64_t) rep.pend_rows[sequence] : (int64_t) sequence;
+                const float *   pk     = rep.pk  + pseq * rep.sk3 + (int64_t) iq1   * rep.sk1;
+                const float *   pv     = rep.pv  + pseq * rep.sv3 + (int64_t) h_idx * rep.sv1 + col0;
+                const float *   pgb    = rep.pgb + pseq * rep.sg3 + (int64_t) h_idx * rep.sg1;
+
+                for (int u = 0; u < n_r; ++u) {
+                    const int rslot = (rep.has_ext && u < 32) ? nr_row[1 + u] : u;
+                    simd<float, S_k> ku = block_load<float, S_k>(pk + (int64_t) rslot * rep.sk2);
+                    simd<float, 2>   vu = block_load<float, 2>(pv + (int64_t) rslot * rep.sv2);
+                    const float      bu = pgb[(int64_t) (rep.n_pend + rslot) * rep.sg2];
+
+                    if ((rslot % 3) == 0) {
+                        const float gu = sycl::ext::intel::esimd::exp(pgb[(int64_t) (rslot / 3) * rep.sg2]);
+                        const float d0 = ((float) vu[0] - gu * reduce<float>(s0 * ku, std::plus<>())) * bu;
+                        const float d1 = ((float) vu[1] - gu * reduce<float>(s1 * ku, std::plus<>())) * bu;
+                        s0 = gu * s0 + ku * d0;
+                        s1 = gu * s1 + ku * d1;
+                    } else {
+                        const float d0 = ((float) vu[0] - reduce<float>(s0 * ku, std::plus<>())) * bu;
+                        const float d1 = ((float) vu[1] - reduce<float>(s1 * ku, std::plus<>())) * bu;
+                        s0 += ku * d0;
+                        s1 += ku * d1;
+                    }
+                }
+
+                if (rep.keep) {
+                    block_store<float, S_k>(state_col0,       s0);
+                    block_store<float, S_k>(state_col0 + S_k, s1);
+                }
+                if constexpr (DIRECT_PEND) {
+                    if (n_r > 0) {
+                        barrier();
+                    }
+                }
+            }
+
+            float *       attn_base = dst + ((int64_t) sequence * n_out * H + h_idx) * S_v + col0;
+            const float * q_base    = q + (int64_t) iq3 * sq3 + (int64_t) iq1 * sq1;
+            const float * k_base    = k + (int64_t) iq3 * sk3 + (int64_t) iq1 * sk1;
+            const float * v_base    = v + (int64_t) sequence * sv3 + (int64_t) h_idx * sv1 + col0;
+            const float * g_base    = g + (int64_t) sequence * sg3 + (int64_t) h_idx * sg1;
+            const float * b_base    = beta + (int64_t) sequence * sb3 + (int64_t) h_idx * sb1;
+
+
+            const bool fuse_pend_st = REPLAY && (rep.st[0] != nullptr);
+
+            for (int tok = 0; tok < (int) n_out; ++tok) {
+                const float g_raw = g_base[(int64_t) tok * sg2];
+                const float g_val = sycl::ext::intel::esimd::exp(g_raw);
+                const int   st0   = tok * 3;
+
+                // Householder step 0: decay + rank-1 delta update
+                {
+                    simd<float, S_k> k0 = gdp_load_norm_128<PROLOGUE>(k_base + (int64_t) st0 * sk2, eps, qk_scale);
+                    simd<float, 2>   v0 = block_load<float, 2>(v_base + (int64_t) st0 * sv2);
+                    const float      b0 = b_base[(int64_t) st0 * sb2];
+                    if (fuse_pend_st && st0 < rep.n_pend) {
+                        if (col0 == 0 && h_idx < neqk1) {
+                            block_store<float, S_k>(rep.st[0] + (int64_t) sequence * rep.st3[0] + (int64_t) st0 * rep.st2[0] + (int64_t) iq1 * S_k, k0);
+                        }
+                        block_store<float, 2>(rep.st[1] + (int64_t) sequence * rep.st3[1] + (int64_t) st0 * rep.st2[1] + (int64_t) h_idx * S_v + col0, v0);
+                        if (col0 == 0) {
+                            if (tok < rep.n_pend / 3) {
+                                rep.st[2][(int64_t) sequence * rep.st3[2] + (int64_t) tok * rep.st2[2] + h_idx] = g_raw;
+                            }
+                            rep.st[3][(int64_t) sequence * rep.st3[3] + (int64_t) st0 * rep.st2[3] + h_idx] = b0;
+                        }
+                    }
+                    const float d0 = ((float) v0[0] - g_val * reduce<float>(s0 * k0, std::plus<>())) * b0;
+                    const float d1 = ((float) v0[1] - g_val * reduce<float>(s1 * k0, std::plus<>())) * b0;
+                    s0 = g_val * s0 + k0 * d0;
+                    s1 = g_val * s1 + k0 * d1;
+                }
+
+                // Householder step 1: pure delta update (no decay, no query read)
+                {
+                    const int st1 = st0 + 1;
+                    simd<float, S_k> k1 = gdp_load_norm_128<PROLOGUE>(k_base + (int64_t) st1 * sk2, eps, qk_scale);
+                    simd<float, 2>   v1 = block_load<float, 2>(v_base + (int64_t) st1 * sv2);
+                    const float      b1 = b_base[(int64_t) st1 * sb2];
+                    if (fuse_pend_st && st1 < rep.n_pend) {
+                        if (col0 == 0 && h_idx < neqk1) {
+                            block_store<float, S_k>(rep.st[0] + (int64_t) sequence * rep.st3[0] + (int64_t) st1 * rep.st2[0] + (int64_t) iq1 * S_k, k1);
+                        }
+                        block_store<float, 2>(rep.st[1] + (int64_t) sequence * rep.st3[1] + (int64_t) st1 * rep.st2[1] + (int64_t) h_idx * S_v + col0, v1);
+                        if (col0 == 0) {
+                            rep.st[3][(int64_t) sequence * rep.st3[3] + (int64_t) st1 * rep.st2[3] + h_idx] = b1;
+                        }
+                    }
+                    const float d0 = ((float) v1[0] - reduce<float>(s0 * k1, std::plus<>())) * b1;
+                    const float d1 = ((float) v1[1] - reduce<float>(s1 * k1, std::plus<>())) * b1;
+                    s0 += k1 * d0;
+                    s1 += k1 * d1;
+                }
+
+                // Householder step 2: pure delta update + query read
+                {
+                    const int st2 = st0 + 2;
+                    simd<float, S_k> k2 = gdp_load_norm_128<PROLOGUE>(k_base + (int64_t) st2 * sk2, eps, qk_scale);
+                    simd<float, 2>   v2 = block_load<float, 2>(v_base + (int64_t) st2 * sv2);
+                    const float      b2 = b_base[(int64_t) st2 * sb2];
+                    if (fuse_pend_st && st2 < rep.n_pend) {
+                        if (col0 == 0 && h_idx < neqk1) {
+                            block_store<float, S_k>(rep.st[0] + (int64_t) sequence * rep.st3[0] + (int64_t) st2 * rep.st2[0] + (int64_t) iq1 * S_k, k2);
+                        }
+                        block_store<float, 2>(rep.st[1] + (int64_t) sequence * rep.st3[1] + (int64_t) st2 * rep.st2[1] + (int64_t) h_idx * S_v + col0, v2);
+                        if (col0 == 0) {
+                            rep.st[3][(int64_t) sequence * rep.st3[3] + (int64_t) st2 * rep.st2[3] + h_idx] = b2;
+                        }
+                    }
+                    const float d0 = ((float) v2[0] - reduce<float>(s0 * k2, std::plus<>())) * b2;
+                    const float d1 = ((float) v2[1] - reduce<float>(s1 * k2, std::plus<>())) * b2;
+                    s0 += k2 * d0;
+                    s1 += k2 * d1;
+
+                    simd<float, S_k> qt = gdp_load_norm_128<PROLOGUE>(q_base + (int64_t) tok * sq2, eps, qk_scale);
+                    simd<float, 2> out2;
+                    out2[0] = reduce<float>(s0 * qt, std::plus<>()) * scale;
+                    out2[1] = reduce<float>(s1 * qt, std::plus<>()) * scale;
+                    block_store<float, 2>(attn_base + (int64_t) tok * S_v * H, out2);
+                }
+
+                if constexpr (!REPLAY) {
+                    const int slot = (int) n_out - 1 - tok;
+                    if (slot < K) {
+                        float * dst_s = state_col0 + (int64_t) slot * state_slot_stride;
+                        block_store<float, S_k>(dst_s,       s0);
+                        block_store<float, S_k>(dst_s + S_k, s1);
+                    }
+                }
+            }
+
+            if constexpr (REPLAY) {
+                if (!rep.keep) {
+                    block_store<float, S_k>(state_col0,       s0);
+                    block_store<float, S_k>(state_col0 + S_k, s1);
+                }
+            }
+        });
+}
+#endif
+
+// Generic non-ESIMD SYCL fallback for rectangular Gated DeltaProduct (S_k != S_v or r > 1)
+template <typename QKV_T>
+static void launch_gated_delta_net_gdp_generic(
+        const QKV_T *         q,
+        const QKV_T *         k,
+        const QKV_T *         v,
+        const float *         g,
+        const float *         beta,
+        const float *         curr_state,
+        float *               dst,
+        float *               state,
+        int64_t               S_k,
+        int64_t               S_v,
+        int64_t               H,
+        int64_t               n_out,
+        int64_t               r_upd,
+        int64_t               n_seqs,
+        int64_t               sq1, int64_t sq2, int64_t sq3,
+        int64_t               sk1, int64_t sk2, int64_t sk3,
+        int64_t               sv1, int64_t sv2, int64_t sv3,
+        int64_t               sg1, int64_t sg2, int64_t sg3,
+        int64_t               sb1, int64_t sb2, int64_t sb3,
+        int64_t               neqk1,
+        int64_t               rq3,
+        float                 scale,
+        int64_t               state_slot_stride,
+        int                   K,
+        bool                  replay,
+        const gdn_replay_args rep,
+        dpct::queue_ptr       stream) {
+    const size_t wg = (size_t) std::min<int64_t>(S_v, 64);
+    stream->parallel_for(
+        sycl::nd_range<3>(sycl::range<3>((size_t) n_seqs, (size_t) H, (size_t) S_v),
+                          sycl::range<3>(1, 1, wg)),
+        [=](sycl::nd_item<3> it) {
+            const int64_t seq   = (int64_t) it.get_group(0);
+            const int64_t h_idx = (int64_t) it.get_group(1);
+            const int64_t col   = (int64_t) it.get_global_id(2);
+            const int64_t iq1   = h_idx % neqk1;
+            const int64_t iq3   = seq / rq3;
+
+            const int64_t S_state = S_k * S_v;
+            const int64_t head    = seq * H + h_idx;
+            const float * s_in    = curr_state + head * S_state + col * S_k;
+            float *       s_out   = state + head * S_state + col * S_k;
+
+            float s_loc[256];
+            for (int64_t i = 0; i < S_k; ++i) s_loc[i] = s_in[i];
+
+            if (replay) {
+                const int32_t * nr_row = rep.n_rep + (rep.has_ext ? seq * 65 : seq);
+                const int64_t   n_r    = nr_row[0];
+                const float *   pk     = rep.pk  + seq * rep.sk3 + iq1   * rep.sk1;
+                const float *   pv     = rep.pv  + seq * rep.sv3 + h_idx * rep.sv1 + col;
+                const float *   pgb    = rep.pgb + seq * rep.sg3 + h_idx * rep.sg1;
+                for (int64_t u = 0; u < n_r; ++u) {
+                    const int64_t rslot = (rep.has_ext && u < 32) ? nr_row[1 + u] : u;
+                    const float * ku    = pk + rslot * rep.sk2;
+                    const float   vu    = pv[rslot * rep.sv2];
+                    const float   bu    = pgb[(rep.n_pend + rslot) * rep.sg2];
+                    const float   gu    = ((rslot % r_upd) == 0) ? sycl::exp(pgb[(rslot / r_upd) * rep.sg2]) : 1.0f;
+                    float dot = 0.0f;
+                    for (int64_t i = 0; i < S_k; ++i) dot += s_loc[i] * ku[i];
+                    const float d = (vu - gu * dot) * bu;
+                    for (int64_t i = 0; i < S_k; ++i) s_loc[i] = gu * s_loc[i] + ku[i] * d;
+                }
+                if (rep.keep) {
+                    for (int64_t i = 0; i < S_k; ++i) s_out[i] = s_loc[i];
+                }
+            }
+
+            float *       attn_base = dst + (seq * n_out * H + h_idx) * S_v + col;
+            const QKV_T * q_base    = q + iq3 * sq3 + iq1 * sq1;
+            const QKV_T * k_base    = k + iq3 * sk3 + iq1 * sk1;
+            const QKV_T * v_base    = v + seq * sv3 + h_idx * sv1 + col;
+            const float * g_base    = g + seq * sg3 + h_idx * sg1;
+            const float * b_base    = beta + seq * sb3 + h_idx * sb1;
+
+            for (int64_t tok = 0; tok < n_out; ++tok) {
+                const float g_raw = g_base[tok * sg2];
+                const float g_val = sycl::exp(g_raw);
+                for (int64_t u = 0; u < r_upd; ++u) {
+                    const int64_t st  = tok * r_upd + u;
+                    const QKV_T * ku  = k_base + st * sk2;
+                    const float   vu  = gdn_read_f32(v_base[st * sv2]);
+                    const float   bu  = b_base[st * sb2];
+                    const float   gu  = (u == 0) ? g_val : 1.0f;
+                    float dot = 0.0f;
+                    for (int64_t i = 0; i < S_k; ++i) dot += s_loc[i] * gdn_read_f32(ku[i]);
+                    const float d = (vu - gu * dot) * bu;
+                    for (int64_t i = 0; i < S_k; ++i) s_loc[i] = gu * s_loc[i] + gdn_read_f32(ku[i]) * d;
+                }
+                const QKV_T * qt = q_base + tok * sq2;
+                float qdot = 0.0f;
+                for (int64_t i = 0; i < S_k; ++i) qdot += s_loc[i] * gdn_read_f32(qt[i]);
+                attn_base[tok * S_v * H] = qdot * scale;
+
+                if (!replay) {
+                    const int64_t slot = n_out - 1 - tok;
+                    if (slot < K) {
+                        float * dst_s = s_out + slot * state_slot_stride;
+                        for (int64_t i = 0; i < S_k; ++i) dst_s[i] = s_loc[i];
+                    }
+                }
+            }
+            if (replay && !rep.keep) {
+                for (int64_t i = 0; i < S_k; ++i) s_out[i] = s_loc[i];
+            }
+        });
+}
+
 template <int S_v, int C, bool KDA, bool keep_rs_t, bool replay, typename QKV_T = float>
 void gated_delta_net_sycl(const QKV_T *     q,
                           const QKV_T *     k,
@@ -2175,10 +2507,24 @@ bool ggml_sycl_gated_delta_net_esimd_prologue_supported(int device, const ggml_t
         return false;
     }
     const ggml_tensor * src_q = dst->src[0];
+    const ggml_tensor * src_k = dst->src[1];
     const ggml_tensor * src_v = dst->src[2];
     const ggml_tensor * src_g = dst->src[3];
     const ggml_tensor * src_pk = dst->src[6];
-    if (!src_q || !src_v || !src_g || src_v->ne[0] != 128 || src_g->ne[0] != 1) {
+    if (!src_q || !src_k || !src_v || !src_g || src_g->ne[0] != 1) {
+        return false;
+    }
+    const bool is_gdp_rect = (src_k->ne[0] == 128 && src_v->ne[0] == 64 && src_v->ne[2] == 3 * src_q->ne[2]);
+    if (is_gdp_rect) {
+        if (need_qk_norm && src_q->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (need_direct_pend) {
+            return src_pk != nullptr && src_v->ne[3] == 1 && src_q->ne[1] == src_v->ne[1];
+        }
+        return true;
+    }
+    if (src_v->ne[0] != 128 || src_k->ne[0] != 128 || src_v->ne[2] != src_q->ne[2]) {
         return false;
     }
     if (need_qk_norm && src_q->type != GGML_TYPE_F32) {
@@ -2244,12 +2590,15 @@ static void ggml_sycl_op_gated_delta_net_impl_t(ggml_backend_sycl_context & ctx,
     GGML_TENSOR_LOCALS(size_t,  nbv, src_v, nb);
     GGML_TENSOR_LOCALS(size_t,  nbb, src_beta, nb);
 
+    const int64_t S_k      = nek0;
     const int64_t S_v      = nev0;
     const int64_t H        = nev1;
     const int64_t n_tokens = nev2;
+    const int64_t n_out    = neq2;
+    const int64_t r_upd    = n_tokens / n_out;
     const int64_t n_seqs   = nev3;
 
-    const bool kda = (src_g->ne[0] == S_v);
+    const bool kda = (src_g->ne[0] == S_v && S_k == S_v);
 
     GGML_ASSERT(neq1 == nek1);
     const int64_t neqk1 = neq1;
@@ -2290,21 +2639,24 @@ static void ggml_sycl_op_gated_delta_net_impl_t(ggml_backend_sycl_context & ctx,
     const int64_t sv1 = nbv1 / qkv_ts;
     const int64_t sv2 = nbv2 / qkv_ts;
     const int64_t sv3 = nbv3 / qkv_ts;
+    const int64_t sg1 = src_g->nb[1] / sizeof(float);
+    const int64_t sg2 = src_g->nb[2] / sizeof(float);
+    const int64_t sg3 = src_g->nb[3] / sizeof(float);
     const int64_t sb1 = nbb1 / sizeof(float);
     const int64_t sb2 = nbb2 / sizeof(float);
     const int64_t sb3 = nbb3 / sizeof(float);
 
-    const float scale = 1.0f / sqrtf((float) S_v);
+    const float scale = 1.0f / sqrtf((float) S_k);
 
     dpct::queue_ptr stream = ctx.stream();
 
-    // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
+    // K (snapshot slot count) is an op param; state holds s0 only [S_k, S_v, H, n_seqs].
     const int K = ggml_get_op_params_i32(dst, 0);
     const bool keep_rs = K > 1;
 
     // recurrent state -> dst tail (after attention scores), or the cache when fusing
-    float * state_d           = dst_d + S_v * H * n_tokens * n_seqs;
-    int64_t state_slot_stride = S_v * S_v * H * n_seqs;
+    float * state_d           = dst_d + S_v * H * n_out * n_seqs;
+    int64_t state_slot_stride = S_k * S_v * H * n_seqs;
     if (cache != nullptr) {
         state_d           = cache->data;
         state_slot_stride = cache->slot_stride;
@@ -2352,6 +2704,64 @@ static void ggml_sycl_op_gated_delta_net_impl_t(ggml_backend_sycl_context & ctx,
             rep.st2[i] = cache != nullptr ? cache->in_nb2[i] : 0;
             rep.st3[i] = cache != nullptr ? cache->in_nb3[i] : 0;
         }
+    }
+
+    if (S_k != S_v || r_upd > 1) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+        if constexpr (is_f32) {
+            if (!kda && S_k == 128 && S_v == 64 && r_upd == 3 && g_ggml_sycl_enable_esimd &&
+                ((uintptr_t) q_d % 4 == 0) && ((uintptr_t) k_d % 4 == 0) && ((uintptr_t) v_d % 4 == 0) &&
+                ((uintptr_t) s_d % 16 == 0) && ((uintptr_t) state_d % 16 == 0)) {
+                const float peps   = use_pro_qk ? pro->eps : 0.0f;
+                const float pscale = use_pro_qk ? pro->qk_scale : 1.0f;
+                if (src_pk != nullptr) {
+                    if (use_pro_qk) {
+                        if (use_dir_pend) {
+                            launch_gated_delta_net_gdp_esimd<true, true, true>(
+                                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
+                                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                                neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
+                        } else {
+                            launch_gated_delta_net_gdp_esimd<true, true, false>(
+                                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
+                                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                                neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
+                        }
+                    } else {
+                        if (use_dir_pend) {
+                            launch_gated_delta_net_gdp_esimd<false, true, true>(
+                                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
+                                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                                neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
+                        } else {
+                            launch_gated_delta_net_gdp_esimd<false, true, false>(
+                                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
+                                sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                                neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
+                        }
+                    }
+                } else {
+                    if (use_pro_qk) {
+                        launch_gated_delta_net_gdp_esimd<true, false, false>(
+                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
+                            sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                            neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
+                    } else {
+                        launch_gated_delta_net_gdp_esimd<false, false, false>(
+                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_out, n_seqs,
+                            sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+                            neqk1, rq3, scale, state_slot_stride, K, peps, pscale, rep, stream);
+                    }
+                }
+                return;
+            }
+        }
+#endif
+        launch_gated_delta_net_gdp_generic<SYCL_QKV_T>(
+            q_s, k_s, v_s, g_d, b_d, s_d, dst_d, state_d, S_k, S_v, H, n_out, r_upd, n_seqs,
+            sq1, sq2, sq3, sk1, sk2, sk3, sv1, sv2, sv3, sg1, sg2, sg3, sb1, sb2, sb3,
+            neqk1, rq3, scale, state_slot_stride, K, src_pk != nullptr, rep, stream);
+        return;
     }
 
 #ifdef GGML_SYCL_DMMV_HAS_ESIMD

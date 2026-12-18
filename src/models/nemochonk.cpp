@@ -357,22 +357,89 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t r = hparams.ssm_householder_count;
     const int64_t t = ubatch.n_seq_tokens;
     const int64_t s = ubatch.n_seqs;
-    const int64_t channels = h*(d + r*(d + v));
+    const int64_t d_conv = hparams.ssm_d_conv;
+    const int64_t n_conv = d_conv - 1;
+    const int64_t q_ch = h*d;
+    const int64_t k_ch = r*h*d;
+    const int64_t v_ch = r*h*v;
+    const int64_t channels = q_ch + k_ch + v_ch;
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
-    qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
-    auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
-    auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+    static const bool use_single_conv = getenv("LLAMA_NEMOCHONK_SINGLE_CONV") ? atoi(getenv("LLAMA_NEMOCHONK_SINGLE_CONV")) != 0 : true;
+    static const bool split_nc_gdp = getenv("LLAMA_NEMOCHONK_SPLIT_GDP") ? atoi(getenv("LLAMA_NEMOCHONK_SPLIT_GDP")) != 0 : false;
 
-    auto part = [&](int64_t offset, int64_t width, int64_t steps) {
-        return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
-                width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
-    };
-    auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
-    auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
-    auto * value = part(h*d*(1 + r), v, r);
+    ggml_tensor * q     = nullptr;
+    ggml_tensor * k     = nullptr;
+    ggml_tensor * value = nullptr;
+
+    if (use_single_conv && !split_nc_gdp) {
+        auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
+        qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+        qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
+        auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, d_conv, channels, il);
+        auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+
+        if (t == 1 && s == 1) {
+            auto * q_in = ggml_view_4d(ctx0, mixed, d, h, 1, 1, d*mixed->nb[0], d*h*mixed->nb[0], mixed->nb[1], 0);
+            auto * k_in = ggml_view_4d(ctx0, mixed, d, h, r, 1, d*mixed->nb[0], d*h*mixed->nb[0], mixed->nb[1], q_ch*mixed->nb[0]);
+            auto * v_in = ggml_view_4d(ctx0, mixed, v, h, r, 1, v*mixed->nb[0], v*h*mixed->nb[0], mixed->nb[1], (q_ch + k_ch)*mixed->nb[0]);
+            q     = build_gdn_l2_norm(ctx0, q_in, 1e-6f);
+            k     = build_gdn_l2_norm(ctx0, k_in, 1e-6f);
+            value = v_in;
+        } else {
+            auto part = [&](int64_t offset, int64_t width, int64_t steps) {
+                return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
+                        width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
+            };
+            q     = ggml_reshape_4d(ctx0, build_gdn_l2_norm(ctx0, part(0,         d, 1), 1e-6f), d, h, t,   s);
+            k     = ggml_reshape_4d(ctx0, build_gdn_l2_norm(ctx0, part(q_ch,      d, r), 1e-6f), d, h, t*r, s);
+            value = ggml_reshape_4d(ctx0, ggml_cont(ctx0, part(q_ch + k_ch, v, r)),              v, h, t*r, s);
+        }
+    } else {
+        auto * conv_states_all = inp->mctx->get_r_l(il);
+        auto * conv_states_seq = build_rs(inp, conv_states_all, conv_states_all->ne[0], s);
+        const auto kv_head = inp->mctx->get_head();
+        const int64_t n_hist = n_conv + cparams.n_rs_seq + 1;
+        const size_t elem_sz = ggml_element_size(conv_states_all);
+
+        auto run_conv = [&](ggml_tensor * proj_w, int64_t ch_off, int64_t ch_len) -> ggml_tensor * {
+            auto * xp = ggml_reshape_3d(ctx0, build_lora_mm(proj_w, x), ch_len, t, s);
+            auto * cw = ggml_view_2d(ctx0, l.ssm_conv1d, d_conv, ch_len, l.ssm_conv1d->nb[1], ch_off * l.ssm_conv1d->nb[1]);
+            ggml_tensor * conv_in = nullptr;
+            if (cparams.rs_replay) {
+                auto * hist_flat = ggml_view_2d(ctx0, conv_states_seq, n_hist * ch_len, s,
+                        conv_states_seq->nb[1], n_hist * ch_off * elem_sz);
+                auto * hist = ggml_reshape_3d(ctx0, hist_flat, ch_len, n_hist, s);
+                auto * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, inp->rep_cols_r), xp, 1);
+                conv_in = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
+                const int64_t n_dst = (t <= cparams.n_rs_seq + 1) ? n_conv + t : n_conv;
+                auto * tail = ggml_view_3d(ctx0, cols, ch_len, n_dst, s,
+                        cols->nb[1], cols->nb[2], (n_conv + t - n_dst) * cols->nb[1]);
+                auto * dst_slice = ggml_view_2d(ctx0, conv_states_all, n_hist * ch_len, conv_states_all->ne[1],
+                        conv_states_all->nb[1], n_hist * ch_off * elem_sz);
+                auto * dst_3d = ggml_reshape_3d(ctx0, dst_slice, ch_len, n_hist, conv_states_all->ne[1]);
+                auto * dst_v  = ggml_view_3d(ctx0, dst_3d, ch_len, n_dst, s,
+                        dst_3d->nb[1], dst_3d->nb[2], kv_head * dst_3d->nb[2]);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, tail, dst_v));
+            } else {
+                auto * cs_flat = ggml_view_2d(ctx0, conv_states_seq, n_conv * ch_len, s,
+                        conv_states_seq->nb[1], n_conv * ch_off * elem_sz);
+                auto * cs_3d = ggml_reshape_3d(ctx0, cs_flat, n_conv, ch_len, s);
+                conv_in = ggml_concat(ctx0, cs_3d, ggml_transpose(ctx0, xp), 0);
+                build_conv_state_store(inp, conv_states_all, conv_in, n_conv, n_conv * ch_off * elem_sz);
+            }
+            return ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv_in, cw));
+        };
+
+        auto * mixed_q = run_conv(l.wq, 0,         q_ch);
+        auto * mixed_k = run_conv(l.wk, q_ch,      k_ch);
+        auto * mixed_v = run_conv(l.wv, q_ch+k_ch, v_ch);
+
+        q     = build_gdn_l2_norm(ctx0, ggml_reshape_4d(ctx0, mixed_q, d, h, t,   s), 1e-6f);
+        k     = build_gdn_l2_norm(ctx0, ggml_reshape_4d(ctx0, mixed_k, d, h, t*r, s), 1e-6f);
+        value = ggml_reshape_4d(ctx0, mixed_v, v, h, t*r, s);
+    }
+
     auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
     auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);
@@ -380,22 +447,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
     }
 
-    // decay on the first update, read on the last one
-    q = ggml_pad_ext(ctx0, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
-    g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
-
-    // the delta-net kernel expects a square state
-    value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
     auto * states = inp->mctx->get_s_l(il);
-    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+    auto * state  = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, v, h, s);
     auto * out = build_recurrent_attn(inp, states,
-            ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, value, d, h, t*r, s),
-            ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
-            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il, r);
-    out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
-    out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
+            q,
+            k,
+            value,
+            ggml_reshape_4d(ctx0, g,    1, h, t,   s),
+            ggml_reshape_4d(ctx0, beta, 1, h, t*r, s), state, il, r);
+    out = ggml_reshape_2d(ctx0, out, v*h, n_tokens);
     out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);

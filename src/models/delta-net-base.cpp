@@ -12,40 +12,41 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
         ggml_tensor * g,
         ggml_tensor * b,
         ggml_tensor * s) {
-    const int64_t S_k      = q->ne[0];
-    const int64_t H_k      = q->ne[1];
-    const int64_t n_tokens = q->ne[2];
-    const int64_t n_seqs   = q->ne[3];
+    const int64_t S_k     = q->ne[0];
+    const int64_t H_k     = q->ne[1];
+    const int64_t n_out   = q->ne[2];
+    const int64_t n_seqs  = q->ne[3];
 
-    const int64_t S_v = v->ne[0];
-    const int64_t H_v = v->ne[1];
+    const int64_t S_v     = v->ne[0];
+    const int64_t H_v     = v->ne[1];
+    const int64_t n_steps = v->ne[2];
 
-    GGML_ASSERT(S_k == S_v);
     GGML_ASSERT(H_v % H_k == 0);
+    GGML_ASSERT(n_out > 0 && n_steps % n_out == 0);
 
-    GGML_ASSERT(q->ne[0] == S_k && q->ne[1] == H_k && q->ne[2] == n_tokens && q->ne[3] == n_seqs);
-    GGML_ASSERT(k->ne[0] == S_k && k->ne[1] == H_k && k->ne[2] == n_tokens && k->ne[3] == n_seqs);
-    GGML_ASSERT(v->ne[0] == S_v && v->ne[1] == H_v && v->ne[2] == n_tokens && v->ne[3] == n_seqs);
+    GGML_ASSERT(q->ne[0] == S_k && q->ne[1] == H_k && q->ne[2] == n_out   && q->ne[3] == n_seqs);
+    GGML_ASSERT(k->ne[0] == S_k && k->ne[1] == H_k && k->ne[2] == n_steps && k->ne[3] == n_seqs);
+    GGML_ASSERT(v->ne[0] == S_v && v->ne[1] == H_v && v->ne[2] == n_steps && v->ne[3] == n_seqs);
 
-    GGML_ASSERT(g->ne[0] == 1   || g->ne[0] == S_v);
-    GGML_ASSERT(                   g->ne[1] == H_v && g->ne[2] == n_tokens && g->ne[3] == n_seqs);
-    GGML_ASSERT(b->ne[0] == 1   && b->ne[1] == H_v && b->ne[2] == n_tokens && b->ne[3] == n_seqs);
-    GGML_ASSERT(s->ne[0] == S_v && s->ne[1] == S_v && s->ne[2] == H_v      && s->ne[3] == n_seqs);
+    GGML_ASSERT(g->ne[0] == 1   || (g->ne[0] == S_v && S_k == S_v));
+    GGML_ASSERT(                   g->ne[1] == H_v && (g->ne[2] == n_steps || g->ne[2] == n_out) && g->ne[3] == n_seqs);
+    GGML_ASSERT(b->ne[0] == 1   && b->ne[1] == H_v && b->ne[2] == n_steps && b->ne[3] == n_seqs);
+    GGML_ASSERT(s->ne[0] == S_k && s->ne[1] == S_v && s->ne[2] == H_v      && s->ne[3] == n_seqs);
 
-    // output carries the final state. state s is 4D [S_v, S_v, H_v, n_seqs].
+    // output carries the final state. state s is 4D [S_k, S_v, H_v, n_seqs].
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
     ggml_tensor * output = ggml_view_4d(ctx0, result,
-            S_v, H_v, n_tokens, n_seqs,
+            S_v, H_v, n_out, n_seqs,
             ggml_row_size(result->type, S_v),
             ggml_row_size(result->type, S_v * H_v),
-            ggml_row_size(result->type, S_v * H_v * n_tokens), 0);
+            ggml_row_size(result->type, S_v * H_v * n_out), 0);
 
     ggml_tensor * new_state = ggml_view_4d(ctx0, result,
-            S_v, S_v, H_v, n_seqs,
-            ggml_row_size(result->type, S_v),
-            ggml_row_size(result->type, S_v * S_v),
-            ggml_row_size(result->type, S_v * S_v * H_v),
-            ggml_row_size(result->type, S_v * H_v * n_tokens * n_seqs));
+            S_k, S_v, H_v, n_seqs,
+            ggml_row_size(result->type, S_k),
+            ggml_row_size(result->type, S_k * S_v),
+            ggml_row_size(result->type, S_k * S_v * H_v),
+            ggml_row_size(result->type, S_v * H_v * n_out * n_seqs));
 
     return {output, new_state};
 }
@@ -252,36 +253,37 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
 
+    const int64_t n_out = q->ne[2];
+
     // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
     const auto store_inputs = [&]() {
-        const int64_t n_st = std::min(n_steps, n_pend);
-
-        const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
+        const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0, int64_t n_cap) {
+            const int64_t n_st = std::min(x->ne[2], n_cap);
             ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
             ggml_tensor * dst  = ggml_view_4d(ctx0, c, x->ne[0], x->ne[1], n_st, n_seqs, c->nb[1], c->nb[2], c->nb[3],
                     kv_head*c->nb[3] + t0*c->nb[2]);
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, x_st, dst));
         };
 
-        store(k, ck,  0);
-        store(v, cv,  0);
-        store(g, cgb, 0);
-        store(b, cgb, n_pend);
+        store(k, ck,  0,      n_pend);
+        store(v, cv,  0,      n_pend);
+        store(g, cgb, 0,      g->ne[2] == n_out && n_upd > 1 ? n_pend / n_upd : n_pend);
+        store(b, cgb, n_pend, n_pend);
     };
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
 
-    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_steps, n_seqs,
+    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_out, n_seqs,
             ggml_row_size(result->type, S_v),
             ggml_row_size(result->type, S_v*H_v),
-            ggml_row_size(result->type, S_v*H_v*n_steps), 0);
+            ggml_row_size(result->type, S_v*H_v*n_out), 0);
     cb(output, "attn_output", il);
 
     // keep: the state after the replay, else the final state
     ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
             ggml_row_size(result->type, hparams.n_embd_s()),
-            ggml_row_size(result->type, S_v*H_v*n_steps*n_seqs));
+            ggml_row_size(result->type, S_v*H_v*n_out*n_seqs));
     ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
 
     store_inputs();

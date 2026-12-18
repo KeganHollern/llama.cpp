@@ -8688,17 +8688,20 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
         return 0;
     }
 
+    const ggml_tensor * src_q     = gdn->src[0];
+    const ggml_tensor * src_k     = gdn->src[1];
     const ggml_tensor * src_v     = gdn->src[2];
+    const int64_t       S_k       = src_k->ne[0];
     const int64_t       S_v       = src_v->ne[0];
     const int64_t       H         = src_v->ne[1];
-    const int64_t       n_tokens  = src_v->ne[2];
+    const int64_t       n_out     = src_q->ne[2];
     const int64_t       n_seqs    = src_v->ne[3];
-    const int64_t       D         = S_v * S_v * H;
+    const int64_t       D         = S_k * S_v * H;
     const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
-    const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
+    const int64_t       n_written = std::min<int64_t>(n_out, K); // newest n_written slots are written
 
     // snapshot tail starts right after the attention scores
-    const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
+    const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_out * n_seqs);
 
     // the cpy must be the first node the compute loop below runs, so nothing can read the cache first.
     // skip exactly what that loop skips: views, no-ops, and nodes the graph does not compute.
