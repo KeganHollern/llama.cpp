@@ -296,3 +296,86 @@ void ggml_sycl_op_concat(ggml_backend_sycl_context & ctx, ggml_tensor *dst) {
         GGML_ASSERT(false);
     }
 }
+
+void ggml_sycl_op_concat3_axis0(ggml_backend_sycl_context & ctx,
+                                const ggml_tensor * a, const ggml_tensor * b,
+                                const ggml_tensor * c, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/3);
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+                c->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b) &&
+                ggml_is_contiguous(c) && ggml_is_contiguous(dst));
+
+    const int64_t na0   = a->ne[0];
+    const int64_t nb0   = b->ne[0];
+    const int64_t nc0   = c->ne[0];
+    const int64_t nd0   = dst->ne[0];
+    const int64_t nrows = ggml_nrows(dst);
+    GGML_ASSERT(na0 + nb0 + nc0 == nd0);
+    if (nd0 == 0 || nrows == 0) {
+        return;
+    }
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    dpct::queue_ptr stream = ctx.stream();
+    const float * pa = (const float *) a->data;
+    const float * pb = (const float *) b->data;
+    const float * pc = (const float *) c->data;
+    float *       pd = (float *) dst->data;
+
+    constexpr int64_t WG = 256;
+    const bool vec4 = ((na0 & 3) == 0) && ((nb0 & 3) == 0) && ((nc0 & 3) == 0) &&
+                      (((uintptr_t) pa & 15) == 0) && (((uintptr_t) pb & 15) == 0) &&
+                      (((uintptr_t) pc & 15) == 0) && (((uintptr_t) pd & 15) == 0);
+    if (vec4) {
+        const int64_t na4    = na0 >> 2;
+        const int64_t nab4   = (na0 + nb0) >> 2;
+        const int64_t nb4    = nb0 >> 2;
+        const int64_t nc4    = nc0 >> 2;
+        const int64_t nd4    = nd0 >> 2;
+        const int64_t total4 = nd4 * nrows;
+        const int64_t nblk   = (total4 + WG - 1) / WG;
+        const sycl::float4 * a4 = (const sycl::float4 *) pa;
+        const sycl::float4 * b4 = (const sycl::float4 *) pb;
+        const sycl::float4 * c4 = (const sycl::float4 *) pc;
+        sycl::float4 *       d4 = (sycl::float4 *) pd;
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nblk * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t idx = (int64_t) item.get_global_id(0);
+                if (idx >= total4) {
+                    return;
+                }
+                const int64_t row = idx / nd4;
+                const int64_t col = idx - row * nd4;
+                if (col < na4) {
+                    d4[idx] = a4[row * na4 + col];
+                } else if (col < nab4) {
+                    d4[idx] = b4[row * nb4 + (col - na4)];
+                } else {
+                    d4[idx] = c4[row * nc4 + (col - nab4)];
+                }
+            });
+    } else {
+        const int64_t nab0  = na0 + nb0;
+        const int64_t total = nd0 * nrows;
+        const int64_t nblk  = (total + WG - 1) / WG;
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nblk * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t idx = (int64_t) item.get_global_id(0);
+                if (idx >= total) {
+                    return;
+                }
+                const int64_t row = idx / nd0;
+                const int64_t col = idx - row * nd0;
+                if (col < na0) {
+                    pd[idx] = pa[row * na0 + col];
+                } else if (col < nab0) {
+                    pd[idx] = pb[row * nb0 + (col - na0)];
+                } else {
+                    pd[idx] = pc[row * nc0 + (col - nab0)];
+                }
+            });
+    }
+}

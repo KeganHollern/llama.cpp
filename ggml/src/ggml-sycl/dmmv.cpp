@@ -2445,6 +2445,183 @@ bool ggml_sycl_dequantize_mul_mat_vec_q8_0_relu_clamp_sqr_reorder_esimd(
     return true;
 }
 
+struct esimd_dmmv_q8_0_sigmoid_policy {
+    const void * vx;
+    float *      dst;
+
+    ESIMD_INLINE const void * w_a() const { return vx; }
+    ESIMD_INLINE const void * w_b() const { return vx; }
+
+    ESIMD_INLINE int  row_a(int g) const { return g * 2; }
+    ESIMD_INLINE int  row_b(int g) const { return g * 2 + 1; }
+    ESIMD_INLINE bool has_b(int g, int nrows) const { return row_b(g) < nrows; }
+
+    ESIMD_INLINE float eval_sig(float v) const {
+        using namespace sycl::ext::intel::esimd;
+        constexpr float NEG_LOG2E = -1.44269504088896340736f;
+        simd<float, 16> tv = v * NEG_LOG2E;
+        simd<float, 16> ev = exp2(tv);
+        return 1.0f / (1.0f + ev[0]);
+    }
+
+    ESIMD_INLINE void epilogue(int g, int nrows, float sum_a, float sum_b) const {
+        dst[row_a(g)] = eval_sig(sum_a);
+        if (has_b(g, nrows)) {
+            dst[row_b(g)] = eval_sig(sum_b);
+        }
+    }
+};
+
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_sigmoid_reorder_esimd(
+        const void * vx, const float * y, float * dst,
+        int ncols, int nrows, dpct::queue_ptr stream) {
+    if (!g_ggml_sycl_enable_esimd || ncols <= 0 || (ncols % QK8_0) != 0 || nrows <= 0 ||
+        ((uintptr_t) vx % 16) != 0 || ((uintptr_t) y % 16) != 0) {
+        return false;
+    }
+    q8_0_esimd_launch_scaled(
+        esimd_dmmv_q8_0_sigmoid_policy{ vx, dst },
+        y, ncols, nrows, (nrows + 1) / 2, stream);
+    return true;
+}
+
+template <int WG>
+ESIMD_INLINE void dequantize_mul_mat_vec_q8_0_qkv_concat3_reorder_esimd_kernel(
+        const void * vx0, const void * vx1, const void * vx2,
+        const float * y, float * dst,
+        const int ncols, const int r0, const int r1, const int r2,
+        sycl::local_accessor<float, 1> lmem, const sycl::nd_item<1> & it) {
+    using namespace sycl::ext::intel::esimd;
+    constexpr int STRIPE = 8;
+
+    const int nblk_row = ncols / QK8_0;
+    const int tid      = (int) it.get_local_id(0);
+    const int g        = (int) it.get_group(0);
+    const int row_a    = g * 2;
+    const int r01      = r0 + r1;
+    const int total_r  = r01 + r2;
+
+    const int8_t * qs_ptr;
+    int            local_r;
+    int            mat_rows;
+    if (row_a < r0) {
+        qs_ptr   = (const int8_t *) vx0;
+        local_r  = row_a;
+        mat_rows = r0;
+    } else if (row_a < r01) {
+        qs_ptr   = (const int8_t *) vx1;
+        local_r  = row_a - r0;
+        mat_rows = r1;
+    } else {
+        qs_ptr   = (const int8_t *) vx2;
+        local_r  = row_a - r01;
+        mat_rows = r2;
+    }
+
+    const size_t       nb     = (size_t) mat_rows * nblk_row;
+    const sycl::half * ds_ptr = (const sycl::half *) (qs_ptr + nb * QK8_0);
+    const bool         has_b  = (row_a + 1) < total_r;
+    const size_t       base_a = (size_t) local_r * nblk_row;
+    const size_t       base_b = (size_t) (local_r + 1) * nblk_row;
+
+    simd<float, 32> acc_a = 0.0f;
+    simd<float, 32> acc_b = 0.0f;
+
+    int ib = 0;
+    for (; ib + WG * STRIPE <= nblk_row; ib += WG * STRIPE) {
+        const int b = ib + tid * STRIPE;
+        simd<float, 256> y_vec = block_load<float, 256>(y + (size_t) b * QK8_0);
+        q8_0_mac_stripe<STRIPE>(qs_ptr + (base_a + b) * QK8_0, qs_ptr + (base_b + b) * QK8_0,
+                                ds_ptr + base_a + b, ds_ptr + base_b + b, has_b, y_vec, acc_a, acc_b);
+    }
+    if (ib + WG * 4 <= nblk_row) {
+        const int b = ib + tid * 4;
+        simd<float, 128> y_vec = block_load<float, 128>(y + (size_t) b * QK8_0);
+        q8_0_mac_stripe<4>(qs_ptr + (base_a + b) * QK8_0, qs_ptr + (base_b + b) * QK8_0,
+                           ds_ptr + base_a + b, ds_ptr + base_b + b, has_b, y_vec, acc_a, acc_b);
+        ib += WG * 4;
+    }
+    if (ib + WG * 2 <= nblk_row) {
+        const int b = ib + tid * 2;
+        simd<float, 64> y_vec = block_load<float, 64>(y + (size_t) b * QK8_0);
+        q8_0_mac_stripe<2>(qs_ptr + (base_a + b) * QK8_0, qs_ptr + (base_b + b) * QK8_0,
+                           ds_ptr + base_a + b, ds_ptr + base_b + b, has_b, y_vec, acc_a, acc_b);
+        ib += WG * 2;
+    }
+    for (int b = ib + tid; b < nblk_row; b += WG) {
+        simd<float, 32> y_vec = block_load<float, 32>(y + (size_t) b * QK8_0);
+        q8_0_mac_stripe<1>(qs_ptr + (base_a + b) * QK8_0, qs_ptr + (base_b + b) * QK8_0,
+                           ds_ptr + base_a + b, ds_ptr + base_b + b, has_b, y_vec, acc_a, acc_b);
+    }
+
+    const float local_a = reduce<float>(acc_a, std::plus<>{});
+    const float local_b = has_b ? reduce<float>(acc_b, std::plus<>{}) : 0.0f;
+
+    if constexpr (WG == 1) {
+        dst[row_a] = local_a;
+        if (has_b) {
+            dst[row_a + 1] = local_b;
+        }
+    } else {
+        lmem[tid * 2 + 0] = local_a;
+        lmem[tid * 2 + 1] = local_b;
+        it.barrier(sycl::access::fence_space::local_space);
+        if (tid == 0) {
+            float sa = 0.0f;
+            float sb = 0.0f;
+            for (int p = 0; p < WG; ++p) {
+                sa += lmem[p * 2 + 0];
+                sb += lmem[p * 2 + 1];
+            }
+            dst[row_a] = sa;
+            if (has_b) {
+                dst[row_a + 1] = sb;
+            }
+        }
+    }
+}
+
+template <int WG>
+static void q8_0_qkv_concat3_launch(
+        const void * vx0, const void * vx1, const void * vx2,
+        const float * y, float * dst,
+        int ncols, int r0, int r1, int r2, dpct::queue_ptr stream) {
+    const int workgroups = (r0 + r1 + r2 + 1) / 2;
+    stream->submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> lmem(sycl::range<1>(WG > 1 ? WG * 2 : 1), h);
+        h.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) workgroups * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                dequantize_mul_mat_vec_q8_0_qkv_concat3_reorder_esimd_kernel<WG>(
+                    vx0, vx1, vx2, y, dst, ncols, r0, r1, r2, lmem, it);
+            });
+    });
+}
+
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_qkv_concat3_reorder_esimd(
+        const void * vx0, const void * vx1, const void * vx2,
+        const float * y, float * dst,
+        int ncols, int r0, int r1, int r2, dpct::queue_ptr stream) {
+    if (!g_ggml_sycl_enable_esimd || ncols <= 0 || (ncols % QK8_0) != 0 ||
+        r0 <= 0 || r1 <= 0 || r2 <= 0 || (r0 & 1) != 0 || (r1 & 1) != 0 ||
+        ((uintptr_t) vx0 % 16) != 0 || ((uintptr_t) vx1 % 16) != 0 ||
+        ((uintptr_t) vx2 % 16) != 0 || ((uintptr_t) y % 16) != 0) {
+        return false;
+    }
+    const int nblk_row = ncols / QK8_0;
+    if (nblk_row >= 64) {
+        q8_0_qkv_concat3_launch<8>(vx0, vx1, vx2, y, dst, ncols, r0, r1, r2, stream);
+    } else if (nblk_row >= 32) {
+        q8_0_qkv_concat3_launch<4>(vx0, vx1, vx2, y, dst, ncols, r0, r1, r2, stream);
+    } else if (nblk_row >= 16) {
+        q8_0_qkv_concat3_launch<2>(vx0, vx1, vx2, y, dst, ncols, r0, r1, r2, stream);
+    } else {
+        q8_0_qkv_concat3_launch<1>(vx0, vx1, vx2, y, dst, ncols, r0, r1, r2, stream);
+    }
+    return true;
+}
+
+
 // Reordered MXFP4 SOA layout per expert slice: [qs: nb * 16 bytes][e: nb bytes].
 // Decodes 32 E2M1 nibbles (folded * 0.5f) via exact FP16 bit construction in a single 32-wide vector.
 ESIMD_INLINE sycl::ext::intel::esimd::simd<float, 32> mxfp4_decode_32(

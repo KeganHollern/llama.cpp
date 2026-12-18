@@ -16,5 +16,8 @@
 #include "common.hpp"
 
 void ggml_sycl_op_concat(ggml_backend_sycl_context & ctx, ggml_tensor *dst);
+void ggml_sycl_op_concat3_axis0(ggml_backend_sycl_context & ctx,
+                                const ggml_tensor * a, const ggml_tensor * b,
+                                const ggml_tensor * c, ggml_tensor * dst);
 
 #endif // GGML_SYCL_CONCAT_HPP

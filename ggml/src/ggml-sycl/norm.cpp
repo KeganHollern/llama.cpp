@@ -491,11 +491,11 @@ static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols,
     }
 }
 
-template <bool Q8_SOA>
+template <bool Q8_SOA, int Dims = 3>
 __dpct_inline__ static void rms_norm_write_q8_1_float4(
         const sycl::float4 r, void * __restrict__ q8_out,
         const int row, const int kx, const int kx_padded, const int i_f4,
-        const sycl::nd_item<3> & item_ct1) {
+        const sycl::nd_item<Dims> & item_ct1) {
     static_assert(QK8_1 == 32);
     float bsum = r.x() + r.y() + r.z() + r.w();
     float bmax = sycl::fmax(sycl::fmax(sycl::fabs(r.x()), sycl::fabs(r.y())),
@@ -2183,6 +2183,729 @@ void ggml_sycl_op_rms_norm_triple_fused(ggml_backend_sycl_context & ctx,
                         d1r[i] = vr * w1p[i];
                         d2r[i] = vr * w2p[i];
                         d3r[i] = (v * rms3) * w3p[i];
+                    }
+                }
+            });
+    });
+}
+
+// Fused Mamba2/GDP post-gate + per-head RMS norm + weight scale:
+//   g = out * silu(z),  y = rms_norm(g, dim=v, eps) * w[head*v + i]
+void ggml_sycl_op_silu_mul_rms_norm_mul_fused(
+        ggml_backend_sycl_context & ctx,
+        const ggml_tensor * out_t, const ggml_tensor * z_t,
+        const ggml_tensor * w_t, ggml_tensor * dst_t,
+        int64_t v, int64_t h, int64_t n_tokens, float eps) {
+    scope_op_debug_print scope_dbg_print(__func__, dst_t, /*num_src=*/3);
+    GGML_ASSERT(out_t->type == GGML_TYPE_F32 && z_t->type == GGML_TYPE_F32 &&
+                w_t->type == GGML_TYPE_F32 && dst_t->type == GGML_TYPE_F32);
+
+    const int64_t total_rows = h * n_tokens;
+    if (total_rows == 0 || v == 0) {
+        return;
+    }
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    dpct::queue_ptr stream = ctx.stream();
+
+    const float * out_p = (const float *) out_t->data;
+    const float * z_p   = (const float *) z_t->data;
+    const float * w_p   = (const float *) w_t->data;
+    float *       dst_p = (float *) dst_t->data;
+    const bool    w_is_full = (ggml_nelements(w_t) == v * h);
+
+    const bool can_vec4 = ((v & 3) == 0) &&
+                          (((uintptr_t) out_p & 15) == 0) && (((uintptr_t) z_p & 15) == 0) &&
+                          (((uintptr_t) w_p & 15) == 0) && (((uintptr_t) dst_p & 15) == 0);
+
+    if (can_vec4 && v <= 512) {
+        constexpr int SG = 16;
+        constexpr int ROWS_PER_WG = 8;
+        constexpr int WG = SG * ROWS_PER_WG;
+        const int64_t v4 = v >> 2;
+        const int64_t n_wgs = (total_rows + ROWS_PER_WG - 1) / ROWS_PER_WG;
+        const sycl::float4 * out4 = (const sycl::float4 *) out_p;
+        const sycl::float4 * z4   = (const sycl::float4 *) z_p;
+        const sycl::float4 * w4   = (const sycl::float4 *) w_p;
+        sycl::float4 *       dst4 = (sycl::float4 *) dst_p;
+        const float inv_v = 1.0f / (float) v;
+
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_wgs * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = it.get_sub_group();
+                const int lane = (int) sg.get_local_linear_id();
+                const int sgid = (int) sg.get_group_linear_id();
+                const int64_t row = (int64_t) it.get_group(0) * ROWS_PER_WG + sgid;
+                if (row >= total_rows) {
+                    return;
+                }
+                const int64_t head = row % h;
+                const int64_t row_off = row * v4;
+                const int64_t w_off   = w_is_full ? (head * v4) : 0;
+
+                if (v4 == SG) {
+                    // Exact 1 float4 per lane (v = 64): single register pass, zero SLM/barrier!
+                    const sycl::float4 ov = out4[row_off + lane];
+                    const sycl::float4 zv = z4[row_off + lane];
+                    const sycl::float4 wv = w4[w_off + lane];
+                    sycl::float4 gv;
+                    gv.x() = ov.x() * (zv.x() / (1.0f + sycl::exp(-zv.x())));
+                    gv.y() = ov.y() * (zv.y() / (1.0f + sycl::exp(-zv.y())));
+                    gv.z() = ov.z() * (zv.z() / (1.0f + sycl::exp(-zv.z())));
+                    gv.w() = ov.w() * (zv.w() / (1.0f + sycl::exp(-zv.w())));
+                    const float ss_lane = gv.x()*gv.x() + gv.y()*gv.y() + gv.z()*gv.z() + gv.w()*gv.w();
+                    const float ss = sycl::reduce_over_group(sg, ss_lane, sycl::plus<>());
+                    const float scale = sycl::rsqrt(ss * inv_v + eps);
+                    dst4[row_off + lane] = gv * (wv * scale);
+                } else {
+                    float ss_lane = 0.0f;
+                    for (int64_t c = lane; c < v4; c += SG) {
+                        const sycl::float4 ov = out4[row_off + c];
+                        const sycl::float4 zv = z4[row_off + c];
+                        const float gx = ov.x() * (zv.x() / (1.0f + sycl::exp(-zv.x())));
+                        const float gy = ov.y() * (zv.y() / (1.0f + sycl::exp(-zv.y())));
+                        const float gz = ov.z() * (zv.z() / (1.0f + sycl::exp(-zv.z())));
+                        const float gw = ov.w() * (zv.w() / (1.0f + sycl::exp(-zv.w())));
+                        ss_lane += gx*gx + gy*gy + gz*gz + gw*gw;
+                    }
+                    const float ss = sycl::reduce_over_group(sg, ss_lane, sycl::plus<>());
+                    const float scale = sycl::rsqrt(ss * inv_v + eps);
+                    for (int64_t c = lane; c < v4; c += SG) {
+                        const sycl::float4 ov = out4[row_off + c];
+                        const sycl::float4 zv = z4[row_off + c];
+                        const sycl::float4 wv = w4[w_off + c];
+                        sycl::float4 gv;
+                        gv.x() = ov.x() * (zv.x() / (1.0f + sycl::exp(-zv.x())));
+                        gv.y() = ov.y() * (zv.y() / (1.0f + sycl::exp(-zv.y())));
+                        gv.z() = ov.z() * (zv.z() / (1.0f + sycl::exp(-zv.z())));
+                        gv.w() = ov.w() * (zv.w() / (1.0f + sycl::exp(-zv.w())));
+                        dst4[row_off + c] = gv * (wv * scale);
+                    }
+                }
+            });
+        return;
+    }
+
+    constexpr int WG = 256;
+    constexpr int SG = 16;
+    const float inv_v = 1.0f / (float) v;
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(WG / SG), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) total_rows * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = it.get_sub_group();
+                const int tid  = (int) it.get_local_id(0);
+                const int lane = (int) sg.get_local_linear_id();
+                const int sgid = (int) sg.get_group_linear_id();
+                const int64_t row = (int64_t) it.get_group(0);
+                const int64_t head = row % h;
+                const float * orow = out_p + row * v;
+                const float * zrow = z_p + row * v;
+                const float * wrow = w_p + (w_is_full ? (head * v) : 0);
+                float *       drow = dst_p + row * v;
+
+                float tmp = 0.0f;
+                for (int64_t c = tid; c < v; c += WG) {
+                    const float z = zrow[c];
+                    const float g = orow[c] * (z / (1.0f + sycl::exp(-z)));
+                    tmp += g * g;
+                }
+                const float sg_sum = sycl::reduce_over_group(sg, tmp, sycl::plus<>());
+                if (lane == 0) {
+                    s_sum[sgid] = sg_sum;
+                }
+                sycl::group_barrier(it.get_group());
+                if (sgid == 0) {
+                    const float vv = (lane < WG / SG) ? s_sum[lane] : 0.0f;
+                    const float tot = sycl::reduce_over_group(sg, vv, sycl::plus<>());
+                    if (lane == 0) {
+                        s_sum[0] = sycl::rsqrt(tot * inv_v + eps);
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                const float scale = s_sum[0];
+                for (int64_t c = tid; c < v; c += WG) {
+                    const float z = zrow[c];
+                    const float g = orow[c] * (z / (1.0f + sycl::exp(-z)));
+                    drow[c] = g * scale * wrow[c];
+                }
+            });
+    });
+}
+
+// Fused wide-residual read + RMS norm + weight scale (1 or 2 reads on the same streams [K, D*T]).
+// Fast path (K == 3, D % 4 == 0, 16-byte aligned, D <= 4096): float4 coalesced loads/stores + optional fused Q8_1 emit.
+template <bool EMIT_Q8, bool Q8_SOA>
+static void wide_res_read_norm_k3_vec4_sycl(
+        const float * streams,
+        const float * w1, const float * norm1, float * dst1,
+        const float * w2, const float * norm2, float * dst2,
+        void * q8_out, int kx_padded,
+        int D, int T, float eps1, float eps2, dpct::queue_ptr stream) {
+    constexpr int WG = 256;
+    constexpr int SG = 16;
+    constexpr int MAX_REG4 = 4; // covers D <= 4096
+    const int n4 = D >> 2;
+    const bool has_second = (w2 != nullptr);
+    const float inv_d = 1.0f / (float) D;
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>((WG / SG) * 2), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) T * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = it.get_sub_group();
+                const int tid  = (int) it.get_local_id(0);
+                const int lane = (int) sg.get_local_linear_id();
+                const int sgid = (int) sg.get_group_linear_id();
+                const int tok  = (int) it.get_group(0);
+
+                const float w10 = w1[0], w11 = w1[1], w12 = w1[2];
+                const float w20 = has_second ? w2[0] : 0.0f;
+                const float w21 = has_second ? w2[1] : 0.0f;
+                const float w22 = has_second ? w2[2] : 0.0f;
+
+                const sycl::float4 * s4  = (const sycl::float4 *) (streams + (size_t) tok * (size_t) D * 3);
+                const sycl::float4 * m14 = (const sycl::float4 *) norm1;
+                const sycl::float4 * m24 = has_second ? (const sycl::float4 *) norm2 : nullptr;
+                sycl::float4 *       d14 = (sycl::float4 *) (dst1 + (size_t) tok * D);
+                sycl::float4 *       d24 = has_second ? (sycl::float4 *) (dst2 + (size_t) tok * D) : nullptr;
+
+                sycl::float4 r1_reg[MAX_REG4];
+                sycl::float4 r2_reg[MAX_REG4];
+                float ss1 = 0.0f;
+                float ss2 = 0.0f;
+
+                int idx = 0;
+                for (int i4 = tid; i4 < n4; i4 += WG, ++idx) {
+                    const sycl::float4 a = s4[3 * i4 + 0];
+                    const sycl::float4 b = s4[3 * i4 + 1];
+                    const sycl::float4 c = s4[3 * i4 + 2];
+                    const sycl::float4 v1(
+                        w10 * a.x() + w11 * a.y() + w12 * a.z(),
+                        w10 * a.w() + w11 * b.x() + w12 * b.y(),
+                        w10 * b.z() + w11 * b.w() + w12 * c.x(),
+                        w10 * c.y() + w11 * c.z() + w12 * c.w());
+                    r1_reg[idx] = v1;
+                    ss1 += sycl::dot(v1, v1);
+                    if (has_second) {
+                        const sycl::float4 v2(
+                            w20 * a.x() + w21 * a.y() + w22 * a.z(),
+                            w20 * a.w() + w21 * b.x() + w22 * b.y(),
+                            w20 * b.z() + w21 * b.w() + w22 * c.x(),
+                            w20 * c.y() + w21 * c.z() + w22 * c.w());
+                        r2_reg[idx] = v2;
+                        ss2 += sycl::dot(v2, v2);
+                    }
+                }
+
+                const float sg_ss1 = sycl::reduce_over_group(sg, ss1, sycl::plus<>());
+                const float sg_ss2 = has_second ? sycl::reduce_over_group(sg, ss2, sycl::plus<>()) : 0.0f;
+                if (lane == 0) {
+                    s_sum[sgid] = sg_ss1;
+                    if (has_second) {
+                        s_sum[WG / SG + sgid] = sg_ss2;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                if (sgid == 0) {
+                    const float v1 = (lane < WG / SG) ? s_sum[lane] : 0.0f;
+                    const float t1 = sycl::reduce_over_group(sg, v1, sycl::plus<>());
+                    if (lane == 0) {
+                        s_sum[0] = sycl::rsqrt(t1 * inv_d + eps1);
+                    }
+                    if (has_second) {
+                        const float v2 = (lane < WG / SG) ? s_sum[WG / SG + lane] : 0.0f;
+                        const float t2 = sycl::reduce_over_group(sg, v2, sycl::plus<>());
+                        if (lane == 0) {
+                            s_sum[1] = sycl::rsqrt(t2 * inv_d + eps2);
+                        }
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                const float sc1 = s_sum[0];
+                const float sc2 = has_second ? s_sum[1] : 0.0f;
+
+                idx = 0;
+                for (int i4 = tid; i4 < n4; i4 += WG, ++idx) {
+                    const sycl::float4 o1 = (r1_reg[idx] * sc1) * m14[i4];
+                    d14[i4] = o1;
+                    if constexpr (EMIT_Q8) {
+                        rms_norm_write_q8_1_float4<Q8_SOA, 1>(o1, q8_out, tok, D, kx_padded, i4, it);
+                    }
+                    if (has_second) {
+                        d24[i4] = (r2_reg[idx] * sc2) * m24[i4];
+                    }
+                }
+            });
+    });
+}
+
+void ggml_sycl_op_wide_res_read_norm_fused(
+        ggml_backend_sycl_context & ctx,
+        const float * streams,
+        const float * w1, const float * norm1, float * dst1,
+        const float * w2, const float * norm2, float * dst2,
+        int K, int D, int T, float eps1, float eps2,
+        const ggml_sycl_q8_1_emit_spec * q8_spec1, bool * q8_emitted1) {
+    if (q8_emitted1) {
+        *q8_emitted1 = false;
+    }
+    if (T == 0 || D == 0 || K <= 0) {
+        return;
+    }
+    GGML_ASSERT(K <= 8);
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    dpct::queue_ptr stream = ctx.stream();
+
+    const bool can_vec4 = (K == 3) && ((D & 3) == 0) && (D <= 4096) &&
+                          (((uintptr_t) streams & 15) == 0) &&
+                          (((uintptr_t) norm1 & 15) == 0) && (((uintptr_t) dst1 & 15) == 0) &&
+                          (w2 == nullptr || ((((uintptr_t) norm2 & 15) == 0) && (((uintptr_t) dst2 & 15) == 0)));
+
+    if (can_vec4) {
+        const bool emit_q8 = q8_spec1 != nullptr && q8_spec1->buf != nullptr &&
+                             (q8_spec1->slot_idx == 0 || q8_spec1->slot_idx == 1) &&
+                             D == q8_spec1->kx && T == q8_spec1->nrows &&
+                             (D % 64) == 0 && (q8_spec1->kx_padded % QK8_1) == 0;
+        if (emit_q8) {
+            if (q8_spec1->slot_idx == 1) {
+                wide_res_read_norm_k3_vec4_sycl<true, true>(
+                    streams, w1, norm1, dst1, w2, norm2, dst2,
+                    q8_spec1->buf, (int) q8_spec1->kx_padded, D, T, eps1, eps2, stream);
+            } else {
+                wide_res_read_norm_k3_vec4_sycl<true, false>(
+                    streams, w1, norm1, dst1, w2, norm2, dst2,
+                    q8_spec1->buf, (int) q8_spec1->kx_padded, D, T, eps1, eps2, stream);
+            }
+            if (q8_emitted1) {
+                *q8_emitted1 = true;
+            }
+        } else {
+            wide_res_read_norm_k3_vec4_sycl<false, false>(
+                streams, w1, norm1, dst1, w2, norm2, dst2,
+                nullptr, 0, D, T, eps1, eps2, stream);
+        }
+        return;
+    }
+
+    constexpr int WG = 256;
+    constexpr int SG = 16;
+    constexpr int MAX_REG = 16;
+    const bool has_second = (w2 != nullptr);
+    const float inv_d = 1.0f / (float) D;
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>((WG / SG) * 2), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) T * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = it.get_sub_group();
+                const int tid  = (int) it.get_local_id(0);
+                const int lane = (int) sg.get_local_linear_id();
+                const int sgid = (int) sg.get_group_linear_id();
+                const int tok  = (int) it.get_group(0);
+
+                float rw1[8];
+                float rw2[8];
+                for (int k = 0; k < K; ++k) {
+                    rw1[k] = w1[k];
+                    if (has_second) {
+                        rw2[k] = w2[k];
+                    }
+                }
+
+                const float * s_tok  = streams + (size_t) tok * (size_t) D * K;
+                float *       d1_tok = dst1 + (size_t) tok * D;
+                float *       d2_tok = has_second ? (dst2 + (size_t) tok * D) : nullptr;
+
+                float r1_reg[MAX_REG];
+                float r2_reg[MAX_REG];
+                float ss1 = 0.0f;
+                float ss2 = 0.0f;
+                const bool fits_reg = (D <= WG * MAX_REG);
+
+                int idx = 0;
+                for (int c = tid; c < D; c += WG, ++idx) {
+                    const float * sc = s_tok + (size_t) c * K;
+                    float v1 = 0.0f;
+                    float v2 = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        const float sv = sc[k];
+                        v1 += rw1[k] * sv;
+                        if (has_second) {
+                            v2 += rw2[k] * sv;
+                        }
+                    }
+                    ss1 += v1 * v1;
+                    if (fits_reg) {
+                        r1_reg[idx] = v1;
+                    }
+                    if (has_second) {
+                        ss2 += v2 * v2;
+                        if (fits_reg) {
+                            r2_reg[idx] = v2;
+                        }
+                    }
+                }
+
+                const float sg_ss1 = sycl::reduce_over_group(sg, ss1, sycl::plus<>());
+                const float sg_ss2 = has_second ? sycl::reduce_over_group(sg, ss2, sycl::plus<>()) : 0.0f;
+                if (lane == 0) {
+                    s_sum[sgid] = sg_ss1;
+                    if (has_second) {
+                        s_sum[WG / SG + sgid] = sg_ss2;
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                if (sgid == 0) {
+                    const float v1 = (lane < WG / SG) ? s_sum[lane] : 0.0f;
+                    const float t1 = sycl::reduce_over_group(sg, v1, sycl::plus<>());
+                    if (lane == 0) {
+                        s_sum[0] = sycl::rsqrt(t1 * inv_d + eps1);
+                    }
+                    if (has_second) {
+                        const float v2 = (lane < WG / SG) ? s_sum[WG / SG + lane] : 0.0f;
+                        const float t2 = sycl::reduce_over_group(sg, v2, sycl::plus<>());
+                        if (lane == 0) {
+                            s_sum[1] = sycl::rsqrt(t2 * inv_d + eps2);
+                        }
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                const float sc1 = s_sum[0];
+                const float sc2 = has_second ? s_sum[1] : 0.0f;
+
+                if (fits_reg) {
+                    idx = 0;
+                    for (int c = tid; c < D; c += WG, ++idx) {
+                        d1_tok[c] = r1_reg[idx] * sc1 * norm1[c];
+                        if (has_second) {
+                            d2_tok[c] = r2_reg[idx] * sc2 * norm2[c];
+                        }
+                    }
+                } else {
+                    for (int c = tid; c < D; c += WG) {
+                        const float * sc = s_tok + (size_t) c * K;
+                        float v1 = 0.0f;
+                        float v2 = 0.0f;
+                        for (int k = 0; k < K; ++k) {
+                            const float sv = sc[k];
+                            v1 += rw1[k] * sv;
+                            if (has_second) {
+                                v2 += rw2[k] * sv;
+                            }
+                        }
+                        d1_tok[c] = v1 * sc1 * norm1[c];
+                        if (has_second) {
+                            d2_tok[c] = v2 * sc2 * norm2[c];
+                        }
+                    }
+                }
+            });
+    });
+}
+
+template <bool EMIT_Q8, bool Q8_SOA>
+static void wide_res_write_step_k3_vec4_sycl(
+        const float * mixed_prev, const float * u, const float * write_w,
+        float * new_streams, bool write_streams,
+        const float * mix_next, float * mix_out,
+        const float * read_w, const float * norm_w, float * norm_out,
+        void * q8_out, int kx_padded,
+        int D, int T, float eps, dpct::queue_ptr stream) {
+    constexpr int WG = 256;
+    constexpr int SG = 16;
+    constexpr int MAX_REG4 = 4;
+    const int n4 = D >> 2;
+    const bool has_mix = (mix_next != nullptr);
+    const float inv_d = 1.0f / (float) D;
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(WG / SG), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) T * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = it.get_sub_group();
+                const int tid  = (int) it.get_local_id(0);
+                const int lane = (int) sg.get_local_linear_id();
+                const int sgid = (int) sg.get_group_linear_id();
+                const int tok  = (int) it.get_group(0);
+
+                const float ww0 = write_w[0], ww1 = write_w[1], ww2 = write_w[2];
+                const float rw0 = read_w[0],  rw1 = read_w[1],  rw2 = read_w[2];
+                float m00 = 0.0f, m01 = 0.0f, m02 = 0.0f;
+                float m10 = 0.0f, m11 = 0.0f, m12 = 0.0f;
+                float m20 = 0.0f, m21 = 0.0f, m22 = 0.0f;
+                if (has_mix) {
+                    m00 = mix_next[0]; m01 = mix_next[1]; m02 = mix_next[2];
+                    m10 = mix_next[3]; m11 = mix_next[4]; m12 = mix_next[5];
+                    m20 = mix_next[6]; m21 = mix_next[7]; m22 = mix_next[8];
+                }
+
+                const sycl::float4 * mp4 = (const sycl::float4 *) (mixed_prev + (size_t) tok * (size_t) D * 3);
+                const sycl::float4 * u4  = (const sycl::float4 *) (u + (size_t) tok * D);
+                sycl::float4 *       ns4 = write_streams ? (sycl::float4 *) (new_streams + (size_t) tok * (size_t) D * 3) : nullptr;
+                sycl::float4 *       mo4 = has_mix ? (sycl::float4 *) (mix_out + (size_t) tok * (size_t) D * 3) : nullptr;
+                const sycl::float4 * nw4 = (const sycl::float4 *) norm_w;
+                sycl::float4 *       no4 = (sycl::float4 *) (norm_out + (size_t) tok * D);
+
+                sycl::float4 r_reg[MAX_REG4];
+                float ss = 0.0f;
+
+                int idx = 0;
+                for (int i4 = tid; i4 < n4; i4 += WG, ++idx) {
+                    const sycl::float4 a  = mp4[3 * i4 + 0];
+                    const sycl::float4 b  = mp4[3 * i4 + 1];
+                    const sycl::float4 c  = mp4[3 * i4 + 2];
+                    const sycl::float4 uv = u4[i4];
+
+                    const float s00 = a.x() + ww0 * uv.x(), s01 = a.y() + ww1 * uv.x(), s02 = a.z() + ww2 * uv.x();
+                    const float s10 = a.w() + ww0 * uv.y(), s11 = b.x() + ww1 * uv.y(), s12 = b.y() + ww2 * uv.y();
+                    const float s20 = b.z() + ww0 * uv.z(), s21 = b.w() + ww1 * uv.z(), s22 = c.x() + ww2 * uv.z();
+                    const float s30 = c.y() + ww0 * uv.w(), s31 = c.z() + ww1 * uv.w(), s32 = c.w() + ww2 * uv.w();
+
+                    if (write_streams) {
+                        ns4[3 * i4 + 0] = sycl::float4(s00, s01, s02, s10);
+                        ns4[3 * i4 + 1] = sycl::float4(s11, s12, s20, s21);
+                        ns4[3 * i4 + 2] = sycl::float4(s22, s30, s31, s32);
+                    }
+                    if (has_mix) {
+                        const float o00 = m00*s00 + m01*s01 + m02*s02;
+                        const float o01 = m10*s00 + m11*s01 + m12*s02;
+                        const float o02 = m20*s00 + m21*s01 + m22*s02;
+                        const float o10 = m00*s10 + m01*s11 + m02*s12;
+                        const float o11 = m10*s10 + m11*s11 + m12*s12;
+                        const float o12 = m20*s10 + m21*s11 + m22*s12;
+                        const float o20 = m00*s20 + m01*s21 + m02*s22;
+                        const float o21 = m10*s20 + m11*s21 + m12*s22;
+                        const float o22 = m20*s20 + m21*s21 + m22*s22;
+                        const float o30 = m00*s30 + m01*s31 + m02*s32;
+                        const float o31 = m10*s30 + m11*s31 + m12*s32;
+                        const float o32 = m20*s30 + m21*s31 + m22*s32;
+                        mo4[3 * i4 + 0] = sycl::float4(o00, o01, o02, o10);
+                        mo4[3 * i4 + 1] = sycl::float4(o11, o12, o20, o21);
+                        mo4[3 * i4 + 2] = sycl::float4(o22, o30, o31, o32);
+                    }
+
+                    const sycl::float4 rv(
+                        rw0*s00 + rw1*s01 + rw2*s02,
+                        rw0*s10 + rw1*s11 + rw2*s12,
+                        rw0*s20 + rw1*s21 + rw2*s22,
+                        rw0*s30 + rw1*s31 + rw2*s32);
+                    r_reg[idx] = rv;
+                    ss += sycl::dot(rv, rv);
+                }
+
+                const float sg_ss = sycl::reduce_over_group(sg, ss, sycl::plus<>());
+                if (lane == 0) {
+                    s_sum[sgid] = sg_ss;
+                }
+                sycl::group_barrier(it.get_group());
+                if (sgid == 0) {
+                    const float vv  = (lane < WG / SG) ? s_sum[lane] : 0.0f;
+                    const float tot = sycl::reduce_over_group(sg, vv, sycl::plus<>());
+                    if (lane == 0) {
+                        s_sum[0] = sycl::rsqrt(tot * inv_d + eps);
+                    }
+                }
+                sycl::group_barrier(it.get_group());
+                const float scale = s_sum[0];
+
+                idx = 0;
+                for (int i4 = tid; i4 < n4; i4 += WG, ++idx) {
+                    const sycl::float4 ov = (r_reg[idx] * scale) * nw4[i4];
+                    no4[i4] = ov;
+                    if constexpr (EMIT_Q8) {
+                        rms_norm_write_q8_1_float4<Q8_SOA, 1>(ov, q8_out, tok, D, kx_padded, i4, it);
+                    }
+                }
+            });
+    });
+}
+
+void ggml_sycl_op_wide_res_write_step_fused(
+        ggml_backend_sycl_context & ctx,
+        const float * mixed_prev, const float * u, const float * write_w,
+        float * new_streams, bool write_streams,
+        const float * mix_next, float * mix_out,
+        const float * read_w, const float * norm_w, float * norm_out,
+        int K, int D, int T, float eps,
+        const ggml_sycl_q8_1_emit_spec * q8_spec, bool * q8_emitted) {
+    if (q8_emitted) {
+        *q8_emitted = false;
+    }
+    if (T == 0 || D == 0 || K <= 0) {
+        return;
+    }
+    GGML_ASSERT(K <= 8);
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    dpct::queue_ptr stream = ctx.stream();
+
+    constexpr int WG = 256;
+    if (read_w == nullptr && mix_next == nullptr) {
+        const int64_t total = (int64_t) D * T;
+        if (K == 3 && ((total & 3) == 0) &&
+            (((uintptr_t) mixed_prev & 15) == 0) && (((uintptr_t) u & 15) == 0) && (((uintptr_t) new_streams & 15) == 0)) {
+            const int64_t total4 = total >> 2;
+            const int64_t nblk   = (total4 + WG - 1) / WG;
+            const sycl::float4 * mp4 = (const sycl::float4 *) mixed_prev;
+            const sycl::float4 * u4  = (const sycl::float4 *) u;
+            sycl::float4 *       ns4 = (sycl::float4 *) new_streams;
+            stream->parallel_for(
+                sycl::nd_range<1>(sycl::range<1>((size_t) nblk * WG), sycl::range<1>(WG)),
+                [=](sycl::nd_item<1> it) {
+                    const int64_t i4 = (int64_t) it.get_global_id(0);
+                    if (i4 >= total4) {
+                        return;
+                    }
+                    const float w0 = write_w[0], w1 = write_w[1], w2 = write_w[2];
+                    const sycl::float4 a  = mp4[3 * i4 + 0];
+                    const sycl::float4 b  = mp4[3 * i4 + 1];
+                    const sycl::float4 c  = mp4[3 * i4 + 2];
+                    const sycl::float4 uv = u4[i4];
+                    ns4[3 * i4 + 0] = sycl::float4(a.x() + w0*uv.x(), a.y() + w1*uv.x(), a.z() + w2*uv.x(), a.w() + w0*uv.y());
+                    ns4[3 * i4 + 1] = sycl::float4(b.x() + w1*uv.y(), b.y() + w2*uv.y(), b.z() + w0*uv.z(), b.w() + w1*uv.z());
+                    ns4[3 * i4 + 2] = sycl::float4(c.x() + w2*uv.z(), c.y() + w0*uv.w(), c.z() + w1*uv.w(), c.w() + w2*uv.w());
+                });
+            return;
+        }
+        const int64_t nblk = (total + WG - 1) / WG;
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) nblk * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) {
+                const int64_t c = (int64_t) it.get_global_id(0);
+                if (c >= total) {
+                    return;
+                }
+                const float uv = u[c];
+                const float * mp = mixed_prev + c * K;
+                float *       ns = new_streams + c * K;
+                for (int k = 0; k < K; ++k) {
+                    ns[k] = mp[k] + write_w[k] * uv;
+                }
+            });
+        return;
+    }
+
+    const bool can_vec4 = (K == 3) && (read_w != nullptr) && ((D & 3) == 0) && (D <= 4096) &&
+                          (((uintptr_t) mixed_prev & 15) == 0) && (((uintptr_t) u & 15) == 0) &&
+                          (((uintptr_t) norm_w & 15) == 0) && (((uintptr_t) norm_out & 15) == 0) &&
+                          (!write_streams || (((uintptr_t) new_streams & 15) == 0)) &&
+                          (mix_next == nullptr || (((uintptr_t) mix_out & 15) == 0));
+
+    if (can_vec4) {
+        const bool emit_q8 = q8_spec != nullptr && q8_spec->buf != nullptr &&
+                             (q8_spec->slot_idx == 0 || q8_spec->slot_idx == 1) &&
+                             D == q8_spec->kx && T == q8_spec->nrows &&
+                             (D % 64) == 0 && (q8_spec->kx_padded % QK8_1) == 0;
+        if (emit_q8) {
+            if (q8_spec->slot_idx == 1) {
+                wide_res_write_step_k3_vec4_sycl<true, true>(
+                    mixed_prev, u, write_w, new_streams, write_streams,
+                    mix_next, mix_out, read_w, norm_w, norm_out,
+                    q8_spec->buf, (int) q8_spec->kx_padded, D, T, eps, stream);
+            } else {
+                wide_res_write_step_k3_vec4_sycl<true, false>(
+                    mixed_prev, u, write_w, new_streams, write_streams,
+                    mix_next, mix_out, read_w, norm_w, norm_out,
+                    q8_spec->buf, (int) q8_spec->kx_padded, D, T, eps, stream);
+            }
+            if (q8_emitted) {
+                *q8_emitted = true;
+            }
+        } else {
+            wide_res_write_step_k3_vec4_sycl<false, false>(
+                mixed_prev, u, write_w, new_streams, write_streams,
+                mix_next, mix_out, read_w, norm_w, norm_out,
+                nullptr, 0, D, T, eps, stream);
+        }
+        return;
+    }
+
+    constexpr int SG = 16;
+    constexpr int MAX_REG = 16;
+    const bool has_mix  = (mix_next != nullptr);
+    const bool has_read = (read_w != nullptr);
+    const float inv_d   = 1.0f / (float) D;
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(WG / SG), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) T * WG), sycl::range<1>(WG)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                auto sg = it.get_sub_group();
+                const int tid  = (int) it.get_local_id(0);
+                const int lane = (int) sg.get_local_linear_id();
+                const int sgid = (int) sg.get_group_linear_id();
+                const int tok  = (int) it.get_group(0);
+
+                float ww[8], rw[8], mm[64];
+                for (int k = 0; k < K; ++k) {
+                    ww[k] = write_w[k];
+                    if (has_read) rw[k] = read_w[k];
+                }
+                if (has_mix) {
+                    for (int j = 0; j < K * K; ++j) mm[j] = mix_next[j];
+                }
+
+                const float * mp_tok = mixed_prev + (size_t) tok * (size_t) D * K;
+                const float * u_tok  = u + (size_t) tok * D;
+                float *       ns_tok = write_streams ? (new_streams + (size_t) tok * (size_t) D * K) : nullptr;
+                float *       mo_tok = has_mix ? (mix_out + (size_t) tok * (size_t) D * K) : nullptr;
+                float *       no_tok = has_read ? (norm_out + (size_t) tok * D) : nullptr;
+
+                float r_reg[MAX_REG];
+                float ss = 0.0f;
+                const bool fits_reg = (D <= WG * MAX_REG);
+
+                int idx = 0;
+                for (int c = tid; c < D; c += WG, ++idx) {
+                    const float uv = u_tok[c];
+                    const float * mp = mp_tok + (size_t) c * K;
+                    float sv[8];
+                    for (int k = 0; k < K; ++k) {
+                        sv[k] = mp[k] + ww[k] * uv;
+                        if (write_streams) ns_tok[(size_t) c * K + k] = sv[k];
+                    }
+                    if (has_mix) {
+                        float * mo = mo_tok + (size_t) c * K;
+                        for (int r = 0; r < K; ++r) {
+                            float acc = 0.0f;
+                            for (int k = 0; k < K; ++k) acc += mm[r * K + k] * sv[k];
+                            mo[r] = acc;
+                        }
+                    }
+                    if (has_read) {
+                        float rv = 0.0f;
+                        for (int k = 0; k < K; ++k) rv += rw[k] * sv[k];
+                        ss += rv * rv;
+                        if (fits_reg) r_reg[idx] = rv;
+                    }
+                }
+                if (!has_read) return;
+                const float sg_ss = sycl::reduce_over_group(sg, ss, sycl::plus<>());
+                if (lane == 0) s_sum[sgid] = sg_ss;
+                sycl::group_barrier(it.get_group());
+                if (sgid == 0) {
+                    const float vv  = (lane < WG / SG) ? s_sum[lane] : 0.0f;
+                    const float tot = sycl::reduce_over_group(sg, vv, sycl::plus<>());
+                    if (lane == 0) s_sum[0] = sycl::rsqrt(tot * inv_d + eps);
+                }
+                sycl::group_barrier(it.get_group());
+                const float scale = s_sum[0];
+                if (fits_reg) {
+                    idx = 0;
+                    for (int c = tid; c < D; c += WG, ++idx) no_tok[c] = r_reg[idx] * scale * norm_w[c];
+                } else {
+                    for (int c = tid; c < D; c += WG) {
+                        const float uv = u_tok[c];
+                        const float * mp = mp_tok + (size_t) c * K;
+                        float rv = 0.0f;
+                        for (int k = 0; k < K; ++k) rv += rw[k] * (mp[k] + ww[k] * uv);
+                        no_tok[c] = rv * scale * norm_w[c];
                     }
                 }
             });

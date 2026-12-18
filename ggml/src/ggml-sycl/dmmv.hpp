@@ -43,6 +43,15 @@ bool ggml_sycl_dequantize_mul_mat_vec_q8_0_relu_clamp_sqr_reorder_esimd(
     int ncols, int nrows, float act_s0, float act_s1,
     dpct::queue_ptr stream);
 
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_sigmoid_reorder_esimd(
+    const void * vx, const float * y, float * dst,
+    int ncols, int nrows, dpct::queue_ptr stream);
+
+bool ggml_sycl_dequantize_mul_mat_vec_q8_0_qkv_concat3_reorder_esimd(
+    const void * vx0, const void * vx1, const void * vx2,
+    const float * y, float * dst,
+    int ncols, int r0, int r1, int r2, dpct::queue_ptr stream);
+
 bool ggml_sycl_dequantize_mul_mat_vec_mxfp4_id_reorder_esimd(
     const void * vx_base, const float * y_base, const int32_t * ids_dev,
     float * dst_base, int ncols, int nrows, int n_experts_used, int n_tokens,

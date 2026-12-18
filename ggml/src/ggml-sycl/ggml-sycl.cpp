@@ -11457,6 +11457,514 @@ static int ggml_sycl_try_fuse_mmid_relu_clamp_sqr(ggml_backend_sycl_context & ct
     return 5;
 }
 
+
+// Fuses Mamba2/GDP output gate + per-head RMS norm + weight mul:
+//   SILU(z) -> MUL(out, silu_z) -> RESHAPE([v,h,T]) -> RMS_NORM -> RESHAPE([v*h,T]) -> MUL(w)
+static int ggml_sycl_try_fuse_silu_mul_rms_norm_mul(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_m2 = ggml_sycl_get_env("GGML_SYCL_FUSE_MAMBA2_NORM", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_m2 || i + 5 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * silu = cgraph->nodes[i + 0];
+    const ggml_tensor * mul1 = cgraph->nodes[i + 1];
+    const ggml_tensor * rsh1 = cgraph->nodes[i + 2];
+    const ggml_tensor * rms  = cgraph->nodes[i + 3];
+    const ggml_tensor * rsh2 = cgraph->nodes[i + 4];
+    ggml_tensor *       mul2 = cgraph->nodes[i + 5];
+
+    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+        mul1->op != GGML_OP_MUL || rsh1->op != GGML_OP_RESHAPE ||
+        rms->op  != GGML_OP_RMS_NORM || rsh2->op != GGML_OP_RESHAPE ||
+        mul2->op != GGML_OP_MUL) {
+        return 0;
+    }
+    const ggml_tensor * out_t = (mul1->src[0] == silu) ? mul1->src[1] : ((mul1->src[1] == silu) ? mul1->src[0] : nullptr);
+    const ggml_tensor * w_t   = (mul2->src[0] == rsh2) ? mul2->src[1] : ((mul2->src[1] == rsh2) ? mul2->src[0] : nullptr);
+    const ggml_tensor * z_t   = silu->src[0];
+    if (!out_t || !w_t || !z_t || rsh1->src[0] != mul1 || rms->src[0] != rsh1 || rsh2->src[0] != rms) {
+        return 0;
+    }
+    if (out_t->type != GGML_TYPE_F32 || z_t->type != GGML_TYPE_F32 ||
+        w_t->type != GGML_TYPE_F32 || mul2->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(out_t) || !ggml_is_contiguous(z_t) ||
+        !ggml_is_contiguous(w_t) || !ggml_is_contiguous(mul2) ||
+        !ggml_are_same_shape(out_t, z_t) || !ggml_are_same_shape(out_t, mul2) ||
+        rms->ne[3] != 1) {
+        return 0;
+    }
+    const int64_t v = rms->ne[0];
+    const int64_t h = rms->ne[1];
+    const int64_t T = rms->ne[2];
+    if (v <= 0 || h <= 0 || T <= 0 || mul2->ne[0] != v * h || mul2->ne[1] != T || mul2->ne[2] != 1 || mul2->ne[3] != 1) {
+        return 0;
+    }
+    const int64_t w_ne = ggml_nelements(w_t);
+    if (w_ne != v * h && w_ne != v) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL },
+            { i + 5 })) {
+        return 0;
+    }
+    const bool single_pass_64 = (v == 64) &&
+                                (((uintptr_t) out_t->data & 15) == 0) && (((uintptr_t) z_t->data & 15) == 0) &&
+                                (((uintptr_t) w_t->data   & 15) == 0) && (((uintptr_t) mul2->data & 15) == 0);
+    const bool ov_out = ggml_sycl_ranges_overlap(mul2->data, ggml_nbytes(mul2), out_t->data, ggml_nbytes(out_t));
+    const bool ov_z   = ggml_sycl_ranges_overlap(mul2->data, ggml_nbytes(mul2), z_t->data,   ggml_nbytes(z_t));
+    const bool ov_w   = ggml_sycl_ranges_overlap(mul2->data, ggml_nbytes(mul2), w_t->data,   ggml_nbytes(w_t));
+    if (ov_w || (ov_out && !(single_pass_64 && mul2->data == out_t->data)) ||
+        (ov_z && !(single_pass_64 && mul2->data == z_t->data))) {
+        return 0;
+    }
+    float eps = 0.0f;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    ggml_sycl_op_silu_mul_rms_norm_mul_fused(ctx, out_t, z_t, w_t, mul2, v, h, T, eps);
+    return 5;
+}
+
+// Fuses CONCAT(a, b, axis=0) -> CONCAT(ab, c, axis=0) into 1 pass.
+static int ggml_sycl_try_fuse_concat3_axis0(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_c3 = ggml_sycl_get_env("GGML_SYCL_FUSE_QKV_CONCAT3", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_c3 || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * c1 = cgraph->nodes[i + 0];
+    ggml_tensor *       c2 = cgraph->nodes[i + 1];
+    if (c1->op != GGML_OP_CONCAT || c2->op != GGML_OP_CONCAT ||
+        ggml_get_op_params_i32(c1, 0) != 0 || ggml_get_op_params_i32(c2, 0) != 0 ||
+        c2->src[0] != c1) {
+        return 0;
+    }
+    const ggml_tensor * a = c1->src[0];
+    const ggml_tensor * b = c1->src[1];
+    const ggml_tensor * c = c2->src[1];
+    if (!a || !b || !c ||
+        a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+        c->type != GGML_TYPE_F32 || c2->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
+        !ggml_is_contiguous(c) || !ggml_is_contiguous(c2)) {
+        return 0;
+    }
+    if (!ggml_can_fuse(cgraph, i, { GGML_OP_CONCAT, GGML_OP_CONCAT })) {
+        return 0;
+    }
+    if (ggml_sycl_ranges_overlap(c2->data, ggml_nbytes(c2), a->data, ggml_nbytes(a)) ||
+        ggml_sycl_ranges_overlap(c2->data, ggml_nbytes(c2), b->data, ggml_nbytes(b)) ||
+        ggml_sycl_ranges_overlap(c2->data, ggml_nbytes(c2), c->data, ggml_nbytes(c))) {
+        return 0;
+    }
+    ggml_sycl_op_concat3_axis0(ctx, a, b, c, c2);
+    return 1;
+}
+
+// Fuses 3 Q8_0 MUL_MATs on the same T=1 F32 activation + 2 axis-0 CONCATs into 1 ESIMD kernel.
+static int ggml_sycl_try_fuse_q8_0_qkv_concat3(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_c3 = ggml_sycl_get_env("GGML_SYCL_FUSE_QKV_CONCAT3", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_c3 || !g_ggml_sycl_enable_esimd || i + 4 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor *       m0 = cgraph->nodes[i + 0];
+    ggml_tensor *       m1 = cgraph->nodes[i + 1];
+    ggml_tensor *       m2 = cgraph->nodes[i + 2];
+    const ggml_tensor * c1 = cgraph->nodes[i + 3];
+    ggml_tensor *       c2 = cgraph->nodes[i + 4];
+    if (m0->op != GGML_OP_MUL_MAT || m1->op != GGML_OP_MUL_MAT || m2->op != GGML_OP_MUL_MAT ||
+        c1->op != GGML_OP_CONCAT || c2->op != GGML_OP_CONCAT ||
+        ggml_get_op_params_i32(c1, 0) != 0 || ggml_get_op_params_i32(c2, 0) != 0 ||
+        c1->src[0] != m0 || c1->src[1] != m1 || c2->src[0] != c1 || c2->src[1] != m2) {
+        return 0;
+    }
+    if (ggml_get_src_scale(m0, 0) != nullptr || ggml_get_src_scale(m1, 0) != nullptr || ggml_get_src_scale(m2, 0) != nullptr) {
+        return 0;
+    }
+    const ggml_tensor * act = m0->src[1];
+    if (!act || m1->src[1] != act || m2->src[1] != act ||
+        act->type != GGML_TYPE_F32 || act->ne[1] != 1 || act->ne[2] != 1 || act->ne[3] != 1 ||
+        !ggml_is_contiguous(act) || c2->type != GGML_TYPE_F32 || !ggml_is_contiguous(c2)) {
+        return 0;
+    }
+    const ggml_tensor * w0 = m0->src[0];
+    const ggml_tensor * w1 = m1->src[0];
+    const ggml_tensor * w2 = m2->src[0];
+    if (!w0 || !w1 || !w2 ||
+        w0->type != GGML_TYPE_Q8_0 || w1->type != GGML_TYPE_Q8_0 || w2->type != GGML_TYPE_Q8_0 ||
+        w0->ne[0] != act->ne[0] || w1->ne[0] != act->ne[0] || w2->ne[0] != act->ne[0] ||
+        (w0->ne[0] % QK8_0) != 0 || (w0->ne[1] & 1) != 0 || (w1->ne[1] & 1) != 0 ||
+        w0->ne[2] != 1 || w0->ne[3] != 1 || w1->ne[2] != 1 || w1->ne[3] != 1 || w2->ne[2] != 1 || w2->ne[3] != 1 ||
+        !ggml_is_contiguous(w0) || !ggml_is_contiguous(w1) || !ggml_is_contiguous(w2)) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, i,
+            { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_CONCAT, GGML_OP_CONCAT },
+            { i + 4 })) {
+        return 0;
+    }
+    if (ggml_backend_buffer_is_sycl_split(w0->buffer) ||
+        ggml_backend_buffer_is_sycl_split(w1->buffer) ||
+        ggml_backend_buffer_is_sycl_split(w2->buffer) ||
+        ggml_sycl_ranges_overlap(c2->data, ggml_nbytes(c2), act->data, ggml_nbytes(act))) {
+        return 0;
+    }
+    opt_for_reorder(&ctx, w0, act, m0, mul_mat_algo::DMMV);
+    opt_for_reorder(&ctx, w1, act, m1, mul_mat_algo::DMMV);
+    opt_for_reorder(&ctx, w2, act, m2, mul_mat_algo::DMMV);
+    const auto * e0 = static_cast<const ggml_tensor_extra_gpu *>(w0->extra);
+    const auto * e1 = static_cast<const ggml_tensor_extra_gpu *>(w1->extra);
+    const auto * e2 = static_cast<const ggml_tensor_extra_gpu *>(w2->extra);
+    if (!e0 || !e0->optimized_feature.reorder ||
+        !e1 || !e1->optimized_feature.reorder ||
+        !e2 || !e2->optimized_feature.reorder) {
+        return 0;
+    }
+    scope_op_debug_print scope_dbg_print(__func__, c2, /*num_src=*/3, " : fused q8_0_qkv_concat3");
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    if (!ggml_sycl_dequantize_mul_mat_vec_q8_0_qkv_concat3_reorder_esimd(
+            w0->data, w1->data, w2->data, (const float *) act->data, (float *) c2->data,
+            (int) w0->ne[0], (int) w0->ne[1], (int) w1->ne[1], (int) w2->ne[1], ctx.stream())) {
+        return 0;
+    }
+    return 4;
+}
+
+// Fuses MUL_MAT(Q8_0, ne11==1) -> UNARY(SIGMOID) into 1 ESIMD kernel.
+static int ggml_sycl_try_fuse_q8_0_mm_sigmoid(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_sig = ggml_sycl_get_env("GGML_SYCL_FUSE_Q8_SIGMOID", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_sig || !g_ggml_sycl_enable_esimd || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * mm  = cgraph->nodes[i + 0];
+    ggml_tensor * sig = cgraph->nodes[i + 1];
+    if (mm->op != GGML_OP_MUL_MAT || sig->op != GGML_OP_UNARY ||
+        ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sig->src[0] != mm ||
+        ggml_get_src_scale(mm, 0) != nullptr) {
+        return 0;
+    }
+    const ggml_tensor * w   = mm->src[0];
+    const ggml_tensor * act = mm->src[1];
+    if (!w || !act || w->type != GGML_TYPE_Q8_0 || act->type != GGML_TYPE_F32 ||
+        mm->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 ||
+        w->ne[2] != 1 || w->ne[3] != 1 || act->ne[1] != 1 || act->ne[2] != 1 || act->ne[3] != 1 ||
+        act->ne[0] != w->ne[0] || (w->ne[0] % QK8_0) != 0 ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(act) || !ggml_is_contiguous(sig) ||
+        !ggml_are_same_shape(mm, sig)) {
+        return 0;
+    }
+    if (!ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_UNARY })) {
+        return 0;
+    }
+    if (ggml_backend_buffer_is_sycl_split(w->buffer) ||
+        ggml_sycl_ranges_overlap(sig->data, ggml_nbytes(sig), act->data, ggml_nbytes(act))) {
+        return 0;
+    }
+    opt_for_reorder(&ctx, w, act, mm, mul_mat_algo::DMMV);
+    const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
+    if (!extra || !extra->optimized_feature.reorder) {
+        return 0;
+    }
+    scope_op_debug_print scope_dbg_print(__func__, sig, /*num_src=*/2, " : fused q8_0_mm + sigmoid");
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    if (!ggml_sycl_dequantize_mul_mat_vec_q8_0_sigmoid_reorder_esimd(
+            w->data, (const float *) act->data, (float *) sig->data,
+            (int) w->ne[0], (int) w->ne[1], ctx.stream())) {
+        return 0;
+    }
+    return 1;
+}
+
+struct ggml_sycl_wide_res_read_info {
+    const ggml_tensor * streams = nullptr;
+    const ggml_tensor * read_w  = nullptr;
+    const ggml_tensor * norm_w  = nullptr;
+    ggml_tensor *       out     = nullptr;
+    int                 K       = 0;
+    int                 D       = 0;
+    int                 T       = 0;
+    float               eps     = 0.0f;
+};
+
+static bool ggml_sycl_match_wide_res_read_at(const ggml_cgraph * cgraph, int idx, ggml_sycl_wide_res_read_info & info) {
+    if (idx + 3 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * mm  = cgraph->nodes[idx + 0];
+    const ggml_tensor * rsh = cgraph->nodes[idx + 1];
+    const ggml_tensor * rms = cgraph->nodes[idx + 2];
+    ggml_tensor *       mul = cgraph->nodes[idx + 3];
+    if (mm->op != GGML_OP_MUL_MAT || rsh->op != GGML_OP_RESHAPE ||
+        rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL ||
+        rsh->src[0] != mm || rms->src[0] != rsh ||
+        ggml_get_src_scale(mm, 0) != nullptr) {
+        return false;
+    }
+    const ggml_tensor * w       = mm->src[0];
+    const ggml_tensor * streams = mm->src[1];
+    const ggml_tensor * norm_w  = (mul->src[0] == rms) ? mul->src[1] : ((mul->src[1] == rms) ? mul->src[0] : nullptr);
+    if (!w || !streams || !norm_w ||
+        w->type != GGML_TYPE_F32 || streams->type != GGML_TYPE_F32 ||
+        norm_w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        w->ne[0] < 2 || w->ne[0] > 8 || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        streams->ne[0] != w->ne[0] || streams->ne[2] != 1 || streams->ne[3] != 1 ||
+        rms->ne[2] != 1 || rms->ne[3] != 1 ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(streams) ||
+        !ggml_is_contiguous(norm_w) || !ggml_is_contiguous(mul) ||
+        !ggml_are_same_shape(rms, mul)) {
+        return false;
+    }
+    const int K = (int) w->ne[0];
+    const int D = (int) rms->ne[0];
+    const int T = (int) rms->ne[1];
+    if (D <= 0 || T <= 0 || streams->ne[1] != (int64_t) D * T ||
+        norm_w->ne[0] != D || norm_w->ne[1] != 1 || norm_w->ne[2] != 1 || norm_w->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_can_fuse_subgraph(cgraph, idx,
+            { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL },
+            { idx + 3 })) {
+        return false;
+    }
+    if (ggml_backend_buffer_is_sycl_split(w->buffer) ||
+        ggml_backend_buffer_is_sycl_split(streams->buffer) ||
+        ggml_backend_buffer_is_sycl_split(norm_w->buffer)) {
+        return false;
+    }
+    float eps = 0.0f;
+    memcpy(&eps, rms->op_params, sizeof(float));
+    info.streams = streams;
+    info.read_w  = w;
+    info.norm_w  = norm_w;
+    info.out     = mul;
+    info.K       = K;
+    info.D       = D;
+    info.T       = T;
+    info.eps     = eps;
+    return true;
+}
+
+// Fuses 1 or 2 wide-residual read+rms_norm+mul chains sharing the same streams tensor (+ fused Q8_1 emit).
+static int ggml_sycl_try_fuse_wide_res_read_norm(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i,
+                                                 const void ** keep_ptr) {
+    static const int fuse_wr = ggml_sycl_get_env("GGML_SYCL_FUSE_WIDE_RES", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_wr) {
+        return 0;
+    }
+    ggml_sycl_wide_res_read_info r1;
+    if (!ggml_sycl_match_wide_res_read_at(cgraph, i, r1)) {
+        return 0;
+    }
+    // Single-pass register kernel (D <= 4096) finishes reading streams BEFORE the barrier, so only multi-token
+    // or non-register overlap with streams is unsafe. Keep exact non-overlap with weights/norm.
+    const bool r1_ov_s = ggml_sycl_ranges_overlap(r1.out->data, ggml_nbytes(r1.out), r1.streams->data, ggml_nbytes(r1.streams));
+    if ((r1_ov_s && !(r1.T == 1 && r1.D <= 4096)) ||
+        ggml_sycl_ranges_overlap(r1.out->data, ggml_nbytes(r1.out), r1.read_w->data,  ggml_nbytes(r1.read_w)) ||
+        ggml_sycl_ranges_overlap(r1.out->data, ggml_nbytes(r1.out), r1.norm_w->data,  ggml_nbytes(r1.norm_w))) {
+        return 0;
+    }
+    ggml_sycl_wide_res_read_info r2;
+    if (ggml_sycl_match_wide_res_read_at(cgraph, i + 4, r2) &&
+        r2.streams == r1.streams && r2.K == r1.K && r2.D == r1.D && r2.T == r1.T &&
+        !ggml_sycl_ranges_overlap(r2.out->data, ggml_nbytes(r2.out), r1.streams->data, ggml_nbytes(r1.streams)) &&
+        !ggml_sycl_ranges_overlap(r2.out->data, ggml_nbytes(r2.out), r2.read_w->data,  ggml_nbytes(r2.read_w)) &&
+        !ggml_sycl_ranges_overlap(r2.out->data, ggml_nbytes(r2.out), r2.norm_w->data,  ggml_nbytes(r2.norm_w)) &&
+        !ggml_sycl_ranges_overlap(r2.out->data, ggml_nbytes(r2.out), r1.out->data,     ggml_nbytes(r1.out))) {
+        ggml_sycl_q8_1_emit_spec q8_spec;
+        const bool has_q8 = ggml_sycl_prepare_norm_q8_spec(ctx, cgraph, i + 8, r1.out, q8_spec);
+        bool q8_emitted = false;
+        scope_op_debug_print scope_dbg_print(__func__, r2.out, /*num_src=*/2, " : fused wide_res_read_norm x2");
+        ggml_sycl_op_wide_res_read_norm_fused(ctx,
+            (const float *) r1.streams->data,
+            (const float *) r1.read_w->data, (const float *) r1.norm_w->data, (float *) r1.out->data,
+            (const float *) r2.read_w->data, (const float *) r2.norm_w->data, (float *) r2.out->data,
+            r1.K, r1.D, r1.T, r1.eps, r2.eps, has_q8 ? &q8_spec : nullptr, &q8_emitted);
+        if (q8_emitted) {
+            ggml_sycl_commit_norm_q8_spec(ctx, r1.out, q8_spec);
+            if (keep_ptr) *keep_ptr = r1.out->data;
+        }
+        return 7;
+    }
+    ggml_sycl_q8_1_emit_spec q8_spec;
+    const bool has_q8 = ggml_sycl_prepare_norm_q8_spec(ctx, cgraph, i + 4, r1.out, q8_spec);
+    bool q8_emitted = false;
+    scope_op_debug_print scope_dbg_print(__func__, r1.out, /*num_src=*/2, " : fused wide_res_read_norm");
+    ggml_sycl_op_wide_res_read_norm_fused(ctx,
+        (const float *) r1.streams->data,
+        (const float *) r1.read_w->data, (const float *) r1.norm_w->data, (float *) r1.out->data,
+        nullptr, nullptr, nullptr,
+        r1.K, r1.D, r1.T, r1.eps, 0.0f, has_q8 ? &q8_spec : nullptr, &q8_emitted);
+    if (q8_emitted) {
+        ggml_sycl_commit_norm_q8_spec(ctx, r1.out, q8_spec);
+        if (keep_ptr) *keep_ptr = r1.out->data;
+    }
+    return 3;
+}
+
+// Fuses wide-residual write step (+ fused Q8_1 emit):
+//   Case A (skip=6): MUL_MAT(w[1,K], u) -> ADD(mp, wu) -> MUL_MAT(mix[K,K], ns) -> read_norm(rw[K,1], ns)
+//   Case B (skip=5): MUL_MAT(w[1,K], u) -> ADD(mp, wu) -> read_norm(rw[K,1], ns)
+//   Case C (skip=1): MUL_MAT(w[1,K], u) -> ADD(mp, wu)
+static int ggml_sycl_try_fuse_wide_res_write_step(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i,
+                                                  const void ** keep_ptr) {
+    static const int fuse_wr = ggml_sycl_get_env("GGML_SYCL_FUSE_WIDE_RES", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_wr || i + 1 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * mm_w = cgraph->nodes[i + 0];
+    ggml_tensor *       add  = cgraph->nodes[i + 1];
+    if (mm_w->op != GGML_OP_MUL_MAT || add->op != GGML_OP_ADD ||
+        ggml_get_src_scale(mm_w, 0) != nullptr ||
+        (mm_w->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, i) != 1) {
+        return 0;
+    }
+    const ggml_tensor * w  = mm_w->src[0];
+    const ggml_tensor * u  = mm_w->src[1];
+    const ggml_tensor * mp = (add->src[0] == mm_w) ? add->src[1] : ((add->src[1] == mm_w) ? add->src[0] : nullptr);
+    if (!w || !u || !mp ||
+        w->type != GGML_TYPE_F32 || u->type != GGML_TYPE_F32 ||
+        mp->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 ||
+        w->ne[0] != 1 || w->ne[1] < 2 || w->ne[1] > 8 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        u->ne[0] != 1 || u->ne[2] != 1 || u->ne[3] != 1 ||
+        mp->ne[0] != w->ne[1] || mp->ne[1] != u->ne[1] || mp->ne[2] != 1 || mp->ne[3] != 1 ||
+        !ggml_are_same_shape(mp, add) ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(u) ||
+        !ggml_is_contiguous(mp) || !ggml_is_contiguous(add) ||
+        ggml_backend_buffer_is_sycl_split(w->buffer) ||
+        ggml_backend_buffer_is_sycl_split(u->buffer) ||
+        ggml_backend_buffer_is_sycl_split(mp->buffer)) {
+        return 0;
+    }
+
+    const int K  = (int) w->ne[1];
+    const int DT = (int) u->ne[1];
+    const int add_uses = ggml_node_get_use_count(cgraph, i + 1);
+    const bool add_is_out = (add->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+
+    auto safe_dst_vs_inputs = [&](const ggml_tensor * dst, bool allow_same_as_mp, bool allow_same_as_u_post_barrier) -> bool {
+        if (!dst) return true;
+        if (ggml_sycl_ranges_overlap(dst->data, ggml_nbytes(dst), w->data, ggml_nbytes(w))) {
+            return false;
+        }
+        if (ggml_sycl_ranges_overlap(dst->data, ggml_nbytes(dst), u->data, ggml_nbytes(u))) {
+            if (!allow_same_as_u_post_barrier) {
+                return false;
+            }
+        }
+        if (ggml_sycl_ranges_overlap(dst->data, ggml_nbytes(dst), mp->data, ggml_nbytes(mp))) {
+            if (!allow_same_as_mp || dst->data != mp->data) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Case A: write + add + mix_next + read_norm (skip = 6)
+    if (i + 6 < cgraph->n_nodes) {
+        ggml_tensor * mm_mix = cgraph->nodes[i + 2];
+        ggml_sycl_wide_res_read_info ri;
+        if (mm_mix->op == GGML_OP_MUL_MAT && mm_mix->src[1] == add &&
+            ggml_get_src_scale(mm_mix, 0) == nullptr &&
+            mm_mix->src[0]->type == GGML_TYPE_F32 && mm_mix->type == GGML_TYPE_F32 &&
+            mm_mix->src[0]->ne[0] == K && mm_mix->src[0]->ne[1] == K &&
+            mm_mix->src[0]->ne[2] == 1 && mm_mix->src[0]->ne[3] == 1 &&
+            ggml_is_contiguous(mm_mix->src[0]) && ggml_is_contiguous(mm_mix) &&
+            !ggml_backend_buffer_is_sycl_split(mm_mix->src[0]->buffer) &&
+            ggml_sycl_match_wide_res_read_at(cgraph, i + 3, ri) &&
+            ri.streams == add && ri.K == K && ri.D * ri.T == DT) {
+            const bool write_streams = add_is_out || (add_uses > 2);
+            const ggml_tensor * mix_w = mm_mix->src[0];
+            // ri.out is written strictly AFTER the WG barrier in single-pass mode (D <= 4096),
+            // so when T == 1 (1 WG) or ri.out->data == u->data (each WG reads/writes its own token slice),
+            // overlap with dead input u is race-free!
+            const bool ri_u_safe = (ri.D <= 4096) && (ri.T == 1 || ri.out->data == u->data);
+            const bool ri_mp_safe = (ri.D <= 4096) && (ri.T == 1);
+            bool ok = safe_dst_vs_inputs(mm_mix, /*allow_same_as_mp=*/ true, /*u=*/ false) &&
+                      !ggml_sycl_ranges_overlap(ri.out->data, ggml_nbytes(ri.out), w->data,         ggml_nbytes(w)) &&
+                      (ri_u_safe  || !ggml_sycl_ranges_overlap(ri.out->data, ggml_nbytes(ri.out), u->data,  ggml_nbytes(u))) &&
+                      (ri_mp_safe || !ggml_sycl_ranges_overlap(ri.out->data, ggml_nbytes(ri.out), mp->data, ggml_nbytes(mp))) &&
+                      !ggml_sycl_ranges_overlap(mm_mix->data, ggml_nbytes(mm_mix), mix_w->data,     ggml_nbytes(mix_w)) &&
+                      !ggml_sycl_ranges_overlap(mm_mix->data, ggml_nbytes(mm_mix), ri.read_w->data, ggml_nbytes(ri.read_w)) &&
+                      !ggml_sycl_ranges_overlap(mm_mix->data, ggml_nbytes(mm_mix), ri.norm_w->data, ggml_nbytes(ri.norm_w)) &&
+                      !ggml_sycl_ranges_overlap(mm_mix->data, ggml_nbytes(mm_mix), ri.out->data,    ggml_nbytes(ri.out)) &&
+                      !ggml_sycl_ranges_overlap(ri.out->data, ggml_nbytes(ri.out), mix_w->data,     ggml_nbytes(mix_w)) &&
+                      !ggml_sycl_ranges_overlap(ri.out->data, ggml_nbytes(ri.out), ri.read_w->data, ggml_nbytes(ri.read_w)) &&
+                      !ggml_sycl_ranges_overlap(ri.out->data, ggml_nbytes(ri.out), ri.norm_w->data, ggml_nbytes(ri.norm_w));
+            if (ok && write_streams) {
+                ok = safe_dst_vs_inputs(add, /*allow_same_as_mp=*/ true, /*u=*/ false) &&
+                     !ggml_sycl_ranges_overlap(add->data, ggml_nbytes(add), mm_mix->data, ggml_nbytes(mm_mix)) &&
+                     !ggml_sycl_ranges_overlap(add->data, ggml_nbytes(add), ri.out->data, ggml_nbytes(ri.out)) &&
+                     !ggml_sycl_ranges_overlap(add->data, ggml_nbytes(add), mix_w->data,  ggml_nbytes(mix_w));
+            }
+            if (ok) {
+                ggml_sycl_q8_1_emit_spec q8_spec;
+                const bool has_q8 = ggml_sycl_prepare_norm_q8_spec(ctx, cgraph, i + 7, ri.out, q8_spec);
+                bool q8_emitted = false;
+                scope_op_debug_print scope_dbg_print(__func__, ri.out, /*num_src=*/2, " : fused wide_res_write_mix_read");
+                ggml_sycl_op_wide_res_write_step_fused(ctx,
+                    (const float *) mp->data, (const float *) u->data, (const float *) w->data,
+                    write_streams ? (float *) add->data : nullptr, write_streams,
+                    (const float *) mix_w->data, (float *) mm_mix->data,
+                    (const float *) ri.read_w->data, (const float *) ri.norm_w->data, (float *) ri.out->data,
+                    K, ri.D, ri.T, ri.eps, has_q8 ? &q8_spec : nullptr, &q8_emitted);
+                if (q8_emitted) {
+                    ggml_sycl_commit_norm_q8_spec(ctx, ri.out, q8_spec);
+                    if (keep_ptr) *keep_ptr = ri.out->data;
+                }
+                return 6;
+            }
+        }
+    }
+
+    // Case B: write + add + read_norm (skip = 5)
+    if (i + 5 < cgraph->n_nodes) {
+        ggml_sycl_wide_res_read_info ri;
+        if (ggml_sycl_match_wide_res_read_at(cgraph, i + 2, ri) &&
+            ri.streams == add && ri.K == K && ri.D * ri.T == DT) {
+            const bool write_streams = add_is_out || (add_uses > 1);
+            const bool ri_u_safe  = (ri.D <= 4096) && (ri.T == 1 || ri.out->data == u->data);
+            const bool ri_mp_safe = (ri.D <= 4096) && (ri.T == 1);
+            bool ok = !ggml_sycl_ranges_overlap(ri.out->data, ggml_nbytes(ri.out), w->data,         ggml_nbytes(w)) &&
+                      (ri_u_safe  || !ggml_sycl_ranges_overlap(ri.out->data, ggml_nbytes(ri.out), u->data,  ggml_nbytes(u))) &&
+                      (ri_mp_safe || !ggml_sycl_ranges_overlap(ri.out->data, ggml_nbytes(ri.out), mp->data, ggml_nbytes(mp))) &&
+                      !ggml_sycl_ranges_overlap(ri.out->data, ggml_nbytes(ri.out), ri.read_w->data, ggml_nbytes(ri.read_w)) &&
+                      !ggml_sycl_ranges_overlap(ri.out->data, ggml_nbytes(ri.out), ri.norm_w->data, ggml_nbytes(ri.norm_w));
+            if (ok && write_streams) {
+                ok = safe_dst_vs_inputs(add, /*allow_same_as_mp=*/ true, /*u=*/ false) &&
+                     !ggml_sycl_ranges_overlap(add->data, ggml_nbytes(add), ri.out->data,    ggml_nbytes(ri.out)) &&
+                     !ggml_sycl_ranges_overlap(add->data, ggml_nbytes(add), ri.read_w->data, ggml_nbytes(ri.read_w)) &&
+                     !ggml_sycl_ranges_overlap(add->data, ggml_nbytes(add), ri.norm_w->data, ggml_nbytes(ri.norm_w));
+            }
+            if (ok) {
+                ggml_sycl_q8_1_emit_spec q8_spec;
+                const bool has_q8 = ggml_sycl_prepare_norm_q8_spec(ctx, cgraph, i + 6, ri.out, q8_spec);
+                bool q8_emitted = false;
+                scope_op_debug_print scope_dbg_print(__func__, ri.out, /*num_src=*/2, " : fused wide_res_write_read");
+                ggml_sycl_op_wide_res_write_step_fused(ctx,
+                    (const float *) mp->data, (const float *) u->data, (const float *) w->data,
+                    write_streams ? (float *) add->data : nullptr, write_streams,
+                    nullptr, nullptr,
+                    (const float *) ri.read_w->data, (const float *) ri.norm_w->data, (float *) ri.out->data,
+                    K, ri.D, ri.T, ri.eps, has_q8 ? &q8_spec : nullptr, &q8_emitted);
+                if (q8_emitted) {
+                    ggml_sycl_commit_norm_q8_spec(ctx, ri.out, q8_spec);
+                    if (keep_ptr) *keep_ptr = ri.out->data;
+                }
+                return 5;
+            }
+        }
+    }
+
+    // Case C: plain write + add (skip = 1)
+    if (safe_dst_vs_inputs(add, /*allow_same_as_mp=*/ true, /*u=*/ false)) {
+        scope_op_debug_print scope_dbg_print(__func__, add, /*num_src=*/2, " : fused wide_res_write_add");
+        ggml_sycl_op_wide_res_write_step_fused(ctx,
+            (const float *) mp->data, (const float *) u->data, (const float *) w->data,
+            (float *) add->data, true,
+            nullptr, nullptr, nullptr, nullptr, nullptr,
+            K, DT, 1, 0.0f);
+        return 1;
+    }
+    return 0;
+}
+
 // Fuses MUL_MAT(Q8_0, ne11==1) -> SCALE(s0) -> TANH -> SCALE(s1) -> RELU -> SQR into 1 ESIMD kernel.
 static int ggml_sycl_try_fuse_q8_0_mm_relu_clamp_sqr(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const int fuse_rc = ggml_sycl_get_env("GGML_SYCL_FUSE_RELU_CLAMP_SQR", 1);
@@ -13094,6 +13602,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 i += hc_post_skip;
                 continue;
             }
+            const int m2_norm_skip = ggml_sycl_try_fuse_silu_mul_rms_norm_mul(*sycl_ctx, cgraph, i);
+            if (m2_norm_skip > 0) {
+                i += m2_norm_skip;
+                continue;
+            }
             if (ggml_sycl_try_fuse_unary_mul_bin(*sycl_ctx, cgraph, i)) {
                 i += 2;
                 continue;
@@ -13200,6 +13713,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
 
         if (node->op == GGML_OP_CONCAT) {
+            const int c3_skip = ggml_sycl_try_fuse_concat3_axis0(*sycl_ctx, cgraph, i);
+            if (c3_skip > 0) {
+                i += c3_skip;
+                continue;
+            }
             const int lcp_skip = ggml_sycl_try_fuse_loop_ctrl_pre(*sycl_ctx, cgraph, i);
             if (lcp_skip > 0) {
                 i += lcp_skip;
@@ -13249,9 +13767,29 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 i += q8_hc_skip;
                 continue;
             }
+            const int wr_ws_skip = ggml_sycl_try_fuse_wide_res_write_step(*sycl_ctx, cgraph, i, &q8_inv.keep_ptr);
+            if (wr_ws_skip > 0) {
+                i += wr_ws_skip;
+                continue;
+            }
+            const int wr_rn_skip = ggml_sycl_try_fuse_wide_res_read_norm(*sycl_ctx, cgraph, i, &q8_inv.keep_ptr);
+            if (wr_rn_skip > 0) {
+                i += wr_rn_skip;
+                continue;
+            }
+            const int q8_qkv_skip = ggml_sycl_try_fuse_q8_0_qkv_concat3(*sycl_ctx, cgraph, i);
+            if (q8_qkv_skip > 0) {
+                i += q8_qkv_skip;
+                continue;
+            }
             const int q8_rc_skip = ggml_sycl_try_fuse_q8_0_mm_relu_clamp_sqr(*sycl_ctx, cgraph, i);
             if (q8_rc_skip > 0) {
                 i += q8_rc_skip;
+                continue;
+            }
+            const int q8_sig_skip = ggml_sycl_try_fuse_q8_0_mm_sigmoid(*sycl_ctx, cgraph, i);
+            if (q8_sig_skip > 0) {
+                i += q8_sig_skip;
                 continue;
             }
             const int shexp_skip = ggml_sycl_try_fuse_gated_shexp_add(*sycl_ctx, cgraph, i);

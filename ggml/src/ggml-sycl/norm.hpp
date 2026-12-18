@@ -66,4 +66,27 @@ void ggml_sycl_op_mul_l2_norm_scale_fused(ggml_backend_sycl_context & ctx, ggml_
 #define GGML_SYCL_L2_BATCH_MAX 8
 void ggml_sycl_l2_norm_batch(ggml_backend_sycl_context & ctx, ggml_tensor ** nodes, int count);
 
+void ggml_sycl_op_silu_mul_rms_norm_mul_fused(
+    ggml_backend_sycl_context & ctx,
+    const ggml_tensor * out_t, const ggml_tensor * z_t,
+    const ggml_tensor * w_t, ggml_tensor * dst_t,
+    int64_t v, int64_t h, int64_t n_tokens, float eps);
+
+void ggml_sycl_op_wide_res_read_norm_fused(
+    ggml_backend_sycl_context & ctx,
+    const float * streams,
+    const float * w1, const float * norm1, float * dst1,
+    const float * w2, const float * norm2, float * dst2,
+    int K, int D, int T, float eps1, float eps2,
+    const ggml_sycl_q8_1_emit_spec * q8_spec1 = nullptr, bool * q8_emitted1 = nullptr);
+
+void ggml_sycl_op_wide_res_write_step_fused(
+    ggml_backend_sycl_context & ctx,
+    const float * mixed_prev, const float * u, const float * write_w,
+    float * new_streams, bool write_streams,
+    const float * mix_next, float * mix_out,
+    const float * read_w, const float * norm_w, float * norm_out,
+    int K, int D, int T, float eps,
+    const ggml_sycl_q8_1_emit_spec * q8_spec = nullptr, bool * q8_emitted = nullptr);
+
 #endif // GGML_SYCL_NORM_HPP

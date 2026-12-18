@@ -372,8 +372,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     ggml_tensor * value = nullptr;
 
     if (use_single_conv) {
-        auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-        qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+        auto * qp = build_lora_mm(l.wq, x);
+        auto * kp = build_lora_mm(l.wk, x);
+        auto * vp = build_lora_mm(l.wv, x);
+        ggml_build_forward_expand(gf, qp);
+        ggml_build_forward_expand(gf, kp);
+        ggml_build_forward_expand(gf, vp);
+        auto * qkv = ggml_concat(ctx0, ggml_concat(ctx0, qp, kp, 0), vp, 0);
+        ggml_build_forward_expand(gf, qkv);
         qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
         auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, d_conv, channels, il);
         auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
