@@ -3614,41 +3614,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         backend_ctx->select_fb_bufs.clear();
     }
 
-    static const int meta_prof = getenv("GGML_META_PROFILE") ? atoi(getenv("GGML_META_PROFILE")) : 0;
-    static int meta_prof_calls = 0;
-    const bool do_prof = meta_prof > 0 && (++meta_prof_calls == meta_prof);
-    std::map<std::string, std::pair<int, double>> sg_prof;
-    std::map<std::string, int> op_hist;
-    double ar_total_ms = 0.0;
-    int ar_count = 0;
-    if (do_prof) {
-        for (int ni = 0; ni < cgraph->n_nodes; ++ni) {
-            if ((cgraph->nodes[ni]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
-                op_hist[ggml_op_name(cgraph->nodes[ni]->op)]++;
-            }
-        }
-        for (size_t j = 0; j < n_backends; j++) ggml_backend_synchronize(backend_ctx->backend_configs[j].backend);
-    }
-    auto prof_tag = [](ggml_cgraph * cg) -> std::string {
-        if (!cg || cg->n_nodes == 0) return "empty";
-        bool has_gdn = false, has_fa = false, has_mmid = false, has_li = false;
-        for (int k = 0; k < cg->n_nodes; ++k) {
-            auto op = cg->nodes[k]->op;
-            if (op == GGML_OP_GATED_DELTA_NET) has_gdn = true;
-            if (op == GGML_OP_FLASH_ATTN_EXT) has_fa = true;
-            if (op == GGML_OP_MUL_MAT_ID) has_mmid = true;
-            if (op == GGML_OP_LIGHTNING_INDEXER) has_li = true;
-        }
-        const ggml_tensor * last = cg->nodes[cg->n_nodes - 1];
-        if (has_gdn && has_mmid) return "GDP+MoE_routed";
-        if (has_gdn) return "GDP_attn";
-        if (has_li || has_fa) return "MQA_attn";
-        if (has_mmid) return "MoE_routed";
-        if (last->op == GGML_OP_MUL_MAT && last->ne[0] > 50000) return "lm_head";
-        return std::string("ffn_or_tail(") + ggml_op_name(last->op) + "," + std::to_string(last->ne[0]) + ")";
-    };
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
-        int64_t t0_sg = do_prof ? ggml_time_us() : 0;
         const bool has_nodes = backend_ctx->backend_configs[0].cgraphs[i].cgraph_main->n_nodes > 0;
         if (has_nodes) {
             if (backend_ctx->parallel_submit && n_backends > 1) {
@@ -3677,14 +3643,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
         }
 
-        if (do_prof && has_nodes) {
-            for (size_t j = 0; j < n_backends; j++) ggml_backend_synchronize(backend_ctx->backend_configs[j].backend);
-            double ms = (ggml_time_us() - t0_sg) / 1000.0;
-            auto & e = sg_prof[prof_tag(backend_ctx->backend_configs[0].cgraphs[i].cgraph_main)];
-            e.first++;
-            e.second += ms;
-        }
-        int64_t t0_ar = do_prof ? ggml_time_us() : 0;
         const auto & sync_info = backend_ctx->subgraph_syncs[i];
         if (n_backends > 1 && sync_info.kind == ggml_backend_meta_context::META_SYNC_ALLREDUCE) {
             bool backend_allreduce_success = false;
@@ -3704,11 +3662,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 if (status != GGML_STATUS_SUCCESS) {
                     return status;
                 }
-            }
-            if (do_prof) {
-                for (size_t j = 0; j < n_backends; j++) ggml_backend_synchronize(backend_ctx->backend_configs[j].backend);
-                ar_total_ms += (ggml_time_us() - t0_ar) / 1000.0;
-                ar_count++;
             }
         } else if (n_backends > 1 && sync_info.kind == ggml_backend_meta_context::META_SYNC_SELECT_AXIS0) {
             std::vector<int> active_idxs;
@@ -3932,27 +3885,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     ggml_backend_tensor_set_async(bcj.backend, bcj.nodes[nidx], fb_ref.data(), 0, fb_ref.size());
                 }
             }
-        }
-    }
-    if (do_prof) {
-        double comp_ms = 0.0;
-        fprintf(stderr, "\n=== GGML_META_PROFILE (call #%d, total_nodes=%d, subgraphs=%zu) ===\n",
-                meta_prof_calls, cgraph->n_nodes, backend_ctx->n_subgraphs);
-        for (auto & kv : sg_prof) {
-            fprintf(stderr, "  %-32s : %3d calls | %7.3f ms (%6.3f ms/call)\n",
-                    kv.first.c_str(), kv.second.first, kv.second.second, kv.second.second / kv.second.first);
-            comp_ms += kv.second.second;
-        }
-        fprintf(stderr, "  %-32s : %3d calls | %7.3f ms (%6.3f ms/call)\n",
-                "ALLREDUCE", ar_count, ar_total_ms, ar_count ? ar_total_ms / ar_count : 0.0);
-        fprintf(stderr, "  TOTAL (synced): compute=%.3f ms + allreduce=%.3f ms = %.3f ms\n",
-                comp_ms, ar_total_ms, comp_ms + ar_total_ms);
-        fprintf(stderr, "  --- Top Ops in full cgraph ---\n");
-        std::vector<std::pair<int, std::string>> sorted;
-        for (auto & kv : op_hist) sorted.push_back({kv.second, kv.first});
-        std::sort(sorted.rbegin(), sorted.rend());
-        for (size_t k = 0; k < std::min<size_t>(sorted.size(), 20); ++k) {
-            fprintf(stderr, "    %-22s : %4d\n", sorted[k].second.c_str(), sorted[k].first);
         }
     }
     return GGML_STATUS_SUCCESS;
