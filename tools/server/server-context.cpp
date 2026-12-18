@@ -341,7 +341,7 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay             = false;
-    bool spec_draft_external        = false; // drafted by grammar jump-forward or OpenAI prediction (skip ctx_dft & spec accept)
+    bool spec_draft_external        = false; // drafted by grammar jump-forward or OpenAI prediction (skip ctx_dft draft & impl_last stats)
     bool spec_draft_from_prediction = false;
     std::mt19937 spec_synth_rng;
 
@@ -950,6 +950,8 @@ struct server_slot {
             // nor of the stateless slots - no task ever reuses it
             if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
                 prompt_clear();
+            } else {
+                common_speculative_flush(spec, id);
             }
 
             // mtmd_helper always re-eval the whole prompt
@@ -2785,6 +2787,7 @@ private:
                         }
                     }
 
+                    common_speculative_flush(spec.get(), best_donor->id);
                     slot.mem.seq_rm(slot.id, -1, -1);
                     // Whole-sequence zero-copy seq_cp works on all memory types (including hybrid QSA indexer);
                     // restore the recurrent checkpoint first so subsequent tail seq_rm succeeds on hybrid models.
@@ -4613,6 +4616,7 @@ private:
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
+                common_speculative_flush(spec.get(), slot.id);
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
 
@@ -4878,6 +4882,7 @@ private:
                 }
 
                 if (use_ckpt_dft) {
+                    common_speculative_flush(spec.get(), slot.id);
                     ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
             }
@@ -5124,6 +5129,7 @@ private:
 
                                             const int64_t kv_shift = (int64_t) head_p - (int64_t) head_c;
 
+                                            common_speculative_flush(spec.get(), slot.id);
                                             slot.mem.seq_rm (slot.id, head_p, head_c);
                                             slot.mem.seq_add(slot.id, head_c, head_c + n_match, kv_shift);
 
@@ -5293,6 +5299,7 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
+                    common_speculative_flush(spec.get(), slot.id);
                     slot.mem.seq_rm(slot.id, p0, -1);
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
@@ -5305,6 +5312,7 @@ private:
                             }
                             if (is_shared_done) {
                                 SLT_TRC(slot, " - copying shared prompt (%d tokens) to child %d\n", slot.prompt.n_tokens(), other.id);
+                                common_speculative_flush(spec.get(), slot.id);
                                 slot.copy_prompt_to(other);
                                 other.state = SLOT_STATE_STARTED;
                             } else {
@@ -5339,6 +5347,7 @@ private:
                                 created_sync_ckpt = true;
                             }
                             SLT_INF(slot, "handed off %d coalesced prefix tokens to sibling slot %d\n", slot.prompt.n_tokens(), other.id);
+                            common_speculative_flush(spec.get(), slot.id);
                             slot.copy_prompt_to(other);
                             other.prefix_leader_slot    = -1;
                             other.prefix_leader_task_id = -1;
@@ -5934,6 +5943,7 @@ private:
                     // children with their own prompt are started at the end of the shared prefix
                     GGML_ASSERT(slot.task->n_tokens_shared == 0);
 
+                    common_speculative_flush(spec.get(), slot.id);
                     slot.copy_state_to(*child);
                     child->state = SLOT_STATE_DONE_PROMPT;
                 }
@@ -6164,9 +6174,7 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
-                if (!slot.spec_draft_external) {
-                    common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
-                }
+                common_speculative_accept(spec.get(), slot.id, accepted.size() - 1, slot.spec_draft_external);
                 slot.spec_draft_external = false;
 
                 slot.spec_draft = std::move(accepted);

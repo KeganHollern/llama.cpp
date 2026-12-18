@@ -107,7 +107,10 @@ bool common_speculative_process_rows(
 void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
-void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+// when external is true, the draft came from outside common_speculative (e.g. grammar jump-forward
+// or predicted outputs): skip impl_last stats/attribution, but still notify stateful drafters
+// via is_other = true so deferred buffers and pending hidden states stay synchronized.
+void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted, bool external = false);
 
 // (optional) get/set internal state
 void common_speculative_flush(common_speculative * spec, llama_seq_id seq_id);

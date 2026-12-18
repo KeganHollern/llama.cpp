@@ -2810,7 +2810,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         backend_chain_mode.clear();
     }
 
-    void flush_seq(llama_seq_id seq_id) {
+    void flush_seq(llama_seq_id seq_id, llama_pos pos_limit = -1) {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
@@ -2822,18 +2822,29 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (def.n_keep <= 0 || is_mem_shared) {
             return;
         }
+        int32_t n_flush = std::min<int32_t>(def.n_keep, (int32_t) def.toks.size());
+        if (pos_limit >= 0) {
+            while (n_flush > 0 && def.toks[n_flush - 1].pos >= pos_limit) {
+                --n_flush;
+            }
+            if (n_flush <= 0) {
+                return;
+            }
+        }
         auto * ctx_dft = this->params.ctx_dft;
         auto * mem_dft = llama_get_memory(ctx_dft);
         const llama_pos pos_max = llama_memory_seq_pos_max(mem_dft, seq_id);
         if (def.toks[0].pos > pos_max + 1) {
             // KV cache for this sequence was cleared or truncated before the deferred suffix
+            SPC_WRN("flush_seq(seq=%d): skipped deferred [%d..%d] (ctx_dft pos_max=%d)\n",
+                    (int) seq_id, (int) def.toks[0].pos, (int) def.toks[n_flush - 1].pos, (int) pos_max);
             return;
         }
         if (def.toks[0].pos <= pos_max) {
             llama_memory_seq_rm(mem_dft, seq_id, def.toks[0].pos, -1);
         }
         batch.clear();
-        for (int32_t k = 0; k < def.n_keep; ++k) {
+        for (int32_t k = 0; k < n_flush; ++k) {
             const int32_t idx = batch.add(def.toks[k].id, def.toks[k].pos, seq_id, false);
             batch.set_embd_state(idx, { def.h_rows.data() + (size_t) k * n_embd, 1, (size_t) n_embd });
         }
@@ -2900,6 +2911,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
 
+        const size_t row_bytes = (size_t) n_embd * sizeof(float);
+
         // a new sequence has no previous row - do not reuse the row left by an earlier request
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] >= 0) {
@@ -2907,9 +2920,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 if (pos_beg == 0) {
                     std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
                     deferred[seq_id].active = false;
-                } else if (deferred[seq_id].active && !deferred[seq_id].toks.empty() &&
-                           pos_beg <= deferred[seq_id].toks[0].pos) {
-                    deferred[seq_id].active = false;
+                } else if (deferred[seq_id].active && !deferred[seq_id].toks.empty()) {
+                    const auto & def = deferred[seq_id];
+                    if (pos_beg <= def.toks[0].pos) {
+                        if (pos_beg == def.toks[0].pos) {
+                            std::memcpy(pending_h[seq_id].data(), def.h_rows.data(), row_bytes);
+                        }
+                        deferred[seq_id].active = false;
+                    } else if (def.n_keep > 0) {
+                        const int32_t k_lim = std::min<int32_t>(def.n_keep, (int32_t) def.toks.size());
+                        const int32_t k = (int32_t) (pos_beg - def.toks[0].pos);
+                        if (k > 0 && k < k_lim && def.toks[k].pos == pos_beg) {
+                            std::memcpy(pending_h[seq_id].data(), def.h_rows.data() + (size_t) k * n_embd, row_bytes);
+                        }
+                    }
                 }
             }
         }
@@ -2917,13 +2941,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
 
-        const size_t row_bytes = (size_t) n_embd * sizeof(float);
-
-        // Flush any previously deferred verify catch-up for sequences appearing in batch_in
+        // Flush any previously deferred verify catch-up strictly before batch_in start pos
         if (defer_catchup) {
             for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                 if (i_batch_beg[seq_id] >= 0 && deferred[seq_id].active) {
-                    flush_seq(seq_id);
+                    const llama_pos pos_beg = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
+                    flush_seq(seq_id, pos_beg);
                 }
             }
         }
@@ -3160,6 +3183,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto & def = deferred[seq_id];
                 const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
                 if (def.n_keep > 0 &&
+                    def.n_keep <= (int32_t) def.toks.size() &&
                     def.toks[0].pos == dft_pos_max + 1 &&
                     def.toks[def.n_keep - 1].pos + 1 == dp.pos0) {
                     for (int32_t k = 0; k < def.n_keep; ++k) {
@@ -3167,7 +3191,36 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                         batch.set_embd_state(cidx, { def.h_rows.data() + (size_t) k * n_embd, 1, (size_t) n_embd });
                     }
                     def.active = false;
+                } else if (!def.toks.empty() &&
+                           dp.pos0 > dft_pos_max + 1 &&
+                           def.toks[0].pos <= dft_pos_max + 1 &&
+                           def.toks.back().pos + 1 >= dp.pos0) {
+                    const int32_t k_beg = (int32_t) (dft_pos_max + 1 - def.toks[0].pos);
+                    const int32_t k_end = (int32_t) (dp.pos0 - def.toks[0].pos);
+                    if (k_beg >= 0 && k_end > k_beg && k_end <= (int32_t) def.toks.size() &&
+                        def.toks[k_beg].pos == dft_pos_max + 1 &&
+                        def.toks[k_end - 1].pos + 1 == dp.pos0) {
+                        for (int32_t k = k_beg; k < k_end; ++k) {
+                            const int32_t cidx = batch.add(def.toks[k].id, def.toks[k].pos, seq_id, false);
+                            batch.set_embd_state(cidx, { def.h_rows.data() + (size_t) k * n_embd, 1, (size_t) n_embd });
+                        }
+                        if (k_end < (int32_t) def.toks.size() && def.n_keep != k_end) {
+                            std::memcpy(pending_h[seq_id].data(),
+                                        def.h_rows.data() + (size_t) k_end * n_embd,
+                                        (size_t) n_embd * sizeof(float));
+                        }
+                    } else {
+                        SPC_WRN("draft_mtp: deferred catchup range invalid for seq=%d (dft_pos_max=%d, dp.pos0=%d, def=[%d..%d], n_keep=%d)\n",
+                                (int) seq_id, (int) dft_pos_max, (int) dp.pos0,
+                                (int) def.toks[0].pos, (int) def.toks.back().pos, (int) def.n_keep);
+                    }
+                    def.active = false;
                 } else {
+                    if (dp.pos0 != dft_pos_max + 1) {
+                        SPC_WRN("draft_mtp: deferred catchup mismatch for seq=%d (dft_pos_max=%d, dp.pos0=%d, def_size=%zu, n_keep=%d)\n",
+                                (int) seq_id, (int) dft_pos_max, (int) dp.pos0,
+                                def.toks.size(), (int) def.n_keep);
+                    }
                     def.active = false;
                 }
             }
@@ -4707,7 +4760,18 @@ void common_speculative_draft(common_speculative * spec) {
     }
 }
 
-void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
+void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted, bool external) {
+    if (spec == nullptr) {
+        return;
+    }
+
+    if (external) {
+        for (auto & impl_other : spec->impls) {
+            impl_other->accept(seq_id, n_accepted, true);
+        }
+        return;
+    }
+
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
     if (impl == nullptr) {
