@@ -173,7 +173,8 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // For quantized KV caches (Q8_0/Q4_0) on Xe2, prefer direct DPAS ahead of oneDNN/MKL so
     // prefill skips the full-KV F16 dequantization copy (2 GiB/context at 1M) and keeps exact
     // mask-tile skipping on sparse attention.
-    if ((K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) && V->type == K->type &&
+    if ((K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
+        (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0) &&
         ggml_sycl_flash_attn_ext_dpas_supported(device, dst)) {
         return BEST_FATTN_KERNEL_DPAS;
     }
