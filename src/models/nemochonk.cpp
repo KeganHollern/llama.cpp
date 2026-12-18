@@ -366,13 +366,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
     static const bool use_single_conv = getenv("LLAMA_NEMOCHONK_SINGLE_CONV") ? atoi(getenv("LLAMA_NEMOCHONK_SINGLE_CONV")) != 0 : true;
-    static const bool split_nc_gdp = getenv("LLAMA_NEMOCHONK_SPLIT_GDP") ? atoi(getenv("LLAMA_NEMOCHONK_SPLIT_GDP")) != 0 : false;
 
     ggml_tensor * q     = nullptr;
     ggml_tensor * k     = nullptr;
     ggml_tensor * value = nullptr;
 
-    if (use_single_conv && !split_nc_gdp) {
+    if (use_single_conv) {
         auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
         qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
         qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);

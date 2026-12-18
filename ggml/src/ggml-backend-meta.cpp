@@ -722,6 +722,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis != concat_axis) {
             return src_ss[0];
         }
+        if (src_ss[0].axis == concat_axis && src_ss[1].axis == concat_axis) {
+            // Allow concatenating two tensors split along concat_axis with identical per-device ratios.
+            return {concat_axis, {0}, {1}, 1};
+        }
         return handle_generic(src_ss, /*scalar_only =*/ true);
     };
 
@@ -852,6 +856,29 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                     return {src_ss[0].axis, {0}, {1}, 1};
                 }
                 return src_ss[0];
+            }
+        }
+        if (axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[0].n_segments > 1 &&
+                tensor->nb[0] == tensor->src[0]->nb[0] &&
+                tensor->nb[1] == (size_t) tensor->ne[0] * tensor->nb[0] &&
+                tensor->nb[2] == (size_t) tensor->ne[1] * tensor->nb[1] &&
+                tensor->ne[3] == tensor->src[0]->ne[1] * tensor->src[0]->ne[2] &&
+                tensor->nb[3] == tensor->src[0]->nb[1]) {
+            const int64_t off_el = (int64_t) (tensor->view_offs / tensor->src[0]->nb[0]);
+            const int64_t slice_w = tensor->ne[0] * tensor->ne[1];
+            int64_t seg_pos = 0;
+            for (size_t seg = 0; seg < src_ss[0].n_segments; ++seg) {
+                int64_t seg_w = 0;
+                for (size_t j = 0; j < n_bufs; ++j) {
+                    seg_w += src_ss[0].ne[seg*n_bufs + j];
+                }
+                const int64_t seg_span = seg_w * src_ss[0].nr[seg];
+                if (seg_w > 0 && slice_w == seg_w && off_el >= seg_pos &&
+                        off_el + slice_w * tensor->ne[2] <= seg_pos + seg_span &&
+                        (off_el - seg_pos) % seg_w == 0) {
+                    return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
+                }
+                seg_pos += seg_span;
             }
         }
         if (ggml_is_contiguous(tensor) && ggml_is_contiguous(tensor->src[0])) {
@@ -1014,12 +1041,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
     auto handle_ssm_conv = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
         GGML_ASSERT(tensor->src[2] == nullptr || src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         if (src_ss[0].axis == src_ss[1].axis) {
-            const uint32_t nr = (src_ss[1].n_segments == 1) ? src_ss[1].nr[0] : 1;
-            if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0) {
-                return {GGML_BACKEND_SPLIT_AXIS_1, {0}, {nr}, 1};
-            }
-            if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1) {
-                return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {nr}, 1};
+            if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 || src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1) {
+                ggml_backend_meta_split_state ret = src_ss[1];
+                ret.axis = (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0) ? GGML_BACKEND_SPLIT_AXIS_1 : GGML_BACKEND_SPLIT_AXIS_0;
+                return ret;
             }
         }
         return handle_generic(src_ss, /*scalar_only =*/ false);
@@ -1422,7 +1447,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 split_state = {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
             } break;
         }
-        if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
+        if (split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS && split_state.n_segments == 1) {
             if (tensor->ne[split_state.axis] == 0) {
                 return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
             }

@@ -683,7 +683,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     has_il_nc = true;
                 }
             }
-            static const bool split_nc_gdp = getenv("LLAMA_NEMOCHONK_SPLIT_GDP") ? atoi(getenv("LLAMA_NEMOCHONK_SPLIT_GDP")) != 0 : false;
+            static const bool split_nc_gdp = getenv("LLAMA_NEMOCHONK_SPLIT_GDP") ? atoi(getenv("LLAMA_NEMOCHONK_SPLIT_GDP")) != 0 : true;
             if (has_il_nc && hparams.is_recr(il_nc)) {
                 if (!split_nc_gdp) {
                     if (std::regex_match(tensor_name, pattern_q_weight) ||
@@ -877,8 +877,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return {{hd, (uint32_t) (1 + r)}, {hv, (uint32_t) r}};
             }
             if (std::regex_match(tensor_name, pattern_r_cache)) {
+                static const bool use_single_conv = getenv("LLAMA_NEMOCHONK_SINGLE_CONV") ? atoi(getenv("LLAMA_NEMOCHONK_SINGLE_CONV")) != 0 : true;
                 const int64_t ch = (1 + r) * hd + r * hv;
                 const int64_t n_conv = hparams.ssm_d_conv - 1;
+                if (use_single_conv) {
+                    if (tensor->ne[axis] == n_conv * ch) {
+                        return {{n_conv * ch, 1}};
+                    }
+                    GGML_ASSERT(tensor->ne[axis] % ch == 0);
+                    return {{ch, (uint32_t) (tensor->ne[axis] / ch)}};
+                }
                 if (tensor->ne[axis] == n_conv * ch) {
                     return {{n_conv * hd, (uint32_t) (1 + r)}, {n_conv * hv, (uint32_t) r}};
                 }
@@ -1110,10 +1118,14 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     return {gran_h * d, gran_h * v};
                 }
                 if (std::regex_match(tensor_name, pattern_r_cache)) {
+                    static const bool use_single_conv = getenv("LLAMA_NEMOCHONK_SINGLE_CONV") ? atoi(getenv("LLAMA_NEMOCHONK_SINGLE_CONV")) != 0 : true;
                     const int64_t r = hparams.ssm_householder_count;
                     const int64_t ch = (1 + r) * h * d + r * h * v;
                     const int64_t n_conv = hparams.ssm_d_conv - 1;
                     const int64_t mult = (tensor->ne[0] == n_conv * ch) ? n_conv : 1;
+                    if (use_single_conv) {
+                        return {gran_h * ((1 + r) * d + r * v) * mult};
+                    }
                     return {gran_h * d * mult, gran_h * v * mult};
                 }
                 if (std::regex_match(tensor_name, pattern_ssm_alpha) ||

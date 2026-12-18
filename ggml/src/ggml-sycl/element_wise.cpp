@@ -1215,6 +1215,99 @@ void ggml_sycl_op_scale_tanh_scale_fused(ggml_backend_sycl_context & ctx, const 
     }
 }
 
+void ggml_sycl_op_scale_tanh_scale_relu_sqr_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * src,
+                                                  ggml_tensor * dst, float s0, float s1, bool do_sqr) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(src->nb[0] == sizeof(float));
+
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    const int64_t total = ne0 * ne1 * ne2 * ne3;
+    if (total == 0) {
+        return;
+    }
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    queue_ptr stream = ctx.stream();
+    float * d_data = (float *) dst->data;
+
+    constexpr int64_t block_size = 256;
+
+    if (ggml_is_contiguous(src)) {
+        const float * x_data = (const float *) src->data;
+        if ((total & 3) == 0 && ((uintptr_t) x_data % 16) == 0 && ((uintptr_t) d_data % 16) == 0) {
+            const int64_t total4 = total / 4;
+            const int64_t n_blocks = (total4 + block_size - 1) / block_size;
+            const sycl::float4 * x4 = (const sycl::float4 *) x_data;
+            sycl::float4 *       d4 = (sycl::float4 *) d_data;
+            stream->parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+                [=](sycl::nd_item<1> item) {
+                    const int64_t i = (int64_t) item.get_global_id(0);
+                    if (i >= total4) {
+                        return;
+                    }
+                    const sycl::float4 v = x4[i];
+                    sycl::float4 o;
+                    auto fn = [=](float f) -> float {
+                        if (f <= 0.0f) {
+                            return 0.0f;
+                        }
+                        const float t = s1 * op_tanh(f * s0);
+                        return do_sqr ? (t * t) : t;
+                    };
+                    o.x() = fn(v.x());
+                    o.y() = fn(v.y());
+                    o.z() = fn(v.z());
+                    o.w() = fn(v.w());
+                    d4[i] = o;
+                });
+        } else {
+            const int64_t n_blocks = (total + block_size - 1) / block_size;
+            stream->parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+                [=](sycl::nd_item<1> item) {
+                    const int64_t i = (int64_t) item.get_global_id(0);
+                    if (i >= total) {
+                        return;
+                    }
+                    const float f = x_data[i];
+                    if (f <= 0.0f) {
+                        d_data[i] = 0.0f;
+                    } else {
+                        const float t = s1 * op_tanh(f * s0);
+                        d_data[i] = do_sqr ? (t * t) : t;
+                    }
+                });
+        }
+    } else {
+        const int64_t n_blocks = (total + block_size - 1) / block_size;
+        const char * x_data = (const char *) src->data;
+        const size_t x_nb1 = src->nb[1], x_nb2 = src->nb[2], x_nb3 = src->nb[3];
+        stream->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(n_blocks * block_size), sycl::range<1>(block_size)),
+            [=](sycl::nd_item<1> item) {
+                const int64_t i = (int64_t) item.get_global_id(0);
+                if (i >= total) {
+                    return;
+                }
+                const int64_t i0 = i % ne0;
+                const int64_t i1 = (i / ne0) % ne1;
+                const int64_t i2 = (i / (ne0 * ne1)) % ne2;
+                const int64_t i3 = i / (ne0 * ne1 * ne2);
+                const float f = *((const float *) (x_data + i1 * x_nb1 + i2 * x_nb2 + i3 * x_nb3) + i0);
+                if (f <= 0.0f) {
+                    d_data[i] = 0.0f;
+                } else {
+                    const float t = s1 * op_tanh(f * s0);
+                    d_data[i] = do_sqr ? (t * t) : t;
+                }
+            });
+    }
+}
+
+
 __dpct_inline__ float ggml_sycl_op_swiglu_oai_single(float x, float g, float alpha = 1.702f, float limit = 7.0f) {
     x = sycl::fmin(x, limit);
     g = sycl::fmax(sycl::fmin(g, limit), -limit);

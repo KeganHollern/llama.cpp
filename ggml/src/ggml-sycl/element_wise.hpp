@@ -152,6 +152,9 @@ void ggml_sycl_op_situ_fused(ggml_backend_sycl_context & ctx, const ggml_tensor 
 void ggml_sycl_op_scale_tanh_scale_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * src,
                                          ggml_tensor * dst, float s0, float s1);
 
+void ggml_sycl_op_scale_tanh_scale_relu_sqr_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * src,
+                                                  ggml_tensor * dst, float s0, float s1, bool do_sqr);
+
 // Fused UNARY(tanh|sigmoid|silu) + MUL + ADD/SUB:
 //   sub_mode == 0: dst = acc + op(x) * scale
 //   sub_mode == 1: dst = acc - op(x) * scale
