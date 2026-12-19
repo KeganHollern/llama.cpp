@@ -6402,12 +6402,23 @@ static bool reorder_qw(const ggml_tensor * src0, dpct::queue_ptr stream) {
 }
 
 static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_tensor * dst) {
-    return g_ggml_sycl_enable_optimize && //allow optimize, controlled by $GGML_SYCL_ENABLE_OPT
-           ctx.opt_feature.reorder &&      //allow this device due to good perf, skip the devices with bad perf.
-           dst->op == GGML_OP_MUL_MAT &&   //limit to some supported cases of Q4_0, to do for more cases.
-           // ne[1] <= 8 so multi-column decode (spec / MTP verify) also bootstraps the reorder;
-           // all reorderable types have a _switch_ncols kernel.
-           dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
+    if (!g_ggml_sycl_enable_optimize || //allow optimize, controlled by $GGML_SYCL_ENABLE_OPT
+        !ctx.opt_feature.reorder ||      //allow this device due to good perf, skip the devices with bad perf.
+        dst->op != GGML_OP_MUL_MAT ||
+        dst->src[1]->ne[2] != 1 || dst->src[1]->ne[3] != 1) {
+        return false;
+    }
+    const int64_t ncols = dst->src[1]->ne[1];
+    if (ncols <= 8) {
+        return true;
+    }
+    // Also bootstrap reorder for XMX-sized batches (e.g. DFlash2 bs=16 draft/verify, DDTree M=17..80)
+    // so models that never see ne[1] <= 8 still switch into the reordered Xe2 XMX kernel.
+    const ggml_tensor * src0 = dst->src[0];
+    return src0 && ggml_sycl_xmx_enabled(ctx.device) && ggml_sycl_xmx_supports_type(src0->type) &&
+           ggml_sycl_supports_reorder_mmvq(src0->type) &&
+           ncols <= g_ggml_sycl_xmx_max_cols &&
+           src0->ne[0] >= 4 * QK_K && src0->ne[0] % QK_K == 0;
 }
 
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
@@ -6538,7 +6549,8 @@ static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_t
     const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
     return ggml_sycl_xmx_enabled(device) && ggml_sycl_xmx_supports_type(src0->type) && extra &&
            extra->optimized_feature.reorder && src1->ne[1] <= g_ggml_sycl_xmx_max_cols && src1->ne[2] == 1 &&
-           src1->ne[3] == 1;
+           src1->ne[3] == 1 &&
+           (src1->ne[1] <= 8 || (src0->ne[0] >= 4 * QK_K && src0->ne[0] % QK_K == 0));
 #else
     GGML_UNUSED(device);
     GGML_UNUSED(src0);
@@ -6616,6 +6628,14 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
         use_dequantize_mul_mat_vec = use_dequantize_mul_mat_vec && ggml_sycl_src1_f16_ok(dst);
     }
 #endif
+
+    // Bootstrap reorder before checking can_use_xmx_batch() for ne[1] in (MMVQ_MAX_BATCH_SIZE..xmx_max_cols].
+    if (!split && !g_ggml_sycl_prioritize_dmmv && ggml_is_quantized(src0->type) &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->ne[1] > MMVQ_MAX_BATCH_SIZE && src1->ne[1] <= g_ggml_sycl_xmx_max_cols &&
+        should_reorder_tensor(ctx, dst)) {
+        opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
+    }
 
     bool use_mul_mat_vec_q = can_use_mul_mat_vec_q(ctx.device, src0, src1, dst);
 
