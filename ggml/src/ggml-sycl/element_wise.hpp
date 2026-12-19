@@ -137,7 +137,8 @@ void ggml_sycl_trunc(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 void ggml_sycl_arange(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
 // fused UNARY(silu|sigmoid|softplus) + MUL; see ggml_sycl_can_fuse() for the accepted shapes
-void ggml_sycl_op_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
+void ggml_sycl_op_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+                                  const ggml_sycl_q8_1_emit_spec * q8_spec = nullptr, bool * q8_emitted = nullptr);
 
 // fused f32 ADD + UNARY(silu|sigmoid|softplus) + MUL with the bias and the scale broadcast
 // over dim 0; see ggml_sycl_can_fuse() for the accepted shapes

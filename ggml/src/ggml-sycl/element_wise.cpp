@@ -1022,7 +1022,74 @@ static void dispatch_fused_unary_op(ggml_unary_op uop, F && launch) {
 
 // dst = op(unary_node->src[0]) * other, written straight to the MUL output, saving the
 // standalone unary launch. Preconditions come from ggml_sycl_can_fuse(); re-asserted here.
-void ggml_sycl_op_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
+template <bool Q8_SOA, typename Op>
+static void unary_mul_q8_f32_sycl(
+        const float * x, const float * g, float * dst, void * q8_out,
+        const int ncols, const int nrows, const int kx_padded,
+        queue_ptr stream, Op op) {
+    const int n4 = ncols / 4;
+    constexpr int WG = 256;
+    const int wg_per_row = (n4 + WG - 1) / WG;
+    const sycl::range<2> global_dims((size_t) nrows, (size_t) wg_per_row * WG);
+    const sycl::range<2> local_dims(1, WG);
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<2>(global_dims, local_dims),
+            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const int row  = (int) item.get_global_id(0);
+                const int i_f4 = (int) item.get_global_id(1);
+                if (i_f4 >= n4) {
+                    return;
+                }
+                const sycl::float4 xv = ((const sycl::float4 *) (x + (size_t) row * ncols))[i_f4];
+                const sycl::float4 gv = ((const sycl::float4 *) (g + (size_t) row * ncols))[i_f4];
+                const sycl::float4 r(op(xv.x()) * gv.x(), op(xv.y()) * gv.y(),
+                                     op(xv.z()) * gv.z(), op(xv.w()) * gv.w());
+                ((sycl::float4 *) (dst + (size_t) row * ncols))[i_f4] = r;
+
+                float bsum = r.x() + r.y() + r.z() + r.w();
+                float bmax = sycl::fmax(sycl::fmax(sycl::fabs(r.x()), sycl::fabs(r.y())),
+                                        sycl::fmax(sycl::fabs(r.z()), sycl::fabs(r.w())));
+                const auto sg = item.get_sub_group();
+                bsum += sycl::permute_group_by_xor(sg, bsum, 1);
+                bsum += sycl::permute_group_by_xor(sg, bsum, 2);
+                bsum += sycl::permute_group_by_xor(sg, bsum, 4);
+                bmax  = sycl::fmax(bmax, sycl::permute_group_by_xor(sg, bmax, 1));
+                bmax  = sycl::fmax(bmax, sycl::permute_group_by_xor(sg, bmax, 2));
+                bmax  = sycl::fmax(bmax, sycl::permute_group_by_xor(sg, bmax, 4));
+
+                const float qd = (bmax == 0.0f) ? 1.0f : (bmax / 127.0f);
+                const sycl::vec<int8_t, 4> q4(
+                    (int8_t) sycl::round(r.x() / qd),
+                    (int8_t) sycl::round(r.y() / qd),
+                    (int8_t) sycl::round(r.z() / qd),
+                    (int8_t) sycl::round(r.w() / qd));
+                const float d_out   = (bmax == 0.0f) ? 0.0f : qd;
+                const int   blk     = i_f4 >> 3;
+                const int   off     = (i_f4 & 7) << 2;
+                const bool  is_head = ((i_f4 & 7) == 0);
+                if constexpr (Q8_SOA) {
+                    const size_t row_off = (size_t) row * (size_t) (kx_padded / QK8_1) * sizeof(block_q8_1);
+                    char *       rptr    = (char *) q8_out + row_off;
+                    *reinterpret_cast<sycl::vec<int8_t, 4> *>(rptr + (size_t) blk * QK8_1 + off) = q4;
+                    if (is_head) {
+                        *reinterpret_cast<sycl::half2 *>(rptr + (size_t) ncols + (size_t) blk * sizeof(sycl::half2)) =
+                            sycl::half2(sycl::half(d_out), sycl::half(bsum));
+                    }
+                } else {
+                    block_q8_1 * qp       = (block_q8_1 *) q8_out;
+                    const size_t block_id = (size_t) blk + (size_t) row * (size_t) (kx_padded / QK8_1);
+                    *reinterpret_cast<sycl::vec<int8_t, 4> *>(&qp[block_id].qs[off]) = q4;
+                    if (is_head) {
+                        qp[block_id].ds = sycl::half2(sycl::half(d_out), sycl::half(bsum));
+                    }
+                }
+            });
+    });
+}
+
+void ggml_sycl_op_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node,
+                                  const ggml_sycl_q8_1_emit_spec * q8_spec, bool * q8_emitted) {
     scope_op_debug_print scope_dbg_print(__func__, mul_node, /*num_src=*/2);
 
     const ggml_tensor * x = unary_node->src[0];
@@ -1039,8 +1106,35 @@ void ggml_sycl_op_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor *
     queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
 
+    if (q8_emitted) {
+        *q8_emitted = false;
+    }
+
     const int64_t k = ggml_nelements(mul_node);
     const int64_t n = mul_node->ne[0];
+    const int64_t nrows = ggml_nrows(mul_node);
+
+    if (mul_node->type == GGML_TYPE_F32 && q8_spec != nullptr && q8_spec->buf != nullptr &&
+        (q8_spec->slot_idx == 0 || q8_spec->slot_idx == 1) &&
+        n == q8_spec->kx && nrows == q8_spec->nrows &&
+        n % 64 == 0 && (n / 4) % WARP_SIZE == 0 && (q8_spec->kx_padded % QK8_1) == 0 &&
+        ggml_is_contiguous(x) && ggml_is_contiguous(g) &&
+        ((uintptr_t) x->data % 16) == 0 && ((uintptr_t) g->data % 16) == 0 && ((uintptr_t) mul_node->data % 16) == 0) {
+        const auto dispatch_q8 = [&](auto op) {
+            if (q8_spec->slot_idx == 1) {
+                unary_mul_q8_f32_sycl<true>((const float *) x->data, (const float *) g->data, (float *) mul_node->data,
+                                            q8_spec->buf, (int) n, (int) nrows, (int) q8_spec->kx_padded, main_stream, op);
+            } else {
+                unary_mul_q8_f32_sycl<false>((const float *) x->data, (const float *) g->data, (float *) mul_node->data,
+                                             q8_spec->buf, (int) n, (int) nrows, (int) q8_spec->kx_padded, main_stream, op);
+            }
+        };
+        dispatch_fused_unary_op(ggml_get_unary_op(unary_node), dispatch_q8);
+        if (q8_emitted) {
+            *q8_emitted = true;
+        }
+        return;
+    }
 
     const auto dispatch_type = [&](auto op) {
         switch (mul_node->type) {

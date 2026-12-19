@@ -321,4 +321,17 @@ bool ggml_sycl_mul_mat_vec_q8_0_relu_clamp_sqr_xmx(
     float           k1,
     dpct::queue_ptr stream);
 
+bool ggml_sycl_mul_mat_vec_q_multi_xmx(
+    int             device,
+    enum ggml_type  src0_type,
+    const void *    vx0, const void * vx1, const void * vx2, const void * vx3,
+    const void *    vy,
+    float *         dst0, float * dst1, float * dst2, float * dst3,
+    int             ncols,
+    int             nrows0, int nrows1, int nrows2, int nrows3,
+    int             ldd0, int ldd1, int ldd2, int ldd3,
+    int             ncols_dst,
+    int             stride_col_y_bytes,
+    dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_MMVQ_HPP

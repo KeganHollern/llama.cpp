@@ -1359,7 +1359,7 @@ static void add_rms_norm_mul_f32_sycl(const float * a,
     const sycl::range<3> global_dims(1, 1, nrows);
     const sycl::range<3> block_dims(1, 1, work_group_size);
     stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(2 * (work_group_size / WARP_SIZE)), cgh);
         cgh.parallel_for(sycl::nd_range<3>(global_dims * block_dims, block_dims),
                          [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                              add_rms_norm_mul_f32<Q8_MODE>(a, b, sum, mul, dst, ncols, eps, item_ct1, get_pointer(s_sum),
@@ -2910,4 +2910,194 @@ void ggml_sycl_op_wide_res_write_step_fused(
                 }
             });
     });
+}
+
+// Fused post-norm + residual add + pre-norm (+ optional Q8_1 emit) in 1 kernel launch:
+//   res_out  = res_in + rms_norm(x, eps1) * post_w
+//   norm_out = rms_norm(res_out, eps2) * pre_w
+// Holds x and res_out in registers (<= 2 float4/thread, ncols <= 8*wg) so aliasing res_out/norm_out
+// with x or res_in is safe after the barriers.
+template <int Q8_MODE = 0>
+static void post_norm_add_pre_norm_mul_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ post_w,
+        const float * __restrict__ res_in,
+        float * __restrict__       res_out,
+        const float * __restrict__ pre_w,
+        float * __restrict__       norm_out,
+        const int                  ncols,
+        const float                eps1,
+        const float                eps2,
+        const sycl::nd_item<3> &   item_ct1,
+        float *                    s_sum,
+        const int                  block_size,
+        void *                     q8_out,
+        const int                  kx_padded) {
+    const int row = item_ct1.get_group(2);
+    const int tid = item_ct1.get_local_id(2);
+    const int n4  = ncols / 4;
+
+    const sycl::float4 * x4      = (const sycl::float4 *) (x + (size_t) row * ncols);
+    const sycl::float4 * pw4     = (const sycl::float4 *) post_w;
+    const sycl::float4 * ri4     = (const sycl::float4 *) (res_in + (size_t) row * ncols);
+    sycl::float4 *       ro4     = (sycl::float4 *) (res_out + (size_t) row * ncols);
+    const sycl::float4 * nw4     = (const sycl::float4 *) pre_w;
+    sycl::float4 *       no4     = (sycl::float4 *) (norm_out + (size_t) row * ncols);
+
+    sycl::float4 vx[2];
+    float tmp1 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = tid + k * block_size;
+        if (i < n4) {
+            vx[k] = x4[i];
+            tmp1 += sycl::dot(vx[k], vx[k]);
+        }
+    }
+
+    const auto sg = item_ct1.get_sub_group();
+    const int warp_id = (int) sg.get_group_linear_id();
+    const int lane_id = (int) sg.get_local_linear_id();
+    const int n_warps = block_size / WARP_SIZE;
+    tmp1 = warp_reduce_sum(tmp1, item_ct1);
+    if (lane_id == 0) {
+        s_sum[warp_id] = tmp1;
+    }
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    float w1 = 0.0f;
+    for (int idx = lane_id; idx < n_warps; idx += WARP_SIZE) {
+        w1 += s_sum[idx];
+    }
+    w1 = warp_reduce_sum(w1, item_ct1);
+    const float scale1 = sycl::rsqrt(w1 / (float) ncols + eps1);
+
+    sycl::float4 vr[2];
+    float tmp2 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = tid + k * block_size;
+        if (i < n4) {
+            vr[k] = ri4[i] + (scale1 * vx[k]) * pw4[i];
+            tmp2 += sycl::dot(vr[k], vr[k]);
+        }
+    }
+
+    tmp2 = warp_reduce_sum(tmp2, item_ct1);
+    if (lane_id == 0) {
+        s_sum[n_warps + warp_id] = tmp2;
+    }
+    item_ct1.barrier(sycl::access::fence_space::local_space);
+    float w2 = 0.0f;
+    for (int idx = lane_id; idx < n_warps; idx += WARP_SIZE) {
+        w2 += s_sum[n_warps + idx];
+    }
+    w2 = warp_reduce_sum(w2, item_ct1);
+    const float scale2 = sycl::rsqrt(w2 / (float) ncols + eps2);
+
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = tid + k * block_size;
+        if (i < n4) {
+            const sycl::float4 u = (scale2 * vr[k]) * nw4[i];
+            ro4[i] = vr[k];
+            no4[i] = u;
+            if constexpr (Q8_MODE == 1) {
+                rms_norm_write_q8_1_float4<false>(u, q8_out, row, ncols, kx_padded, i, item_ct1);
+            } else if constexpr (Q8_MODE == 2) {
+                rms_norm_write_q8_1_float4<true>(u, q8_out, row, ncols, kx_padded, i, item_ct1);
+            }
+        }
+    }
+}
+
+template <int Q8_MODE = 0>
+static void post_norm_add_pre_norm_mul_f32_sycl(
+        const float * x, const float * post_w, const float * res_in,
+        float * res_out, const float * pre_w, float * norm_out,
+        const int ncols, const int nrows, const float eps1, const float eps2,
+        queue_ptr stream, int device, void * q8_out = nullptr, const int kx_padded = 0) {
+    const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
+    GGML_ASSERT(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+    const sycl::range<3> global_dims(1, 1, nrows);
+    const sycl::range<3> block_dims(1, 1, work_group_size);
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_sum(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
+        cgh.parallel_for(sycl::nd_range<3>(global_dims * block_dims, block_dims),
+                         [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                             post_norm_add_pre_norm_mul_f32<Q8_MODE>(
+                                 x, post_w, res_in, res_out, pre_w, norm_out,
+                                 ncols, eps1, eps2, item_ct1, get_pointer(s_sum),
+                                 work_group_size, q8_out, kx_padded);
+                         });
+    });
+}
+
+bool ggml_sycl_op_post_norm_add_pre_norm_fused(
+        ggml_backend_sycl_context & ctx,
+        ggml_tensor * rms1, ggml_tensor * mul1, ggml_tensor * add,
+        ggml_tensor * rms2, ggml_tensor * mul2,
+        const ggml_sycl_q8_1_emit_spec * q8_spec, bool * q8_emitted) {
+    const ggml_tensor * x      = rms1->src[0];
+    const ggml_tensor * post_w = (mul1->src[0] == rms1) ? mul1->src[1] : mul1->src[0];
+    const ggml_tensor * res_in = (add->src[0] == mul1)  ? add->src[1]  : add->src[0];
+    const ggml_tensor * pre_w  = (mul2->src[0] == rms2) ? mul2->src[1] : mul2->src[0];
+    const int64_t ncols = add->ne[0];
+    const int     wg    = ggml_sycl_info().max_work_group_sizes[ctx.device];
+    if (add->ne[2] != 1 || add->ne[3] != 1 || ncols < 1024 || ncols % 4 != 0 || ncols > 8 * (int64_t) wg ||
+        post_w->ne[0] != ncols || post_w->ne[1] != 1 || post_w->ne[2] != 1 || post_w->ne[3] != 1 ||
+        pre_w->ne[0]  != ncols || pre_w->ne[1]  != 1 || pre_w->ne[2]  != 1 || pre_w->ne[3]  != 1) {
+        return false;
+    }
+    for (const ggml_tensor * t : { x, post_w, res_in, (const ggml_tensor *) add, pre_w, (const ggml_tensor *) mul2 }) {
+        if (!t || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || (uintptr_t) t->data % 16 != 0) {
+            return false;
+        }
+    }
+    if (!ggml_are_same_shape(x, res_in) || !ggml_are_same_shape(x, add) || !ggml_are_same_shape(x, mul2)) {
+        return false;
+    }
+    auto ov = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * ap = (const char *) a->data;
+        const char * bp = (const char *) b->data;
+        return ap < bp + ggml_nbytes(b) && bp < ap + ggml_nbytes(a);
+    };
+    if (ov(add, mul2) || ov(add, post_w) || ov(add, pre_w) || ov(mul2, post_w) || ov(mul2, pre_w)) {
+        return false;
+    }
+    float eps1 = 0.0f, eps2 = 0.0f;
+    memcpy(&eps1, rms1->op_params, sizeof(float));
+    memcpy(&eps2, rms2->op_params, sizeof(float));
+    if (!(eps1 >= 0.0f) || !(eps2 >= 0.0f)) {
+        return false;
+    }
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    if (q8_emitted) {
+        *q8_emitted = false;
+    }
+    if (q8_spec != nullptr && q8_spec->buf != nullptr && (q8_spec->slot_idx == 0 || q8_spec->slot_idx == 1) &&
+        ncols == q8_spec->kx && add->ne[1] == q8_spec->nrows &&
+        ncols % 64 == 0 && (ncols / 4) % WARP_SIZE == 0 && (q8_spec->kx_padded % QK8_1) == 0) {
+        if (q8_spec->slot_idx == 1) {
+            post_norm_add_pre_norm_mul_f32_sycl<2>(
+                (const float *) x->data, (const float *) post_w->data, (const float *) res_in->data,
+                (float *) add->data, (const float *) pre_w->data, (float *) mul2->data,
+                (int) ncols, (int) add->ne[1], eps1, eps2, ctx.stream(), ctx.device,
+                q8_spec->buf, (int) q8_spec->kx_padded);
+        } else {
+            post_norm_add_pre_norm_mul_f32_sycl<1>(
+                (const float *) x->data, (const float *) post_w->data, (const float *) res_in->data,
+                (float *) add->data, (const float *) pre_w->data, (float *) mul2->data,
+                (int) ncols, (int) add->ne[1], eps1, eps2, ctx.stream(), ctx.device,
+                q8_spec->buf, (int) q8_spec->kx_padded);
+        }
+        if (q8_emitted) {
+            *q8_emitted = true;
+        }
+        return true;
+    }
+    post_norm_add_pre_norm_mul_f32_sycl<0>(
+        (const float *) x->data, (const float *) post_w->data, (const float *) res_in->data,
+        (float *) add->data, (const float *) pre_w->data, (float *) mul2->data,
+        (int) ncols, (int) add->ne[1], eps1, eps2, ctx.stream(), ctx.device);
+    return true;
 }

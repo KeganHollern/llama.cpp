@@ -1925,6 +1925,81 @@ static void xmx_mul_mat_qkv_concat3_ncols(
     }
 }
 
+template <typename HW, typename T, int NC>
+static void xmx_mul_mat_multi_launch(
+        const void * vx0, const void * vx1, const void * vx2, const void * vx3,
+        const char * vy,
+        float * dst0, float * dst1, float * dst2, float * dst3,
+        const int ncols,
+        const int nrows0, const int nrows1, const int nrows2, const int nrows3,
+        const int ldd0, const int ldd1, const int ldd2, const int ldd3,
+        const int ncv, const int stride_y_bytes, dpct::queue_ptr stream) {
+    GGML_ASSERT(ncols % QK_K == 0);
+    constexpr int ks_max = xmx_n_split<NC>();
+    const int nt0 = (nrows0 + XMX_ROWS - 1) / XMX_ROWS;
+    const int nt1 = (nrows1 + XMX_ROWS - 1) / XMX_ROWS;
+    const int nt2 = nrows2 > 0 ? (nrows2 + XMX_ROWS - 1) / XMX_ROWS : 0;
+    const int nt3 = nrows3 > 0 ? (nrows3 + XMX_ROWS - 1) / XMX_ROWS : 0;
+    const size_t n_tiles = (size_t) (nt0 + nt1 + nt2 + nt3);
+    const int bpr    = ncols / QK_K;
+    const int rounds = (bpr + ks_max - 1) / ks_max;
+    const int ks     = (bpr + rounds - 1) / rounds;
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tiles * ks), sycl::range<1>(ks)),
+                         sycl::ext::oneapi::experimental::properties{
+                             sycl::ext::intel::experimental::grf_size<xmx_grf<T, NC, false>()> },
+                         [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
+                             const int wg = (int) it.get_group(0);
+                             const void * vx;
+                             float * d;
+                             int nr;
+                             int ldd;
+                             int tile;
+                             if (wg < nt0) {
+                                 vx = vx0; d = dst0; nr = nrows0; ldd = ldd0; tile = wg;
+                             } else if (wg < nt0 + nt1) {
+                                 vx = vx1; d = dst1; nr = nrows1; ldd = ldd1; tile = wg - nt0;
+                             } else if (wg < nt0 + nt1 + nt2) {
+                                 vx = vx2; d = dst2; nr = nrows2; ldd = ldd2; tile = wg - nt0 - nt1;
+                             } else {
+                                 vx = vx3; d = dst3; nr = nrows3; ldd = ldd3; tile = wg - nt0 - nt1 - nt2;
+                             }
+                             xmx_mul_mat<HW, T, NC, ks_max, false, false, 0>(
+                                 vx, nullptr, vy, d, ncols, nr, ncv, stride_y_bytes, ldd, 0,
+                                 tile, (int) it.get_local_id(0), ks);
+                         });
+    });
+}
+
+template <typename T, typename HW = ggml_sycl_xmx::xe2>
+static void xmx_mul_mat_multi_ncols(
+        const void * vx0, const void * vx1, const void * vx2, const void * vx3,
+        const char * vy,
+        float * dst0, float * dst1, float * dst2, float * dst3,
+        const int ncols,
+        const int nrows0, const int nrows1, const int nrows2, const int nrows3,
+        const int ldd0, const int ldd1, const int ldd2, const int ldd3,
+        const int ncols_dst, const int stride_y_bytes, dpct::queue_ptr stream) {
+    for (int c0 = 0; c0 < ncols_dst; c0 += XMX_CHUNK) {
+        const int    n  = std::min(XMX_CHUNK, ncols_dst - c0);
+        const char * y  = vy + (size_t) c0 * stride_y_bytes;
+        float *      d0 = dst0 + (size_t) c0 * ldd0;
+        float *      d1 = dst1 + (size_t) c0 * ldd1;
+        float *      d2 = dst2 ? (dst2 + (size_t) c0 * ldd2) : nullptr;
+        float *      d3 = dst3 ? (dst3 + (size_t) c0 * ldd3) : nullptr;
+        const int    nc = n > 32 ? 64 : (n > 16 ? 32 : (n > 8 ? 16 : n));
+        switch (nc) {
+#define XMX_MULTI_CASE(N)     case N: xmx_mul_mat_multi_launch<HW, T, N>(vx0, vx1, vx2, vx3, y, d0, d1, d2, d3, ncols, nrows0, nrows1, nrows2, nrows3, ldd0, ldd1, ldd2, ldd3, n, stride_y_bytes, stream); break
+            XMX_MULTI_CASE(1); XMX_MULTI_CASE(2); XMX_MULTI_CASE(3); XMX_MULTI_CASE(4);
+            XMX_MULTI_CASE(5); XMX_MULTI_CASE(6); XMX_MULTI_CASE(7); XMX_MULTI_CASE(8);
+            XMX_MULTI_CASE(16); XMX_MULTI_CASE(32); XMX_MULTI_CASE(64);
+#undef XMX_MULTI_CASE
+            default:
+                GGML_ABORT("unsupported ncols_dst=%d for XMX multi", n);
+        }
+    }
+}
+
 template <typename HW, typename T, int NC, int EP_OP>
 static void xmx_mul_mat_epilogue_launch(
         const void * vx, const char * vy, float * dst,

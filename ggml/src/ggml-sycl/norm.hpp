@@ -89,4 +89,10 @@ void ggml_sycl_op_wide_res_write_step_fused(
     int K, int D, int T, float eps,
     const ggml_sycl_q8_1_emit_spec * q8_spec = nullptr, bool * q8_emitted = nullptr);
 
+bool ggml_sycl_op_post_norm_add_pre_norm_fused(
+    ggml_backend_sycl_context & ctx,
+    ggml_tensor * rms1, ggml_tensor * mul1, ggml_tensor * add,
+    ggml_tensor * rms2, ggml_tensor * mul2,
+    const ggml_sycl_q8_1_emit_spec * q8_spec = nullptr, bool * q8_emitted = nullptr);
+
 #endif // GGML_SYCL_NORM_HPP

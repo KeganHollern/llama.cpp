@@ -4346,3 +4346,51 @@ bool ggml_sycl_mul_mat_vec_q8_0_relu_clamp_sqr_xmx(
     return false;
 #endif
 }
+
+bool ggml_sycl_mul_mat_vec_q_multi_xmx(
+    int             device,
+    enum ggml_type  src0_type,
+    const void *    vx0, const void * vx1, const void * vx2, const void * vx3,
+    const void *    vy,
+    float *         dst0, float * dst1, float * dst2, float * dst3,
+    int             ncols,
+    int             nrows0, int nrows1, int nrows2, int nrows3,
+    int             ldd0, int ldd1, int ldd2, int ldd3,
+    int             ncols_dst,
+    int             stride_col_y_bytes,
+    dpct::queue_ptr stream) {
+#ifdef GGML_SYCL_MMVQ_HAS_XMX
+    if (!ggml_sycl_xmx_enabled(device) ||
+        (src0_type != GGML_TYPE_Q4_K && src0_type != GGML_TYPE_Q8_0) ||
+        ncols < 4 * QK_K ||
+        ncols_dst < ggml_sycl_xmx_min_cols(src0_type) || ncols_dst > g_ggml_sycl_xmx_max_cols) {
+        return false;
+    }
+    if (!ggml_sycl_esimd::xmx_supported(vx0, ncols) || !ggml_sycl_esimd::xmx_supported(vx1, ncols) ||
+        (vx2 && !ggml_sycl_esimd::xmx_supported(vx2, ncols)) ||
+        (vx3 && !ggml_sycl_esimd::xmx_supported(vx3, ncols)) ||
+        (uintptr_t) vy % 64 != 0 || stride_col_y_bytes % 16 != 0) {
+        return false;
+    }
+    if (src0_type == GGML_TYPE_Q4_K) {
+        ggml_sycl_esimd::xmx_mul_mat_multi_ncols<ggml_sycl_esimd::xmx_traits_q4_k<false>>(
+            vx0, vx1, vx2, vx3, (const char *) vy, dst0, dst1, dst2, dst3,
+            ncols, nrows0, nrows1, nrows2, nrows3, ldd0, ldd1, ldd2, ldd3,
+            ncols_dst, stride_col_y_bytes, stream);
+        return true;
+    }
+    if (src0_type == GGML_TYPE_Q8_0) {
+        ggml_sycl_esimd::xmx_mul_mat_multi_ncols<ggml_sycl_esimd::xmx_traits_q8_0<false>>(
+            vx0, vx1, vx2, vx3, (const char *) vy, dst0, dst1, dst2, dst3,
+            ncols, nrows0, nrows1, nrows2, nrows3, ldd0, ldd1, ldd2, ldd3,
+            ncols_dst, stride_col_y_bytes, stream);
+        return true;
+    }
+    return false;
+#else
+    GGML_UNUSED_VARS(device, src0_type, vx0, vx1, vx2, vx3, vy, dst0, dst1, dst2, dst3,
+                     ncols, nrows0, nrows1, nrows2, nrows3, ldd0, ldd1, ldd2, ldd3,
+                     ncols_dst, stride_col_y_bytes, stream);
+    return false;
+#endif
+}
