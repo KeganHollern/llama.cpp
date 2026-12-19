@@ -2001,19 +2001,28 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 const char * e = std::getenv("LLAMA_DFLASH2_DYN_TEMP_GAMMA");
                 return e ? (float) std::atof(e) : 0.95f;
             }();
-            static const float dyn_c0 = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DYN_C0");
-                return e ? (float) std::atof(e) : 11.9f;
-            }();
-            static const float dyn_c1 = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DYN_C1");
-                return e ? (float) std::atof(e) : 0.68f;
-            }();
-            // Discrete verify draft lengths L (default 4 hot shapes: 3, 5, 7, 13 => T = 4, 6, 8, 14)
-            static const uint32_t dyn_mask = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DYN_MASK");
-                return e ? (uint32_t) std::strtoul(e, nullptr, 0) : ((1u<<3)|(1u<<5)|(1u<<7));
-            }();
+            // Detect dense Muse Glimmer target (piecewise-flat verify cost: M<=8 VRAM-BW-bound, M>8 XMX compute).
+            // Leaves Qwen4 MoE defaults 100% untouched.
+            const llama_model * model_tgt_cur = params.ctx_tgt ? llama_get_model(params.ctx_tgt) : nullptr;
+            char tgt_arch_buf[64] = {};
+            const bool is_dense_muse = (model_tgt_cur != nullptr &&
+                llama_model_meta_val_str(model_tgt_cur, "general.architecture", tgt_arch_buf, sizeof(tgt_arch_buf)) > 0 &&
+                std::strcmp(tgt_arch_buf, "muse-glimmer") == 0);
+            const double tgt_gib = model_tgt_cur ? (double) llama_model_size(model_tgt_cur) / (1024.0 * 1024.0 * 1024.0) : 15.0;
+
+            const char * env_c0 = std::getenv("LLAMA_DFLASH2_DYN_C0");
+            const float dyn_c0 = env_c0 ? (float) std::atof(env_c0)
+                                        : (is_dense_muse ? (float) (5.5 + 1.00 * tgt_gib) : 11.9f);
+            const char * env_c1 = std::getenv("LLAMA_DFLASH2_DYN_C1");
+            const float dyn_c1 = env_c1 ? (float) std::atof(env_c1)
+                                        : (is_dense_muse ? (float) (0.25 + 0.007 * tgt_gib) : 0.68f);
+            const auto step_cost = [&](int32_t B, float extra_c0) -> float {
+                return dyn_c0 + extra_c0 + dyn_c1 * (float) (B + 1);
+            };
+            // Discrete verify draft lengths L (Qwen4 MoE: {3, 5, 7, 13}; Dense Muse: {5, 7, 11, 15})
+            const char * env_dyn_mask = std::getenv("LLAMA_DFLASH2_DYN_MASK");
+            const uint32_t dyn_mask = env_dyn_mask ? (uint32_t) std::strtoul(env_dyn_mask, nullptr, 0)
+                                                   : (is_dense_muse ? ((1u<<5)|(1u<<7)|(1u<<11)|(1u<<15)) : ((1u<<3)|(1u<<5)|(1u<<7)));
             // Verified lossless dynamic draft truncation for temp > 0 (1 = max_prob, default ON)
             static const int dyn_sample_mode = []() {
                 const char * e = std::getenv("LLAMA_DFLASH2_DYN_SAMPLE");
@@ -2024,46 +2033,29 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 const char * e = std::getenv("LLAMA_DFLASH2_DDTREE");
                 return e ? std::atoi(e) : 1;
             }();
-            static const int ddtree_max_forks = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_FORKS");
-                return e ? std::clamp(std::atoi(e), 1, 6) : 3;
-            }();
-            static const int ddtree_max_sibs = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_SIBS");
-                return e ? std::clamp(std::atoi(e), 2, 8) : 4;
-            }();
+            const char * env_mf = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_FORKS");
+            const int ddtree_max_forks = env_mf ? std::clamp(std::atoi(env_mf), 1, 6) : (is_dense_muse ? 4 : 3);
+            const char * env_ms = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_SIBS");
+            const int ddtree_max_sibs = env_ms ? std::clamp(std::atoi(env_ms), 2, 8) : (is_dense_muse ? 5 : 4);
             static const float ddtree_min_alt_p = []() {
                 const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MIN_ALT_P");
                 return e ? (float) std::atof(e) : 0.05f;
             }();
-            static const float ddtree_margin = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MARGIN");
-                return e ? (float) std::atof(e) : 1.015f;
-            }();
-            static const uint32_t ddtree_mask = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MASK");
-                return e ? (uint32_t) std::strtoul(e, nullptr, 0) : ((1u<<3)|(1u<<5)|(1u<<7)|(1u<<13));
-            }();
-            static const float ddtree_alt_gamma = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_ALT_GAMMA");
-                return e ? (float) std::atof(e) : 0.85f;
-            }();
-            static const float ddtree_c0_pen = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_C0_PEN");
-                return e ? (float) std::atof(e) : 0.20f;
-            }();
-            static const float ddtree_max_top1 = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_TOP1");
-                return e ? (float) std::atof(e) : 0.82f;
-            }();
-            static const int ddtree_max_lin_L = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_LIN_L");
-                return e ? std::atoi(e) : 5;
-            }();
-            static const int ddtree_max_fork_depth = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_FORK_DEPTH");
-                return e ? std::atoi(e) : 3;
-            }();
+            const char * env_mrg = std::getenv("LLAMA_DFLASH2_DDTREE_MARGIN");
+            const float ddtree_margin = env_mrg ? (float) std::atof(env_mrg) : (is_dense_muse ? 1.005f : 1.015f);
+            const char * env_dm = std::getenv("LLAMA_DFLASH2_DDTREE_MASK");
+            const uint32_t ddtree_mask = env_dm ? (uint32_t) std::strtoul(env_dm, nullptr, 0)
+                                                : (is_dense_muse ? ((1u<<5)|(1u<<7)|(1u<<11)|(1u<<15)) : ((1u<<3)|(1u<<5)|(1u<<7)|(1u<<13)));
+            const char * env_ag = std::getenv("LLAMA_DFLASH2_DDTREE_ALT_GAMMA");
+            const float ddtree_alt_gamma = env_ag ? (float) std::atof(env_ag) : (is_dense_muse ? 0.90f : 0.85f);
+            const char * env_cp = std::getenv("LLAMA_DFLASH2_DDTREE_C0_PEN");
+            const float ddtree_c0_pen = env_cp ? (float) std::atof(env_cp) : (is_dense_muse ? 0.05f : 0.20f);
+            const char * env_mt = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_TOP1");
+            const float ddtree_max_top1 = env_mt ? (float) std::atof(env_mt) : (is_dense_muse ? 0.88f : 0.82f);
+            const char * env_ml = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_LIN_L");
+            const int ddtree_max_lin_L = env_ml ? std::atoi(env_ml) : (is_dense_muse ? 15 : 5);
+            const char * env_md = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_FORK_DEPTH");
+            const int ddtree_max_fork_depth = env_md ? std::atoi(env_md) : (is_dense_muse ? 4 : 3);
             static const float ddtree_long_ctx_pen = []() {
                 const char * e = std::getenv("LLAMA_DFLASH2_DDTREE_LONG_CTX_PEN");
                 return e ? (float) std::atof(e) : 0.20f;
@@ -2180,7 +2172,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     exp_tok += dyn_cum;
                     const bool shape_ok = (L == dyn_n_cand) || (L < 32 && ((dyn_mask >> L) & 1u) != 0u);
                     if (L >= min_L && shape_ok) {
-                        const float rate = exp_tok / (dyn_c0 + dyn_c1 * (float) (L + 1));
+                        const float rate = exp_tok / step_cost(L, 0.0f);
                         if (rate > best_linear_rate) {
                             best_linear_rate = rate;
                             best_L = L;
@@ -2404,7 +2396,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     const bool shape_ok = (cur_B == max_B) || (cur_B < 32 && ((ddtree_mask >> cur_B) & 1u) != 0u);
                     if (cur_B >= min_B && shape_ok) {
                         const float c_pen = (n_forks > 0) ? (ddtree_c0_pen + (dp.pos0 > 2048 ? ddtree_long_ctx_pen : 0.0f)) : 0.0f;
-                        const float rate = exp_acc_tree / (dyn_c0 + c_pen + dyn_c1 * (float) (cur_B + 1));
+                        const float rate = exp_acc_tree / step_cost(cur_B, c_pen);
                         if (rate > best_tree_rate) {
                             best_tree_rate = rate;
                             best_B         = cur_B;

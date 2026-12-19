@@ -397,11 +397,15 @@ ggml_tensor * llama_model_dflash::graph_base::build_inject() {
         const auto & layer = model.layers[il];
 
         ggml_tensor * Kcur = build_lora_mm(layer.wk, inp_g);
+        const bool shared_kv = layer.wv == nullptr;
+        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, inp_g);
+        if (!shared_kv && !layer.wk_b && !layer.wv_b) {
+            ggml_build_forward_expand(gf, Kcur);
+            ggml_build_forward_expand(gf, Vcur);
+        }
         if (layer.wk_b) {
             Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
         }
-        const bool shared_kv = layer.wv == nullptr;
-        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, inp_g);
         if (!shared_kv && layer.wv_b) {
             Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
         }
@@ -513,15 +517,20 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
         }
 
         ggml_tensor * Qcur = build_lora_mm(layer.wq, noise_norm);
+        ggml_tensor * Kcur = build_lora_mm(layer.wk, noise_norm);
+        const bool shared_kv = layer.wv == nullptr;
+        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, noise_norm);
+        if (!layer.wq_b && !layer.wk_b && (!shared_kv && !layer.wv_b)) {
+            ggml_build_forward_expand(gf, Qcur);
+            ggml_build_forward_expand(gf, Kcur);
+            ggml_build_forward_expand(gf, Vcur);
+        }
         if (layer.wq_b) {
             Qcur = ggml_add(ctx0, Qcur, layer.wq_b);
         }
-        ggml_tensor * Kcur = build_lora_mm(layer.wk, noise_norm);
         if (layer.wk_b) {
             Kcur = ggml_add(ctx0, Kcur, layer.wk_b);
         }
-        const bool shared_kv = layer.wv == nullptr;
-        ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, noise_norm);
         if (!shared_kv && layer.wv_b) {
             Vcur = ggml_add(ctx0, Vcur, layer.wv_b);
         }

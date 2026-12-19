@@ -1487,7 +1487,8 @@ template <bool BIAS> static void fattn_dpas_f16_dispatch(ggml_backend_sycl_conte
     // reaches ~95-100% of GDDR6 bandwidth. Multi-chunk launches (nrows > 32) reuse K/V in L2 across chunks,
     // where direct global loads (ST=0) with wider KG=8 tiles halve barrier/softmax overhead.
     // Decode and speculative verify (nrows <= 128 for D <= 256; nrows <= 32 for D == 512 where TK=32) use 16-byte coalesced SLM staging (ST=1).
-    const int st1_max_rows = (D <= 256) ? 128 : 32;
+    static const int st1_max_rows_d256 = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_F16_ST1_MAX_ROWS", 256);
+    const int st1_max_rows = (D <= 256) ? st1_max_rows_d256 : 32;
     if (aligned16 && (nrows <= st1_max_rows || sp_nq > 0)) {
         switch (D) {
             case 64:

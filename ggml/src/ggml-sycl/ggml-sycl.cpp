@@ -5088,6 +5088,50 @@ static void ggml_sycl_mul_mat_batched_f32(ggml_backend_sycl_context & ctx, const
     const int64_t r3   = ne13 / ne03;
     const int64_t ne23 = ne12 * ne13;
 
+    // Fast direct SYCL kernel for tiny batched F32 GEMM (avoids ~180 us oneMKL gemm_batch overhead, e.g. DFlash2 selector).
+    if (ne00 <= 512 && (ne00 % 4) == 0 && ne01 <= 32 && ne11 <= 32 && ne23 >= 1 && ne23 <= 256 &&
+        ((uintptr_t) src0_f % 16) == 0 && ((uintptr_t) src1_f % 16) == 0 &&
+        (lda % 4) == 0 && (ldb % 4) == 0 &&
+        (nb02 % 16) == 0 && (nb03 % 16) == 0 && (nb12 % 16) == 0 && (nb13 % 16) == 0) {
+        const int64_t k4     = ne00 / 4;
+        const int64_t lda4   = lda / 4;
+        const int64_t ldb4   = ldb / 4;
+        const int64_t s02_4  = nb02 / 16;
+        const int64_t s03_4  = nb03 / 16;
+        const int64_t s12_4  = nb12 / 16;
+        const int64_t s13_4  = nb13 / 16;
+        const int64_t total_out = ne23 * ne11 * ne01;
+        const sycl::float4 * a4 = (const sycl::float4 *) src0_f;
+        const sycl::float4 * b4 = (const sycl::float4 *) src1_f;
+        queue->submit([&](sycl::handler & cgh) {
+            cgh.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>((size_t) total_out * WARP_SIZE), sycl::range<1>(WARP_SIZE)),
+                [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                    const int64_t gid  = (int64_t) it.get_group(0);
+                    const int     lane = (int) it.get_local_id(0);
+                    const int64_t i0   = gid % ne01;
+                    const int64_t tmp  = gid / ne01;
+                    const int64_t i1   = tmp % ne11;
+                    const int64_t ib   = tmp / ne11;
+                    const int64_t i12  = ib % ne12;
+                    const int64_t i13  = ib / ne12;
+                    const int64_t i02  = i12 / r2;
+                    const int64_t i03  = i13 / r3;
+                    const sycl::float4 * pa = a4 + i03 * s03_4 + i02 * s02_4 + i0 * lda4;
+                    const sycl::float4 * pb = b4 + i13 * s13_4 + i12 * s12_4 + i1 * ldb4;
+                    float sum = 0.0f;
+                    for (int64_t k = lane; k < k4; k += WARP_SIZE) {
+                        sum += sycl::dot(pa[k], pb[k]);
+                    }
+                    sum = sycl::reduce_over_group(it.get_sub_group(), sum, sycl::plus<float>());
+                    if (lane == 0) {
+                        dst_f[ib * (ne1 * ne0) + i1 * ne0 + i0] = sum;
+                    }
+                });
+        });
+        return;
+    }
+
     // Broadcast of a single src0 matrix over contiguous src1 batches collapses into one 2D SGEMM.
     const bool b_flat_2d = nb11 == (size_t) ne10 * sizeof(float) &&
                            nb12 == (size_t) ne11 * nb11 &&
@@ -9188,6 +9232,239 @@ static bool ggml_sycl_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         }
     }
     return true;
+}
+
+// Helper: advance to the next non-empty compute node in cgraph, returning -1 if none.
+static int ggml_sycl_next_compute_node(const ggml_cgraph * cgraph, int start) {
+    for (int j = start; j < cgraph->n_nodes; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if ((t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_op_is_empty(t->op)) {
+            continue;
+        }
+        return j;
+    }
+    return -1;
+}
+
+// Fuse Q_norm(+RoPE) + [SET_ROWS(V)] + K_norm(+RoPE)+SET_ROWS(K) [+ SET_ROWS(V)] into ONE single SYCL launch.
+// Covers both RoPE (SWA / DFlash2 / Qwen4) and NoPE (Global layers), for F16 / F32 / Q8_0 KV caches.
+static int ggml_sycl_try_fuse_qkv_prep(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const int fuse_qkv = ggml_sycl_get_env("GGML_SYCL_FUSE_QKV_PREP", 1);
+    if (!g_ggml_sycl_enable_fusion || !fuse_qkv) {
+        return 0;
+    }
+    const int idx_q_rms = i;
+    ggml_tensor * q_rms = cgraph->nodes[idx_q_rms];
+    if (q_rms->op != GGML_OP_RMS_NORM || q_rms->type != GGML_TYPE_F32 ||
+        (q_rms->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, idx_q_rms) != 1) {
+        return 0;
+    }
+    const int idx_q_mul = ggml_sycl_next_compute_node(cgraph, idx_q_rms + 1);
+    if (idx_q_mul < 0) return 0;
+    ggml_tensor * q_mul = cgraph->nodes[idx_q_mul];
+    if (q_mul->op != GGML_OP_MUL || q_mul->type != GGML_TYPE_F32 ||
+        (q_mul->src[0] != q_rms && q_mul->src[1] != q_rms)) {
+        return 0;
+    }
+
+    int idx_q_rope = -1;
+    ggml_tensor * q_rope = nullptr;
+    ggml_tensor * q_out  = q_mul;
+    int cur_next = ggml_sycl_next_compute_node(cgraph, idx_q_mul + 1);
+    if (cur_next < 0) return 0;
+    if (cgraph->nodes[cur_next]->op == GGML_OP_ROPE && cgraph->nodes[cur_next]->src[0] == q_mul) {
+        if ((q_mul->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, idx_q_mul) != 1) {
+            return 0;
+        }
+        idx_q_rope = cur_next;
+        q_rope = cgraph->nodes[idx_q_rope];
+        q_out  = q_rope;
+        cur_next = ggml_sycl_next_compute_node(cgraph, idx_q_rope + 1);
+        if (cur_next < 0) return 0;
+    }
+    const bool has_rope = (q_rope != nullptr);
+
+    // Optional V_set between Q and K (standard build_attn order: Q -> SET_ROWS(V) -> K -> SET_ROWS(K))
+    int idx_v_mid = -1;
+    ggml_tensor * v_set_mid = nullptr;
+    if (cgraph->nodes[cur_next]->op == GGML_OP_SET_ROWS) {
+        idx_v_mid = cur_next;
+        v_set_mid = cgraph->nodes[idx_v_mid];
+        cur_next = ggml_sycl_next_compute_node(cgraph, idx_v_mid + 1);
+        if (cur_next < 0) return 0;
+    }
+
+    // K branch: RMS_NORM -> MUL [-> ROPE] -> [VIEW/RESHAPE] -> SET_ROWS
+    const int idx_k_rms = cur_next;
+    ggml_tensor * k_rms = cgraph->nodes[idx_k_rms];
+    if (k_rms->op != GGML_OP_RMS_NORM || k_rms->type != GGML_TYPE_F32 ||
+        (k_rms->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, idx_k_rms) != 1) {
+        return 0;
+    }
+    const int idx_k_mul = ggml_sycl_next_compute_node(cgraph, idx_k_rms + 1);
+    if (idx_k_mul < 0) return 0;
+    ggml_tensor * k_mul = cgraph->nodes[idx_k_mul];
+    if (k_mul->op != GGML_OP_MUL || k_mul->type != GGML_TYPE_F32 ||
+        (k_mul->src[0] != k_rms && k_mul->src[1] != k_rms) ||
+        (k_mul->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, idx_k_mul) != 1) {
+        return 0;
+    }
+
+    int idx_k_rope = -1;
+    ggml_tensor * k_rope = nullptr;
+    ggml_tensor * k_pre  = k_mul;
+    cur_next = ggml_sycl_next_compute_node(cgraph, idx_k_mul + 1);
+    if (cur_next < 0) return 0;
+    if (has_rope) {
+        if (cgraph->nodes[cur_next]->op != GGML_OP_ROPE || cgraph->nodes[cur_next]->src[0] != k_mul) {
+            return 0;
+        }
+        idx_k_rope = cur_next;
+        k_rope = cgraph->nodes[idx_k_rope];
+        if ((k_rope->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, idx_k_rope) != 1) {
+            return 0;
+        }
+        if (memcmp(q_rope->op_params, k_rope->op_params, sizeof(q_rope->op_params)) != 0 ||
+            q_rope->src[1] != k_rope->src[1] || q_rope->src[2] != k_rope->src[2]) {
+            return 0;
+        }
+        k_pre = k_rope;
+        cur_next = ggml_sycl_next_compute_node(cgraph, idx_k_rope + 1);
+        if (cur_next < 0) return 0;
+    } else if (cgraph->nodes[cur_next]->op == GGML_OP_ROPE) {
+        return 0;
+    }
+
+    const int idx_k_set = cur_next;
+    ggml_tensor * k_set = cgraph->nodes[idx_k_set];
+    if (k_set->op != GGML_OP_SET_ROWS || k_set->ne[2] != 1 || k_set->ne[3] != 1 ||
+        (k_set->type != GGML_TYPE_F16 && k_set->type != GGML_TYPE_F32 && k_set->type != GGML_TYPE_Q8_0) ||
+        k_set->src[1]->type != GGML_TYPE_I64 || !ggml_is_contiguous(k_set->src[1])) {
+        return 0;
+    }
+    const ggml_tensor * k_view = k_set->src[0];
+    if (!k_view || k_view->op != GGML_OP_VIEW || k_view->view_src != k_pre || k_view->view_offs != 0 ||
+        (k_view->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+
+    const ggml_tensor * q_x = q_rms->src[0];
+    const ggml_tensor * q_w = (q_mul->src[0] == q_rms) ? q_mul->src[1] : q_mul->src[0];
+    const ggml_tensor * k_x = k_rms->src[0];
+    const ggml_tensor * k_w = (k_mul->src[0] == k_rms) ? k_mul->src[1] : k_mul->src[0];
+    const int64_t head_dim = q_x->ne[0];
+    const int64_t n_tokens = q_x->ne[2];
+    if (q_x->type != GGML_TYPE_F32 || k_x->type != GGML_TYPE_F32 ||
+        q_w->type != GGML_TYPE_F32 || k_w->type != GGML_TYPE_F32 ||
+        q_x->ne[3] != 1 || k_x->ne[3] != 1 || k_x->ne[0] != head_dim || k_x->ne[2] != n_tokens ||
+        head_dim <= 0 || head_dim > 256 || (head_dim % 2) != 0 ||
+        q_x->nb[0] != sizeof(float) || k_x->nb[0] != sizeof(float) ||
+        q_out->nb[0] != sizeof(float) ||
+        q_w->ne[1] != 1 || q_w->ne[2] != 1 || q_w->ne[3] != 1 || !ggml_is_contiguous(q_w) ||
+        k_w->ne[1] != 1 || k_w->ne[2] != 1 || k_w->ne[3] != 1 || !ggml_is_contiguous(k_w) ||
+        k_view->ne[0] != head_dim * k_x->ne[1] || k_view->ne[1] != n_tokens ||
+        k_set->src[1]->ne[0] != n_tokens || k_set->ne[0] != head_dim * k_x->ne[1]) {
+        return 0;
+    }
+    if (k_set->type == GGML_TYPE_Q8_0 && ((head_dim % QK8_0) != 0 || head_dim > 256)) {
+        return 0;
+    }
+    if (has_rope) {
+        if (!ggml_sycl_should_fuse_rms_norm_mul_rope(q_rms, q_mul, q_rope, nullptr)) {
+            return 0;
+        }
+        const int mode = ((const int32_t *) q_rope->op_params)[2];
+        if ((mode & GGML_ROPE_TYPE_VISION) != 0) {
+            return 0;
+        }
+    } else {
+        float qe = 0.0f, ke = 0.0f;
+        memcpy(&qe, q_rms->op_params, sizeof(float));
+        memcpy(&ke, k_rms->op_params, sizeof(float));
+        if (!(qe >= 0.0f) || !(ke >= 0.0f)) return 0;
+    }
+
+    for (int j = idx_q_rms + 1; j < idx_k_set; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t == k_view && ggml_node_get_use_count(cgraph, j) != 1) {
+            return 0;
+        }
+        if (ggml_op_is_empty(t->op) && t != k_view &&
+            (t->src[0] == q_rms || t->src[0] == k_rms || t->src[0] == k_mul || (has_rope && (t->src[0] == q_mul || t->src[0] == k_rope)))) {
+            return 0;
+        }
+    }
+
+    auto validate_v = [&](ggml_tensor * vc) -> bool {
+        if (!vc || vc->op != GGML_OP_SET_ROWS || vc->type != k_set->type ||
+            vc->ne[2] != 1 || vc->ne[3] != 1 ||
+            vc->src[0]->type != GGML_TYPE_F32 || vc->src[0]->nb[0] != sizeof(float) ||
+            vc->src[0]->ne[2] != 1 || vc->src[0]->ne[3] != 1 ||
+            vc->src[0]->ne[0] <= 0 || (vc->src[0]->ne[0] % head_dim) != 0 ||
+            vc->src[0]->ne[1] != n_tokens || vc->ne[0] != vc->src[0]->ne[0] ||
+            vc->src[1]->type != GGML_TYPE_I64 || !ggml_is_contiguous(vc->src[1]) ||
+            vc->src[1]->ne[0] != n_tokens) {
+            return false;
+        }
+        if (ggml_sycl_ranges_overlap(vc->src[0]->data, ggml_nbytes(vc->src[0]), q_out->data, ggml_nbytes(q_out)) ||
+            ggml_sycl_ranges_overlap(vc->src[0]->data, ggml_nbytes(vc->src[0]), k_set->data, ggml_nbytes(k_set)) ||
+            ggml_sycl_ranges_overlap(vc->data, ggml_nbytes(vc), q_out->data, ggml_nbytes(q_out)) ||
+            ggml_sycl_ranges_overlap(vc->data, ggml_nbytes(vc), k_set->data, ggml_nbytes(k_set)) ||
+            ggml_sycl_ranges_overlap(vc->data, ggml_nbytes(vc), q_x->data, ggml_nbytes(q_x)) ||
+            ggml_sycl_ranges_overlap(vc->data, ggml_nbytes(vc), k_x->data, ggml_nbytes(k_x)) ||
+            ggml_sycl_ranges_overlap(vc->data, ggml_nbytes(vc), vc->src[0]->data, ggml_nbytes(vc->src[0]))) {
+            return false;
+        }
+        return true;
+    };
+
+    int last_idx = idx_k_set;
+    ggml_tensor * v_set = nullptr;
+    if (v_set_mid != nullptr) {
+        if (!validate_v(v_set_mid)) {
+            return 0;
+        }
+        v_set = v_set_mid;
+    } else {
+        const int idx_v_cand = ggml_sycl_next_compute_node(cgraph, idx_k_set + 1);
+        if (idx_v_cand > 0 && validate_v(cgraph->nodes[idx_v_cand])) {
+            bool v_safe = true;
+            for (int j = idx_k_set + 1; j < idx_v_cand; ++j) {
+                const ggml_tensor * t = cgraph->nodes[j];
+                if (t->src[0] == k_set || t->src[0] == q_out) {
+                    v_safe = false;
+                    break;
+                }
+            }
+            if (v_safe) {
+                v_set = cgraph->nodes[idx_v_cand];
+                last_idx = idx_v_cand;
+            }
+        }
+    }
+
+    if (ggml_sycl_ranges_overlap(q_out->data, ggml_nbytes(q_out), k_x->data, ggml_nbytes(k_x)) ||
+        ggml_sycl_ranges_overlap(q_out->data, ggml_nbytes(q_out), k_set->data, ggml_nbytes(k_set)) ||
+        ggml_sycl_ranges_overlap(q_out->data, ggml_nbytes(q_out), q_w->data, ggml_nbytes(q_w)) ||
+        ggml_sycl_ranges_overlap(q_out->data, ggml_nbytes(q_out), k_w->data, ggml_nbytes(k_w)) ||
+        ggml_sycl_ranges_overlap(k_set->data, ggml_nbytes(k_set), q_x->data, ggml_nbytes(q_x)) ||
+        ggml_sycl_ranges_overlap(k_set->data, ggml_nbytes(k_set), k_x->data, ggml_nbytes(k_x)) ||
+        ggml_sycl_ranges_overlap(k_set->data, ggml_nbytes(k_set), k_set->src[1]->data, ggml_nbytes(k_set->src[1]))) {
+        return 0;
+    }
+    if (ggml_sycl_ranges_overlap(q_out->data, ggml_nbytes(q_out), q_x->data, ggml_nbytes(q_x))) {
+        if (q_out->data != q_x->data || q_out->nb[1] != q_x->nb[1] || q_out->nb[2] != q_x->nb[2]) {
+            return 0;
+        }
+    }
+
+    ggml_sycl_op_qkv_prep_fused(ctx, q_rms, q_mul, q_rope, k_rms, k_mul, k_rope, k_set, v_set);
+    ctx.q8_1_cache.invalidate_if_overlaps(q_out->data, ggml_nbytes(q_out));
+    ctx.q8_1_cache.invalidate_if_overlaps(k_set->data, ggml_nbytes(k_set));
+    if (v_set) {
+        ctx.q8_1_cache.invalidate_if_overlaps(v_set->data, ggml_nbytes(v_set));
+    }
+    return last_idx - i;
 }
 
 static int ggml_sycl_try_fuse_rms_norm_mul_rope(ggml_backend_sycl_context & ctx, const ggml_cgraph * cgraph, int i) {
@@ -14071,6 +14348,11 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
         if (node->op == GGML_OP_RMS_NORM) {
+            const int qkv_skip = ggml_sycl_try_fuse_qkv_prep(*sycl_ctx, cgraph, i);
+            if (qkv_skip > 0) {
+                i += qkv_skip;
+                continue;
+            }
             const int qkr_skip = ggml_sycl_try_fuse_rms_norm_mul_rope(*sycl_ctx, cgraph, i);
             if (qkr_skip > 0) {
                 i += qkr_skip;

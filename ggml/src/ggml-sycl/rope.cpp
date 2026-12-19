@@ -1037,3 +1037,290 @@ void ggml_sycl_op_qsa_kpool_fuse(ggml_backend_sycl_context & ctx,
             is_neox, is_mrope, is_imrope, final_dst->type, dst_nb1, set_rows != nullptr, ctx.stream());
     }
 }
+
+// Unified 1-launch QKV-prep kernel:
+//   - Q heads [0, n_head_q): RMS_NORM(q_x) * q_w (+ optional RoPE) -> F32 q_dst
+//   - K heads [0, n_head_k): RMS_NORM(k_x) * k_w (+ optional RoPE) -> F16/F32/Q8_0 k_cache[k_idxs[tok]]
+//   - V heads [0, n_head_v): v_x -> F16/F32/Q8_0 v_cache[v_idxs[tok]]
+template <int BS, bool HAS_ROPE, bool HAS_FF, int KV_TYPE>
+static void qkv_prep_f32_sycl(
+        const float * __restrict__ q_x, const float * __restrict__ q_w, float * __restrict__ q_dst,
+        const int64_t qs01, const int64_t qs02, const int64_t qd1, const int64_t qd2,
+        const float q_eps, const int q_mul_ncols,
+        const float * __restrict__ k_x, const float * __restrict__ k_w, void * __restrict__ k_dst,
+        const int64_t ks01, const int64_t ks02, const int64_t * __restrict__ k_idxs, const size_t k_nb1,
+        const float k_eps, const int k_mul_ncols,
+        const float * __restrict__ v_x, void * __restrict__ v_dst,
+        const int64_t vs02, const int64_t * __restrict__ v_idxs, const size_t v_nb1,
+        const int head_dim, const int n_head_q, const int n_head_k, const int n_head_v, const int n_tokens,
+        const int n_dims, const int32_t * __restrict__ pos,
+        const float freq_scale, const float freq_base, const float ext_factor, const float attn_factor,
+        const rope_corr_dims corr_dims, const float * __restrict__ freq_factors,
+        const mrope_sections sections, const bool is_neox, const bool is_mrope, const bool is_imrope,
+        dpct::queue_ptr stream) {
+    const int total_heads = n_head_q + n_head_k + n_head_v;
+    const float theta_scale = HAS_ROPE ? powf(freq_base, -2.0f / n_dims) : 1.0f;
+    const sycl::range<3> block_dims(1, 1, BS);
+    const sycl::range<3> grid_dims((size_t) n_tokens, (size_t) total_heads, 1);
+
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> s_q8(sycl::range<1>(KV_TYPE == 2 ? 256 : 1), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<3>(grid_dims * block_dims, block_dims),
+            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                const int tok = (int) item.get_group(0);
+                const int hid = (int) item.get_group(1);
+                const int tid = (int) item.get_local_id(2);
+
+                auto write_kv_q8_from_slm = [&](void * dst_base, const int64_t row_idx, const size_t nb1, const int h_local) {
+                    item.barrier(sycl::access::fence_space::local_space);
+                    const auto sg = item.get_sub_group();
+                    const int n_blk = head_dim / QK8_0;
+                    const int blk = tid / WARP_SIZE;
+                    const int lane = tid % WARP_SIZE;
+                    if (blk < n_blk) {
+                        const int base = blk * QK8_0;
+                        float amax = 0.0f;
+                        for (int j = lane; j < QK8_0; j += WARP_SIZE) {
+                            amax = sycl::fmax(amax, sycl::fabs(s_q8[base + j]));
+                        }
+                        amax = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+                        const float d  = amax / 127.0f;
+                        const float id = (amax != 0.0f) ? (127.0f / amax) : 0.0f;
+                        block_q8_0 * dst_blk = (block_q8_0 *) ((char *) dst_base + (size_t) row_idx * nb1) + h_local * n_blk + blk;
+                        for (int j = lane; j < QK8_0; j += WARP_SIZE) {
+                            dst_blk->qs[j] = (int8_t) sycl::round(s_q8[base + j] * id);
+                        }
+                        if (lane == 0) {
+                            dst_blk->d = sycl::half(d);
+                        }
+                    }
+                };
+
+                if (hid < n_head_q) {
+                    const float * xc = q_x + (int64_t) tok * qs02 + (int64_t) hid * qs01;
+                    float *       dc = q_dst + (int64_t) tok * qd2 + (int64_t) hid * qd1;
+                    float tmp = 0.0f;
+                    for (int col = tid; col < head_dim; col += BS) {
+                        const float xi = xc[col];
+                        tmp += xi * xi;
+                    }
+                    tmp = sycl::reduce_over_group(item.get_group(), tmp, sycl::plus<float>());
+                    const float scale = sycl::rsqrt(tmp / (float) head_dim + q_eps);
+                    if constexpr (!HAS_ROPE) {
+                        for (int col = tid; col < head_dim; col += BS) {
+                            const int m = (q_mul_ncols == head_dim) ? col : (col % q_mul_ncols);
+                            dc[col] = scale * xc[col] * q_w[m];
+                        }
+                    } else {
+                        const bool split_half = is_neox || is_mrope;
+                        for (int i0 = 2 * tid; i0 < head_dim; i0 += 2 * BS) {
+                            const int ix0 = (split_half && i0 < n_dims) ? (i0 / 2)              : (i0 + 0);
+                            const int ix1 = (split_half && i0 < n_dims) ? (i0 / 2 + n_dims / 2) : (i0 + 1);
+                            const int m0  = (q_mul_ncols == head_dim) ? ix0 : (ix0 % q_mul_ncols);
+                            const int m1  = (q_mul_ncols == head_dim) ? ix1 : (ix1 % q_mul_ncols);
+                            const float x0 = scale * xc[ix0] * q_w[m0];
+                            const float x1 = scale * xc[ix1] * q_w[m1];
+                            if (i0 >= n_dims) {
+                                dc[ix0] = x0;
+                                dc[ix1] = x1;
+                                continue;
+                            }
+                            const int pos_idx = is_mrope ? rope_mrope_pos_idx(i0, tok, n_tokens, sections, is_imrope) : tok;
+                            const float theta_base  = pos[pos_idx] * dpct::pow(theta_scale, i0 / 2.0f);
+                            const float freq_factor = HAS_FF ? freq_factors[i0 / 2] : 1.0f;
+                            float cos_theta, sin_theta;
+                            rope_yarn<true>(theta_base / freq_factor, freq_scale, corr_dims, i0,
+                                            ext_factor, attn_factor, cos_theta, sin_theta);
+                            dc[ix0] = x0 * cos_theta - x1 * sin_theta;
+                            dc[ix1] = x0 * sin_theta + x1 * cos_theta;
+                        }
+                    }
+                    return;
+                }
+
+                if (hid < n_head_q + n_head_k) {
+                    const int hk = hid - n_head_q;
+                    const float * xc = k_x + (int64_t) tok * ks02 + (int64_t) hk * ks01;
+                    float tmp = 0.0f;
+                    for (int col = tid; col < head_dim; col += BS) {
+                        const float xi = xc[col];
+                        tmp += xi * xi;
+                    }
+                    tmp = sycl::reduce_over_group(item.get_group(), tmp, sycl::plus<float>());
+                    const float scale = sycl::rsqrt(tmp / (float) head_dim + k_eps);
+                    const int64_t row_idx = k_idxs[tok];
+
+                    auto store_k = [&](int idx, float val) {
+                        if constexpr (KV_TYPE == 0) {
+                            ((float *) ((char *) k_dst + (size_t) row_idx * k_nb1))[hk * head_dim + idx] = val;
+                        } else if constexpr (KV_TYPE == 1) {
+                            ((sycl::half *) ((char *) k_dst + (size_t) row_idx * k_nb1))[hk * head_dim + idx] = sycl::half(val);
+                        } else {
+                            s_q8[idx] = val;
+                        }
+                    };
+
+                    if constexpr (!HAS_ROPE) {
+                        for (int col = tid; col < head_dim; col += BS) {
+                            const int m = (k_mul_ncols == head_dim) ? col : (col % k_mul_ncols);
+                            store_k(col, scale * xc[col] * k_w[m]);
+                        }
+                    } else {
+                        const bool split_half = is_neox || is_mrope;
+                        for (int i0 = 2 * tid; i0 < head_dim; i0 += 2 * BS) {
+                            const int ix0 = (split_half && i0 < n_dims) ? (i0 / 2)              : (i0 + 0);
+                            const int ix1 = (split_half && i0 < n_dims) ? (i0 / 2 + n_dims / 2) : (i0 + 1);
+                            const int m0  = (k_mul_ncols == head_dim) ? ix0 : (ix0 % k_mul_ncols);
+                            const int m1  = (k_mul_ncols == head_dim) ? ix1 : (ix1 % k_mul_ncols);
+                            const float x0 = scale * xc[ix0] * k_w[m0];
+                            const float x1 = scale * xc[ix1] * k_w[m1];
+                            if (i0 >= n_dims) {
+                                store_k(ix0, x0);
+                                store_k(ix1, x1);
+                                continue;
+                            }
+                            const int pos_idx = is_mrope ? rope_mrope_pos_idx(i0, tok, n_tokens, sections, is_imrope) : tok;
+                            const float theta_base  = pos[pos_idx] * dpct::pow(theta_scale, i0 / 2.0f);
+                            const float freq_factor = HAS_FF ? freq_factors[i0 / 2] : 1.0f;
+                            float cos_theta, sin_theta;
+                            rope_yarn<true>(theta_base / freq_factor, freq_scale, corr_dims, i0,
+                                            ext_factor, attn_factor, cos_theta, sin_theta);
+                            store_k(ix0, x0 * cos_theta - x1 * sin_theta);
+                            store_k(ix1, x0 * sin_theta + x1 * cos_theta);
+                        }
+                    }
+                    if constexpr (KV_TYPE == 2) {
+                        write_kv_q8_from_slm(k_dst, row_idx, k_nb1, hk);
+                    }
+                    return;
+                }
+
+                // V branch: copy (+ cast/quantize) into v_cache
+                const int hv = hid - n_head_q - n_head_k;
+                const float * vc = v_x + (int64_t) tok * vs02 + (int64_t) hv * head_dim;
+                const int64_t row_idx = v_idxs[tok];
+                if constexpr (KV_TYPE == 0) {
+                    float * vd = (float *) ((char *) v_dst + (size_t) row_idx * v_nb1) + hv * head_dim;
+                    for (int col = tid; col < head_dim; col += BS) {
+                        vd[col] = vc[col];
+                    }
+                } else if constexpr (KV_TYPE == 1) {
+                    sycl::half * vd = (sycl::half *) ((char *) v_dst + (size_t) row_idx * v_nb1) + hv * head_dim;
+                    for (int col = tid; col < head_dim; col += BS) {
+                        vd[col] = sycl::half(vc[col]);
+                    }
+                } else {
+                    for (int col = tid; col < head_dim; col += BS) {
+                        s_q8[col] = vc[col];
+                    }
+                    write_kv_q8_from_slm(v_dst, row_idx, v_nb1, hv);
+                }
+            });
+    });
+}
+
+void ggml_sycl_op_qkv_prep_fused(ggml_backend_sycl_context & ctx,
+                                 ggml_tensor * q_rms, ggml_tensor * q_mul, ggml_tensor * q_rope,
+                                 ggml_tensor * k_rms, ggml_tensor * k_mul, ggml_tensor * k_rope,
+                                 ggml_tensor * k_set, ggml_tensor * v_set) {
+    scope_op_debug_print scope_dbg_print(__func__, q_rope ? q_rope : q_mul, /*num_src=*/2);
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    const ggml_tensor * q_x   = q_rms->src[0];
+    const ggml_tensor * q_w   = (q_mul->src[0] == q_rms) ? q_mul->src[1] : q_mul->src[0];
+    ggml_tensor *       q_out = q_rope ? q_rope : q_mul;
+
+    const ggml_tensor * k_x   = k_rms->src[0];
+    const ggml_tensor * k_w   = (k_mul->src[0] == k_rms) ? k_mul->src[1] : k_mul->src[0];
+
+    float q_eps = 0.0f, k_eps = 0.0f;
+    memcpy(&q_eps, q_rms->op_params, sizeof(float));
+    memcpy(&k_eps, k_rms->op_params, sizeof(float));
+
+    const int head_dim = (int) q_x->ne[0];
+    const int n_head_q = (int) q_x->ne[1];
+    const int n_head_k = (int) k_x->ne[1];
+    const int n_tokens = (int) q_x->ne[2];
+    const int n_head_v = v_set ? (int) (v_set->src[0]->ne[0] / head_dim) : 0;
+
+    constexpr size_t fs = sizeof(float);
+    const int64_t qs01 = q_x->nb[1] / fs, qs02 = q_x->nb[2] / fs;
+    const int64_t qd1  = q_out->nb[1] / fs, qd2 = q_out->nb[2] / fs;
+    const int64_t ks01 = k_x->nb[1] / fs, ks02 = k_x->nb[2] / fs;
+    const int64_t vs02 = v_set ? (v_set->src[0]->nb[1] / fs) : 0;
+
+    const int64_t * k_idxs = (const int64_t *) k_set->src[1]->data;
+    const int64_t * v_idxs = v_set ? (const int64_t *) v_set->src[1]->data : nullptr;
+    const float *   v_x    = v_set ? (const float *) v_set->src[0]->data : nullptr;
+    void *          v_dst  = v_set ? v_set->data : nullptr;
+    const size_t    v_nb1  = v_set ? v_set->nb[1] : 0;
+
+    int n_dims = 0, mode = 0, n_ctx_orig = 0;
+    float freq_base = 10000.0f, freq_scale = 1.0f, ext_factor = 0.0f, attn_factor = 1.0f, beta_fast = 0.0f, beta_slow = 0.0f;
+    mrope_sections sections = {};
+    rope_corr_dims corr_dims = {};
+    const int32_t * pos = nullptr;
+    const float * freq_factors = nullptr;
+    bool is_neox = false, is_mrope = false, is_imrope = false;
+
+    if (q_rope != nullptr) {
+        n_dims     = ((const int32_t *) q_rope->op_params)[1];
+        mode       = ((const int32_t *) q_rope->op_params)[2];
+        n_ctx_orig = ((const int32_t *) q_rope->op_params)[4];
+        memcpy(&freq_base,   (const int32_t *) q_rope->op_params +  5, sizeof(float));
+        memcpy(&freq_scale,  (const int32_t *) q_rope->op_params +  6, sizeof(float));
+        memcpy(&ext_factor,  (const int32_t *) q_rope->op_params +  7, sizeof(float));
+        memcpy(&attn_factor, (const int32_t *) q_rope->op_params +  8, sizeof(float));
+        memcpy(&beta_fast,   (const int32_t *) q_rope->op_params +  9, sizeof(float));
+        memcpy(&beta_slow,   (const int32_t *) q_rope->op_params + 10, sizeof(float));
+        memcpy(&sections.v,  (const int32_t *) q_rope->op_params + 11, sizeof(int) * 4);
+        is_neox   = (mode & GGML_ROPE_TYPE_NEOX) != 0;
+        is_mrope  = (mode & GGML_ROPE_TYPE_MROPE) != 0;
+        is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+        pos          = (const int32_t *) q_rope->src[1]->data;
+        freq_factors = q_rope->src[2] ? (const float *) q_rope->src[2]->data : nullptr;
+        ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow,
+                                 ggml_rope_get_truncate(q_rope), corr_dims.v);
+    }
+
+    auto dispatch = [&](auto bs_tag, auto rope_tag, auto ff_tag, auto kv_tag) {
+        qkv_prep_f32_sycl<decltype(bs_tag)::value, decltype(rope_tag)::value, decltype(ff_tag)::value, decltype(kv_tag)::value>(
+            (const float *) q_x->data, (const float *) q_w->data, (float *) q_out->data,
+            qs01, qs02, qd1, qd2, q_eps, (int) q_w->ne[0],
+            (const float *) k_x->data, (const float *) k_w->data, k_set->data,
+            ks01, ks02, k_idxs, k_set->nb[1], k_eps, (int) k_w->ne[0],
+            v_x, v_dst, vs02, v_idxs, v_nb1,
+            head_dim, n_head_q, n_head_k, n_head_v, n_tokens,
+            n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors,
+            sections, is_neox, is_mrope, is_imrope, ctx.stream());
+    };
+
+    auto dispatch_kv = [&](auto bs_tag, auto rope_tag, auto ff_tag) {
+        if (k_set->type == GGML_TYPE_F16) {
+            dispatch(bs_tag, rope_tag, ff_tag, std::integral_constant<int, 1>{});
+        } else if (k_set->type == GGML_TYPE_F32) {
+            dispatch(bs_tag, rope_tag, ff_tag, std::integral_constant<int, 0>{});
+        } else if (k_set->type == GGML_TYPE_Q8_0) {
+            dispatch(bs_tag, rope_tag, ff_tag, std::integral_constant<int, 2>{});
+        } else {
+            GGML_ABORT("qkv_prep_fused: unsupported kv type");
+        }
+    };
+
+    auto dispatch_bs = [&](auto rope_tag, auto ff_tag) {
+        if (head_dim <= 128) {
+            dispatch_kv(std::integral_constant<int, 64>{}, rope_tag, ff_tag);
+        } else {
+            dispatch_kv(std::integral_constant<int, 128>{}, rope_tag, ff_tag);
+        }
+    };
+
+    if (q_rope == nullptr) {
+        dispatch_bs(std::false_type{}, std::false_type{});
+    } else if (freq_factors == nullptr) {
+        dispatch_bs(std::true_type{}, std::false_type{});
+    } else {
+        dispatch_bs(std::true_type{}, std::true_type{});
+    }
+}

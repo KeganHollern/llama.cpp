@@ -30,4 +30,9 @@ void ggml_sycl_op_qsa_kpool_fuse(ggml_backend_sycl_context & ctx,
                                  const ggml_tensor * rms_norm, const ggml_tensor * mul_w,
                                  ggml_tensor * rope, ggml_tensor * set_rows);
 
+void ggml_sycl_op_qkv_prep_fused(ggml_backend_sycl_context & ctx,
+                                 ggml_tensor * q_rms, ggml_tensor * q_mul, ggml_tensor * q_rope,
+                                 ggml_tensor * k_rms, ggml_tensor * k_mul, ggml_tensor * k_rope,
+                                 ggml_tensor * k_set, ggml_tensor * v_set);
+
 #endif // GGML_SYCL_ROPE_HPP
