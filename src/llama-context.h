@@ -538,7 +538,7 @@ private:
 
     // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
-    static constexpr int GF_CACHE_SIZE = 32;
+    static constexpr int GF_CACHE_SIZE = 64;
     std::array<llm_graph_result_ptr, GF_CACHE_SIZE> gf_cache;
     std::array<uint64_t, GF_CACHE_SIZE>             gf_cache_lru = {};
     uint64_t                                        gf_cache_tick = 0;

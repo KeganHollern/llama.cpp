@@ -1437,7 +1437,7 @@ void handle_media(
     }
 }
 // load media files from an OAI content array, then replace each media part with a media marker text part
-static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false) {
+static void oaicompat_content_load_media(json & content, const server_chat_params & opt, std::vector<raw_buffer> & out_files, const std::string & marker, bool allow_media_marker_parts = false, bool allow_thinking = false) {
     for (auto & p : content) {
         std::string type = json_value(p, "type", std::string());
         if (type == "media_marker" && allow_media_marker_parts) {
@@ -1488,7 +1488,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
             p.erase("input_video");
             p.erase("video_url");
 
-        } else if (type != "text" && type != "tool_reference") {
+        } else if (type != "text" && type != "tool_reference" && !(type == "thinking" && allow_thinking)) {
             throw std::invalid_argument("unsupported content[].type");
         }
     }
@@ -1514,14 +1514,14 @@ server_tokens tokenize_oai_content_array(const llama_vocab * vocab, mtmd_context
     return process_mtmd_prompt(mctx, prompt, files, init_opt);
 }
 
-// used by /chat/completions endpoint
 json oaicompat_chat_params_parse(
     const llama_vocab * vocab,
     json & body, /* openai api json semantics */
     const server_chat_params & opt,
     std::vector<raw_buffer> & out_files,
     common_chat_session & out_session,
-    bool allow_media_marker_parts)
+    bool allow_media_marker_parts,
+    bool allow_implicit_assistant_prefill)
 {
     json llama_params;
 
@@ -1615,7 +1615,7 @@ json oaicompat_chat_params_parse(
             throw std::invalid_argument("Expected 'content' to be a string or an array");
         }
 
-        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts);
+        oaicompat_content_load_media(content, opt, out_files, media_marker, allow_media_marker_parts, role == "assistant");
     }
 
     auto caps = common_chat_templates_get_caps(opt.tmpls.get());
@@ -1632,7 +1632,7 @@ json oaicompat_chat_params_parse(
     inputs.continue_final_message = body.contains("continue_final_message") ?
         common_chat_continuation_parse(body.at("continue_final_message")) :
         COMMON_CHAT_CONTINUATION_NONE;
-    if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_NONE && opt.prefill_assistant
+    if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_NONE && allow_implicit_assistant_prefill && opt.prefill_assistant
         && !inputs.messages.empty() && inputs.messages.back().role == "assistant") {
         if (inputs.messages.size() >= 2 && inputs.messages[inputs.messages.size() - 2].role == "assistant") {
             throw std::invalid_argument("Cannot have 2 or more assistant messages at the end of the list.");

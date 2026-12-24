@@ -3872,10 +3872,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             llama_set_mtp_draft_steps(ctx_dft, 1);
         }
 
-        const float prob_stop_p = []() {
+        const int n_drafting_init = n_drafting;
+        const float prob_stop_p_cfg = []() {
             const char * e = std::getenv("LLAMA_MTP_PROB_STOP_P");
             return e ? (float) std::atof(e) : 0.32f;
         }();
+        // Keep uniform draft length across concurrent active sequences so equal_seqs() models (e.g. NemoChonk) verify in 1 ubatch.
+        const float prob_stop_p = (n_drafting_init > 1) ? 0.0f : prob_stop_p_cfg;
         const int32_t prob_min_b = []() {
             const char * e = std::getenv("LLAMA_MTP_PROB_MIN_B");
             return e ? std::max(1, std::atoi(e)) : 1;
@@ -5314,11 +5317,39 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    int n_drafting_total = 0;
+    for (const auto & dp : dparams) {
+        if (dp.drafting) {
+            n_drafting_total++;
+        }
+    }
+    int32_t neural_n_max = 0;
+    for (const auto & impl : spec->impls) {
+        if (impl->type != COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE &&
+            impl->type != COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K &&
+            impl->type != COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V &&
+            impl->type != COMMON_SPECULATIVE_TYPE_NGRAM_MOD &&
+            impl->type != COMMON_SPECULATIVE_TYPE_NGRAM_CACHE) {
+            neural_n_max = std::max(neural_n_max, impl->n_max);
+        }
+    }
+
     for (auto & impl : spec->impls) {
+        // When multiple sequences are drafting concurrently alongside a neural drafter, cap outlier ngram lengths
+        // to neural_n_max so equal_seqs() targets do not split the verify batch into sequential passes.
+        const bool cap_multi_ngram = (n_drafting_total > 1 && neural_n_max > 0 &&
+                                      impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD);
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
             impl->draft(dparams);
             impl->n_call_draft++;
+        }
+        if (cap_multi_ngram) {
+            for (auto & dp : dparams) {
+                if (dp.drafting && dp.result && (int32_t) dp.result->size() > neural_n_max) {
+                    dp.result->resize(neural_n_max);
+                }
+            }
         }
 
         int n_drafting = 0;
