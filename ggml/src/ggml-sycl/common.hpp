@@ -273,7 +273,7 @@ typedef sycl::float2 dfloat2;
 #endif // GGML_SYCL_SUPPORT_XMX && __INTEL_LLVM_COMPILER
 
 // default of the most columns the XMX mul_mat_vec_q handles (GGML_SYCL_XMX_MAX_COLS), wider batches use other kernels
-#define GGML_SYCL_XMX_MAX_COLS_DEFAULT 80
+#define GGML_SYCL_XMX_MAX_COLS_DEFAULT 128
 
 // most columns the fused gate and up XMX kernel is built for, GGML_SYCL_XMX_GLU_MAX_COLS can only lower this limit
 #define GGML_SYCL_XMX_GLU_MAX_COLS 16

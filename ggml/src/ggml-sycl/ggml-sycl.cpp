@@ -5167,7 +5167,7 @@ static void ggml_sycl_mul_mat_batched_f32(ggml_backend_sycl_context & ctx, const
     const int64_t ne23 = ne12 * ne13;
 
     // Fast direct SYCL kernel for tiny batched F32 GEMM (avoids ~180 us oneMKL gemm_batch overhead, e.g. DFlash2 selector).
-    if (ne00 <= 512 && (ne00 % 4) == 0 && ne01 <= 32 && ne11 <= 32 && ne23 >= 1 && ne23 <= 256 &&
+    if (ne00 <= 512 && (ne00 % 4) == 0 && ne01 <= 256 && ne11 <= 128 && ne23 >= 1 && ne23 <= 256 && (ne23 * ne11 * ne01) <= 65536 &&
         ((uintptr_t) src0_f % 16) == 0 && ((uintptr_t) src1_f % 16) == 0 &&
         (lda % 4) == 0 && (ldb % 4) == 0 &&
         (nb02 % 16) == 0 && (nb03 % 16) == 0 && (nb12 % 16) == 0 && (nb13 % 16) == 0) {
@@ -10756,13 +10756,16 @@ static int ggml_sycl_try_fuse_bf16_mv_add2_softcap(ggml_backend_sycl_context & c
 
 // 4C: GDN beta_alpha tail
 struct ggml_sycl_gdn_ba_match {
-    const ggml_tensor * alpha    = nullptr;
-    const ggml_tensor * dt       = nullptr;
-    const ggml_tensor * ssm_a    = nullptr;
-    ggml_tensor *       gate_out = nullptr;
-    const ggml_tensor * beta     = nullptr;
-    ggml_tensor *       beta_out = nullptr;
-    int                 skip     = 0;
+    const ggml_tensor * alpha     = nullptr;
+    const ggml_tensor * dt        = nullptr;
+    const ggml_tensor * ssm_a     = nullptr;
+    ggml_tensor *       gate_out  = nullptr;
+    const ggml_tensor * beta      = nullptr;
+    ggml_tensor *       beta_out  = nullptr;
+    bool                has_clamp = false;
+    float               clamp_min = 0.0f;
+    float               clamp_max = 0.0f;
+    int                 skip      = 0;
 };
 
 static bool ggml_sycl_match_gdn_beta_alpha(const ggml_cgraph * cgraph, int i, ggml_sycl_gdn_ba_match & m) {
@@ -10817,6 +10820,20 @@ static bool ggml_sycl_match_gdn_beta_alpha(const ggml_cgraph * cgraph, int i, gg
     m.skip     = 2;
 
     int j = i + 3;
+    if (j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_CLAMP &&
+        cgraph->nodes[j]->src[0] == mul_n &&
+        !(mul_n->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+        ggml_node_get_use_count(cgraph, i + 2) == 1 &&
+        cgraph->nodes[j]->type == GGML_TYPE_F32 &&
+        ggml_are_same_shape(mul_n, cgraph->nodes[j]) &&
+        ggml_is_contiguous(cgraph->nodes[j])) {
+        m.has_clamp = true;
+        m.clamp_min = ggml_get_op_params_f32(cgraph->nodes[j], 0);
+        m.clamp_max = ggml_get_op_params_f32(cgraph->nodes[j], 1);
+        m.gate_out  = cgraph->nodes[j];
+        m.skip      = 3;
+        j++;
+    }
     int nv = 0;
     while (nv < 4 && j < cgraph->n_nodes &&
            (cgraph->nodes[j]->op == GGML_OP_VIEW || cgraph->nodes[j]->op == GGML_OP_RESHAPE)) {
@@ -10862,10 +10879,10 @@ static int ggml_sycl_try_fuse_gdn_beta_alpha(ggml_backend_sycl_context & ctx, co
             ggml_sycl_ranges_overlap(m.gate_out->data, ggml_nbytes(m.gate_out), m.beta->data, ggml_nbytes(m.beta))) {
             m.beta     = nullptr;
             m.beta_out = nullptr;
-            m.skip     = 2;
+            m.skip     = m.has_clamp ? 3 : 2;
         }
     }
-    ggml_sycl_op_gdn_beta_alpha_fused(ctx, m.alpha, m.dt, m.ssm_a, m.gate_out, m.beta, m.beta_out);
+    ggml_sycl_op_gdn_beta_alpha_fused(ctx, m.alpha, m.dt, m.ssm_a, m.gate_out, m.beta, m.beta_out, m.has_clamp, m.clamp_min, m.clamp_max);
     return m.skip;
 }
 
@@ -14942,9 +14959,14 @@ static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
     // Direct small-K F32 MUL_MAT uses ggml_sycl_mul_mat_f32_small_k() without oneDNN/oneMKL.
     if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
-        src0->ne[2] == 1 && src0->ne[3] == 1 && src0->ne[0] >= 4 && src0->ne[0] <= 32 &&
-        (src0->ne[0] % 4) == 0 && src1->ne[1] * src1->ne[2] * src1->ne[3] <= 4096) {
-        return false;
+        src0->ne[2] == 1 && src0->ne[3] == 1) {
+        const int64_t N_cols = src1->ne[1] * src1->ne[2] * src1->ne[3];
+        if (src0->ne[0] >= 1 && src0->ne[0] <= 8 && src0->ne[1] >= 1 && src0->ne[1] <= 8 && N_cols <= 4194304) {
+            return false;
+        }
+        if (src0->ne[0] >= 4 && src0->ne[0] <= 32 && (src0->ne[0] % 4) == 0 && N_cols <= 4096) {
+            return false;
+        }
     }
     // Small-batch F32 MUL_MAT uses ggml_sycl_mul_mat_f32_small() without oneDNN/oneMKL.
     if (src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&

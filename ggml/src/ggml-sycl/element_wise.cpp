@@ -2512,6 +2512,49 @@ bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
     const int64_t M_src = src0->ne[1];
     const int64_t M     = M_src + pad_rows;
     const int64_t N     = src1->ne[1] * src1->ne[2] * src1->ne[3];
+    // Zero-barrier 1D fast path for very-small-K hyper-connection matmuls (e.g. NemoChonk K=1,3 M=1,3 up to large N).
+    if (pad_rows == 0 && sub_src == nullptr && K >= 1 && K <= 8 && M_src >= 1 && M_src <= 8 &&
+        M == dst->ne[0] && N >= 1 && N <= 4194304) {
+        const float * a_f   = (const float *) src0->data;
+        const float * b_f   = (const float *) src1->data;
+        float *       dst_p = (float *) dst->data;
+        const int     Ki    = (int) K;
+        const int     Mi    = (int) M_src;
+        const int64_t Ni    = N;
+        SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+        constexpr size_t WG = 256;
+        const size_t nwg = ((size_t) Ni + WG - 1) / WG;
+        ctx.stream()->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> sW(sycl::range<1>(64), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<1>(sycl::range<1>(nwg * WG), sycl::range<1>(WG)),
+                [=](sycl::nd_item<1> it) {
+                    const int tid = (int) it.get_local_id(0);
+                    if (tid < Mi * Ki) {
+                        sW[tid] = a_f[tid];
+                    }
+                    sycl::group_barrier(it.get_group());
+                    const int64_t col = (int64_t) it.get_global_id(0);
+                    if (col >= Ni) {
+                        return;
+                    }
+                    float b_loc[8];
+                    const float * bc = b_f + col * Ki;
+                    for (int k = 0; k < Ki; ++k) {
+                        b_loc[k] = bc[k];
+                    }
+                    float * dc = dst_p + col * Mi;
+                    for (int m = 0; m < Mi; ++m) {
+                        float acc = 0.0f;
+                        for (int k = 0; k < Ki; ++k) {
+                            acc = sycl::fma(sW[m * Ki + k], b_loc[k], acc);
+                        }
+                        dc[m] = acc;
+                    }
+                });
+        });
+        return true;
+    }
     if (K < 4 || K > 32 || (K % 4) != 0 || M_src < 1 || M != dst->ne[0] || N < 1 || N > 4096) {
         return false;
     }
@@ -2593,7 +2636,8 @@ bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
 void ggml_sycl_op_gdn_beta_alpha_fused(ggml_backend_sycl_context & ctx,
                                        const ggml_tensor * alpha, const ggml_tensor * dt,
                                        const ggml_tensor * ssm_a, ggml_tensor * gate_out,
-                                       const ggml_tensor * beta, ggml_tensor * beta_out) {
+                                       const ggml_tensor * beta, ggml_tensor * beta_out,
+                                       bool has_clamp, float clamp_min, float clamp_max) {
     scope_op_debug_print scope_dbg_print(__func__, gate_out, /*num_src=*/beta_out ? 4 : 3,
                                          beta_out ? " : fused gdn_beta_alpha" : " : fused gdn_alpha_strided");
     GGML_ASSERT(alpha->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32 &&
@@ -2637,7 +2681,11 @@ void ggml_sycl_op_gdn_beta_alpha_fused(ggml_backend_sycl_context & ctx,
             const int64_t s  = ts / T;
 
             const float av = ap[h + t * a_s1 + s * a_s2] + dp[h];
-            gp[idx] = op_softplus(av) * sp[h];
+            float gv = op_softplus(av) * sp[h];
+            if (has_clamp) {
+                gv = sycl::clamp(gv, clamp_min, clamp_max);
+            }
+            gp[idx] = gv;
 
             if (has_beta) {
                 const float bv = bp[h * b_s1 + t * b_s2 + s * b_s3];

@@ -201,9 +201,38 @@ static const ggml_backend_device_i ggml_backend_meta_device_iface = {
     /* .supports_op          = */ ggml_backend_meta_device_supports_op,
     /* .supports_buft        = */ ggml_backend_meta_device_supports_buft,
     /* .offload_op           = */ nullptr,
-    /* .event_new            = */ nullptr,
-    /* .event_free           = */ nullptr,
-    /* .event_synchronize    = */ nullptr,
+    /* .event_new            = */ [](ggml_backend_dev_t dev) -> ggml_backend_event_t {
+        const auto * meta_dev_ctx = (const ggml_backend_meta_device_context *) dev->context;
+        auto * sub_events = new std::vector<ggml_backend_event_t>();
+        sub_events->reserve(meta_dev_ctx->simple_devs.size());
+        for (ggml_backend_dev_t sub_dev : meta_dev_ctx->simple_devs) {
+            ggml_backend_event_t ev = ggml_backend_event_new(sub_dev);
+            if (!ev) {
+                for (ggml_backend_event_t prev : *sub_events) {
+                    ggml_backend_event_free(prev);
+                }
+                delete sub_events;
+                return nullptr;
+            }
+            sub_events->push_back(ev);
+        }
+        return new ggml_backend_event { dev, sub_events };
+    },
+    /* .event_free           = */ [](ggml_backend_dev_t /*dev*/, ggml_backend_event_t event) {
+        if (!event) return;
+        auto * sub_events = (std::vector<ggml_backend_event_t> *) event->context;
+        for (ggml_backend_event_t ev : *sub_events) {
+            ggml_backend_event_free(ev);
+        }
+        delete sub_events;
+        delete event;
+    },
+    /* .event_synchronize    = */ [](ggml_backend_dev_t /*dev*/, ggml_backend_event_t event) {
+        auto * sub_events = (std::vector<ggml_backend_event_t> *) event->context;
+        for (ggml_backend_event_t ev : *sub_events) {
+            ggml_backend_event_synchronize(ev);
+        }
+    },
 };
 
 static bool ggml_backend_dev_is_meta(ggml_backend_dev_t dev) {
@@ -3938,8 +3967,22 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_plan_update       = */ nullptr,
     /* .graph_plan_compute      = */ nullptr,
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
-    /* .event_record            = */ nullptr,
-    /* .event_wait              = */ nullptr,
+    /* .event_record            = */ [](ggml_backend_t backend, ggml_backend_event_t event) {
+        auto * meta_ctx = (ggml_backend_meta_context *) backend->context;
+        auto * sub_events = (std::vector<ggml_backend_event_t> *) event->context;
+        GGML_ASSERT(sub_events->size() == meta_ctx->backend_configs.size());
+        for (size_t i = 0; i < sub_events->size(); ++i) {
+            ggml_backend_event_record((*sub_events)[i], meta_ctx->backend_configs[i].backend);
+        }
+    },
+    /* .event_wait              = */ [](ggml_backend_t backend, ggml_backend_event_t event) {
+        auto * meta_ctx = (ggml_backend_meta_context *) backend->context;
+        auto * sub_events = (std::vector<ggml_backend_event_t> *) event->context;
+        GGML_ASSERT(sub_events->size() == meta_ctx->backend_configs.size());
+        for (size_t i = 0; i < sub_events->size(); ++i) {
+            ggml_backend_event_wait(meta_ctx->backend_configs[i].backend, (*sub_events)[i]);
+        }
+    },
     /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 

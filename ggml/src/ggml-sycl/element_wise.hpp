@@ -221,7 +221,8 @@ bool ggml_sycl_mul_mat_f32_small_k(ggml_backend_sycl_context & ctx,
 void ggml_sycl_op_gdn_beta_alpha_fused(ggml_backend_sycl_context & ctx,
                                        const ggml_tensor * alpha, const ggml_tensor * dt,
                                        const ggml_tensor * ssm_a, ggml_tensor * gate_out,
-                                       const ggml_tensor * beta, ggml_tensor * beta_out);
+                                       const ggml_tensor * beta, ggml_tensor * beta_out,
+                                       bool has_clamp = false, float clamp_min = 0.0f, float clamp_max = 0.0f);
 
 void ggml_sycl_op_strided_unary_mul_fused(ggml_backend_sycl_context & ctx,
                                           const ggml_tensor * strided_src, const ggml_tensor * other_src,
