@@ -899,7 +899,10 @@ class DFlashModel(Qwen3Model):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
         self._target_is_qwen4 = False
-        if self.target_model_dir is not None:
+        self._target_is_nemochonk = (
+            self.target_model_dir is not None and (self.target_model_dir / "params.json").is_file()
+        )
+        if self.target_model_dir is not None and not self._target_is_nemochonk:
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
             self._target_is_inkling2 = target_arch.startswith("Inkling2")
@@ -926,18 +929,21 @@ class DFlashModel(Qwen3Model):
 
         # Reuse the target model's own vocab handler (e.g. Gemma-4 needs its
         # own tokenizer logic, not the Qwen default).
-        from . import get_model_class
-        with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
-            target_hparams = json.load(f)
-        target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
-        target_cls = get_model_class(target_arch)
-
-        if target_cls is not type(self):
-            if target_arch == "NemotronHForCausalLM":
-                setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+        if self._target_is_nemochonk:
+            self._set_vocab_mistral()
         else:
-            super().set_vocab()
+            from . import get_model_class
+            with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
+                target_hparams = json.load(f)
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            target_cls = get_model_class(target_arch)
+
+            if target_cls is not type(self):
+                if target_arch == "NemotronHForCausalLM":
+                    setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+                target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            else:
+                super().set_vocab()
 
         self.dir_model = original_dir
 
@@ -988,7 +994,7 @@ class DFlashModel(Qwen3Model):
         embedding_scale = dflash_config.get(
             "input_embedding_scale", self.hparams.get("input_embedding_scale")
         )
-        if embedding_scale is None and self.target_model_dir is not None:
+        if embedding_scale is None and self.target_model_dir is not None and not self._target_is_nemochonk:
             # the draft shares the target's token embeddings, and Gemma scales them by sqrt(hidden_size) in the forward pass
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
             if get_model_architecture(target_hparams, ModelType.TEXT).startswith("Gemma"):
@@ -999,10 +1005,25 @@ class DFlashModel(Qwen3Model):
 
         target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
         if target_layer_ids:
-            # Inkling ids count loop visits, the last one is the final norm output
-            if self._target_is_inkling2 and target_layer_ids[-1] != self._target_n_visits:
-                raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
-            extract_layer_ids = target_layer_ids if self._target_is_inkling2 else [i + 1 for i in target_layer_ids]
+            if self._target_is_nemochonk:
+                import re
+                with open(self.target_model_dir / "params.json", "r", encoding="utf-8") as f:
+                    nc_params = json.load(f)
+                blocks = re.findall(r"[M*][-E]?", nc_params["hybrid_layer_pattern"])
+                block_ids = [bid for bid, block in enumerate(blocks) for _ in block]
+                num_tgt = self.hparams.get("num_target_layers", len(blocks))
+                if num_tgt == len(block_ids):
+                    extract_layer_ids = [len(blocks) if i == len(block_ids) else block_ids[i] for i in target_layer_ids]
+                else:
+                    extract_layer_ids = [i + 1 for i in target_layer_ids]
+                if dflash_config.get("tap_mode") in ("readout", "block_readout"):
+                    self.gguf_writer.add_string("dflash.target_feature_tap", "attn_input")
+            elif self._target_is_inkling2:
+                if target_layer_ids[-1] != self._target_n_visits:
+                    raise ValueError(f"Inkling2 DFlash2: target_layer_ids {target_layer_ids} must end at the Inkling final norm ({self._target_n_visits})")
+                extract_layer_ids = target_layer_ids
+            else:
+                extract_layer_ids = [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
@@ -1087,7 +1108,7 @@ class DFlashModel(Qwen3Model):
         yield embedding_name, embeddings
 
     def _target_uses_mrope(self) -> bool:
-        if self.target_model_dir is None:
+        if self.target_model_dir is None or self._target_is_nemochonk:
             return False
         with open(self.target_model_dir / "config.json", "r", encoding="utf-8") as f:
             cfg = json.load(f)

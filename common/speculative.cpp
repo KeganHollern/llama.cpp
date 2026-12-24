@@ -1839,6 +1839,21 @@ public:
     }
 };
 
+static int32_t common_dflash2_multi_cap(int32_t n_drafting, int32_t n_max) {
+    if (n_drafting < 2) {
+        return n_max;
+    }
+    static const int env_cap = []() {
+        const char * e = std::getenv("LLAMA_DFLASH2_MULTI_MAX");
+        return e ? std::atoi(e) : 0;
+    }();
+    if (env_cap > 0) {
+        return std::min(n_max, env_cap);
+    }
+    const int32_t cap = (n_drafting == 2) ? 6 : (n_drafting <= 4 ? 5 : 4);
+    return std::min(n_max, cap);
+}
+
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
@@ -1898,10 +1913,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             max_req = std::max(max_req, req);
         }
         // dflash2 conv reshapes (n_tokens / n_blocks, n_blocks), so every block in the batch shares one length.
-        // For n_drafting == 2, single-user confidence early-stop is off, so cap at 6 to avoid fixed-7 over-drafting.
+        // For multi-slot drafting (n_drafting >= 2), single-user early-stop is off, so cap batch draft length
+        // to keep total draft+verify batch within 1 drafter ubatch and avoid saturating all MoE experts.
         int32_t n_draft_batch = (honor_nmax && max_req > 0) ? max_req : params.n_max;
-        if (n_drafting == 2 && n_draft_batch > 6) {
-            n_draft_batch = 6;
+        if (n_drafting >= 2) {
+            n_draft_batch = common_dflash2_multi_cap(n_drafting, n_draft_batch);
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -2005,9 +2021,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             // Leaves Qwen4 MoE defaults 100% untouched.
             const llama_model * model_tgt_cur = params.ctx_tgt ? llama_get_model(params.ctx_tgt) : nullptr;
             char tgt_arch_buf[64] = {};
-            const bool is_dense_muse = (model_tgt_cur != nullptr &&
-                llama_model_meta_val_str(model_tgt_cur, "general.architecture", tgt_arch_buf, sizeof(tgt_arch_buf)) > 0 &&
-                std::strcmp(tgt_arch_buf, "muse-glimmer") == 0);
+            const bool has_tgt_arch = (model_tgt_cur != nullptr &&
+                llama_model_meta_val_str(model_tgt_cur, "general.architecture", tgt_arch_buf, sizeof(tgt_arch_buf)) > 0);
+            const bool is_dense_muse = has_tgt_arch && std::strcmp(tgt_arch_buf, "muse-glimmer") == 0;
+            const bool is_nemochonk  = has_tgt_arch && std::strcmp(tgt_arch_buf, "nemochonk") == 0;
             const double tgt_gib = model_tgt_cur ? (double) llama_model_size(model_tgt_cur) / (1024.0 * 1024.0 * 1024.0) : 15.0;
 
             const char * env_c0 = std::getenv("LLAMA_DFLASH2_DYN_C0");
@@ -2019,10 +2036,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const auto step_cost = [&](int32_t B, float extra_c0) -> float {
                 return dyn_c0 + extra_c0 + dyn_c1 * (float) (B + 1);
             };
-            // Discrete verify draft lengths L (Qwen4 MoE: {3, 5, 7, 13}; Dense Muse: {5, 7, 11, 15})
+            // Discrete verify draft lengths L (Qwen4 MoE: {3, 5, 7, 13}; NemoChonk MoE: {3, 5, 7, 11, 15}; Dense Muse: {5, 7, 11, 15})
             const char * env_dyn_mask = std::getenv("LLAMA_DFLASH2_DYN_MASK");
             const uint32_t dyn_mask = env_dyn_mask ? (uint32_t) std::strtoul(env_dyn_mask, nullptr, 0)
-                                                   : (is_dense_muse ? ((1u<<5)|(1u<<7)|(1u<<11)|(1u<<15)) : ((1u<<3)|(1u<<5)|(1u<<7)));
+                                                   : (is_dense_muse ? ((1u<<5)|(1u<<7)|(1u<<11)|(1u<<15))
+                                                   : (is_nemochonk  ? ((1u<<3)|(1u<<5)|(1u<<7)|(1u<<11)|(1u<<15))
+                                                                    : ((1u<<3)|(1u<<5)|(1u<<7))));
             // Verified lossless dynamic draft truncation for temp > 0 (1 = max_prob, default ON)
             static const int dyn_sample_mode = []() {
                 const char * e = std::getenv("LLAMA_DFLASH2_DYN_SAMPLE");
@@ -2045,7 +2064,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const float ddtree_margin = env_mrg ? (float) std::atof(env_mrg) : (is_dense_muse ? 1.005f : 1.015f);
             const char * env_dm = std::getenv("LLAMA_DFLASH2_DDTREE_MASK");
             const uint32_t ddtree_mask = env_dm ? (uint32_t) std::strtoul(env_dm, nullptr, 0)
-                                                : (is_dense_muse ? ((1u<<5)|(1u<<7)|(1u<<11)|(1u<<15)) : ((1u<<3)|(1u<<5)|(1u<<7)|(1u<<13)));
+                                                : (is_dense_muse ? ((1u<<5)|(1u<<7)|(1u<<11)|(1u<<15))
+                                                : (is_nemochonk  ? ((1u<<3)|(1u<<5)|(1u<<7)|(1u<<11)|(1u<<15))
+                                                                 : ((1u<<3)|(1u<<5)|(1u<<7)|(1u<<13))));
             const char * env_ag = std::getenv("LLAMA_DFLASH2_DDTREE_ALT_GAMMA");
             const float ddtree_alt_gamma = env_ag ? (float) std::atof(env_ag) : (is_dense_muse ? 0.90f : 0.85f);
             const char * env_cp = std::getenv("LLAMA_DFLASH2_DDTREE_C0_PEN");
@@ -5330,7 +5351,21 @@ void common_speculative_draft(common_speculative * spec) {
             impl->type != COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V &&
             impl->type != COMMON_SPECULATIVE_TYPE_NGRAM_MOD &&
             impl->type != COMMON_SPECULATIVE_TYPE_NGRAM_CACHE) {
-            neural_n_max = std::max(neural_n_max, impl->n_max);
+            int32_t eff_max = impl->n_max;
+            if (impl->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 && n_drafting_total >= 2) {
+                eff_max = common_dflash2_multi_cap(n_drafting_total, eff_max);
+            }
+            neural_n_max = std::max(neural_n_max, eff_max);
+        }
+    }
+    std::vector<int32_t> saved_n_max;
+    if (n_drafting_total >= 2 && neural_n_max > 0) {
+        saved_n_max.resize(dparams.size());
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            saved_n_max[i] = dparams[i].n_max;
+            if (dparams[i].drafting) {
+                dparams[i].n_max = (dparams[i].n_max > 0) ? std::min(dparams[i].n_max, neural_n_max) : neural_n_max;
+            }
         }
     }
 
@@ -5399,6 +5434,12 @@ void common_speculative_draft(common_speculative * spec) {
 
         if (n_drafting == 0) {
             break;
+        }
+    }
+
+    if (!saved_n_max.empty()) {
+        for (size_t i = 0; i < dparams.size(); ++i) {
+            dparams[i].n_max = saved_n_max[i];
         }
     }
 
