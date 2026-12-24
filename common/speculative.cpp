@@ -2029,29 +2029,29 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const char * env_c0 = std::getenv("LLAMA_DFLASH2_DYN_C0");
             const float dyn_c0 = env_c0 ? (float) std::atof(env_c0)
-                                        : (is_dense_muse ? (float) (5.5 + 1.00 * tgt_gib) : 11.9f);
+                                        : (is_dense_muse ? (float) (5.5 + 1.00 * tgt_gib)
+                                        : (is_nemochonk  ? 11.8f : 11.9f));
             const char * env_c1 = std::getenv("LLAMA_DFLASH2_DYN_C1");
             const float dyn_c1 = env_c1 ? (float) std::atof(env_c1)
-                                        : (is_dense_muse ? (float) (0.25 + 0.007 * tgt_gib) : 0.68f);
+                                        : (is_dense_muse ? (float) (0.25 + 0.007 * tgt_gib)
+                                        : (is_nemochonk  ? 0.85f : 0.68f));
             const auto step_cost = [&](int32_t B, float extra_c0) -> float {
                 return dyn_c0 + extra_c0 + dyn_c1 * (float) (B + 1);
             };
-            // Discrete verify draft lengths L (Qwen4 MoE: {3, 5, 7, 13}; NemoChonk MoE: {3, 5, 7, 11, 15}; Dense Muse: {5, 7, 11, 15})
+            // Discrete verify draft lengths L (Qwen4 MoE: {3, 5, 7, 13}; NemoChonk 512-MoE: {2, 4, 6, 8}; Dense Muse: {5, 7, 11, 15})
             const char * env_dyn_mask = std::getenv("LLAMA_DFLASH2_DYN_MASK");
             const uint32_t dyn_mask = env_dyn_mask ? (uint32_t) std::strtoul(env_dyn_mask, nullptr, 0)
                                                    : (is_dense_muse ? ((1u<<5)|(1u<<7)|(1u<<11)|(1u<<15))
-                                                   : (is_nemochonk  ? ((1u<<3)|(1u<<5)|(1u<<7)|(1u<<11)|(1u<<15))
+                                                   : (is_nemochonk  ? ((1u<<2)|(1u<<4)|(1u<<6)|(1u<<8))
                                                                     : ((1u<<3)|(1u<<5)|(1u<<7))));
             // Verified lossless dynamic draft truncation for temp > 0 (1 = max_prob, default ON)
             static const int dyn_sample_mode = []() {
                 const char * e = std::getenv("LLAMA_DFLASH2_DYN_SAMPLE");
                 return e ? std::atoi(e) : 1;
             }();
-            // Lossless DDTree (best-first Markov lattice tree + DFS pre-order for Tree-GDN)
-            static const int ddtree_mode = []() {
-                const char * e = std::getenv("LLAMA_DFLASH2_DDTREE");
-                return e ? std::atoi(e) : 1;
-            }();
+            // Lossless DDTree (best-first Markov lattice tree + DFS pre-order for Tree-GDN; linear=0 default on 512-expert NemoChonk)
+            const char * env_ddt = std::getenv("LLAMA_DFLASH2_DDTREE");
+            const int ddtree_mode = env_ddt ? std::atoi(env_ddt) : (is_nemochonk ? 0 : 1);
             const char * env_mf = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_FORKS");
             const int ddtree_max_forks = env_mf ? std::clamp(std::atoi(env_mf), 1, 6) : (is_dense_muse ? 4 : 3);
             const char * env_ms = std::getenv("LLAMA_DFLASH2_DDTREE_MAX_SIBS");
