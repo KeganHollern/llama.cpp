@@ -98,6 +98,13 @@
 #include "ggml-sycl/pool.hpp"
 #include "ggml-sycl/xmx-compat.hpp"
 #include "ggml-sycl/cross_entropy_loss.hpp"
+#include "ggml-sycl/fattn-few.hpp"
+#include "ggml-sycl/block-select.hpp"
+#include "ggml-sycl/heads.hpp"
+#include "ggml-sycl/hyper-connection.hpp"
+#include "ggml-sycl/delta-net.hpp"
+#include "ggml-sycl/moe-tiles.hpp"
+#include "ggml-sycl/dense.hpp" 
 
 #define MEM_SIZE_2M	0x00200000
 #define MEM_SIZE_1G	0x40000000
@@ -115,6 +122,15 @@ int g_ggml_sycl_fa_onednn = 1;
 int g_ggml_sycl_fa_onednn_max_kv = 0;
 int g_ggml_sycl_enable_mkl_fa = 1;
 int g_ggml_sycl_fa_dpas = 1;
+int g_ggml_sycl_fa_few = 1;
+int g_ggml_sycl_moe_tiles = 1;
+int g_ggml_sycl_moe_tiles_q8 = 1;
+int g_ggml_sycl_dense_fp32 = 1;
+int g_ggml_sycl_k8_block_select = 1;
+int g_ggml_sycl_k8_heads = 1;
+int g_ggml_sycl_k8_hc = 1;
+int g_ggml_sycl_k8_delta_net = 1;
+std::atomic<uint64_t> g_ggml_sycl_layout_changes{ 0 };
 int g_ggml_sycl_lightning_indexer = 1;
 int g_ggml_sycl_lightning_indexer_xmx_types = GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT;
 int g_ggml_sycl_lightning_indexer_xmx_shapes = GGML_SYCL_XMX_GATHER_SHAPES_DEFAULT;
@@ -477,6 +493,14 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_memtrace_step = ggml_sycl_get_env("GGML_SYCL_MEMTRACE_STEP", 64);
         g_ggml_sycl_enable_vmm = ggml_sycl_get_env("GGML_SYCL_ENABLE_VMM", 1);
         g_ggml_sycl_enable_fusion = ggml_sycl_get_env("GGML_SYCL_ENABLE_FUSION", 1);
+        g_ggml_sycl_fa_few = ggml_sycl_get_env("GGML_SYCL_FA_FEW", 1);
+        g_ggml_sycl_moe_tiles = ggml_sycl_get_env("GGML_SYCL_MOE_TILES", 1);
+        g_ggml_sycl_moe_tiles_q8 = ggml_sycl_get_env("GGML_SYCL_MOE_TILES_Q8", 1);
+        g_ggml_sycl_dense_fp32 = ggml_sycl_get_env("GGML_SYCL_DENSE_FP32", 1);
+        g_ggml_sycl_k8_block_select = ggml_sycl_get_env("GGML_SYCL_K8_BLOCK_SELECT", 1);
+        g_ggml_sycl_k8_heads = ggml_sycl_get_env("GGML_SYCL_K8_HEADS", 1);
+        g_ggml_sycl_k8_hc = ggml_sycl_get_env("GGML_SYCL_K8_HC", 1);
+        g_ggml_sycl_k8_delta_net = ggml_sycl_get_env("GGML_SYCL_K8_DELTA_NET", 1);
         g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
         g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
         g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
@@ -1033,6 +1057,8 @@ static bool ggml_sycl_buffer_init_staging(ggml_backend_sycl_buffer_context * ctx
 
 static void ggml_sycl_moe_cache_reorder_slots_sync(const ggml_tensor * tensor, size_t offset, size_t size, dpct::queue_ptr stream);
 static int  ggml_sycl_moe_cache_cpy_reordered(const ggml_tensor * src, ggml_tensor * dst, dpct::queue_ptr stream);
+static void ggml_sycl_restore_layout(const ggml_tensor * tensor);
+static void ggml_sycl_forget_layout(const ggml_tensor * tensor, size_t size);
 
 static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *tensor,
@@ -1043,6 +1069,7 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     GGML_SYCL_DEBUG(" size=%zu offset=%zu\n", size, offset);
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
     ggml_sycl_set_device(ctx->device);
+    ggml_sycl_forget_layout(tensor, size);
 
     // Direct DMA fast path when source is already SYCL USM pinned host memory (e.g., checkpoint restore)
     if (size >= 4096 && ctx->stream != nullptr &&
@@ -1349,6 +1376,7 @@ static void ggml_backend_sycl_buffer_get_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_sycl_buffer_context * ctx = ( ggml_backend_sycl_buffer_context *)buffer->context;
 
     ggml_sycl_set_device(ctx->device);
+    ggml_sycl_restore_layout(tensor);
     sycl::queue & stream = ctx->stream ? *ctx->stream : dpct::dev_mgr::instance().get_device(ctx->device).default_queue();
 
     // Direct DMA fast path when destination is already SYCL USM pinned host memory (e.g., common_ckpt_host / buf_output)
@@ -6557,7 +6585,7 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
     }
 
     ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-    if (!extra || extra->optimized_feature.reorder) {
+    if (!extra || extra->optimized_feature.reorder || extra->optimized_feature.tiles || extra->optimized_feature.plain) {
         return;  // Skip permutations and already reordered tensors
     }
 
@@ -6580,11 +6608,123 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
     }
 
     if (reorder_qw(src0, ctx->stream())) {
-        extra->optimized_feature.reorder = true;  // Used to decode/dequan in next steps and avoid re-reordering
+        extra->optimized_feature.reorder = true;
+        ++g_ggml_sycl_layout_changes;  // Used to decode/dequan in next steps and avoid re-reordering
         // Drain one-time reorder BCS memcpy + async_free before any cross-device P2P barrier.
         // Safe only outside active SYCL command_graph recording.
         if (ggml_sycl_info().active_device_count > 1 && !g_ggml_sycl_recording_graph) {
             ctx->stream()->wait();
+        }
+    }
+}
+
+void ggml_sycl_opt_for_reorder_dmmv(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                    const ggml_tensor * src1, ggml_tensor * dst) {
+    opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
+}
+
+static ggml_tensor_extra_gpu * ggml_sycl_layout_of(const ggml_tensor * tensor) {
+    const ggml_tensor * w = tensor->view_src != nullptr ? tensor->view_src : tensor;
+    return w->extra != nullptr && w->buffer != nullptr && ggml_backend_buffer_is_sycl(w->buffer) ? static_cast<ggml_tensor_extra_gpu *>(w->extra) : nullptr;
+}
+
+static void restore_weight(const ggml_tensor * w) {
+    auto * extra = static_cast<ggml_tensor_extra_gpu *>(w->extra);
+    auto * bctx  = static_cast<ggml_backend_sycl_buffer_context *>(w->buffer->context);
+    auto & dev   = dpct::dev_mgr::instance().get_device(bctx->device);
+    dev.queues_wait_and_throw();
+    dpct::queue_ptr stream = bctx->stream ? bctx->stream : &dev.default_queue();
+
+    const size_t size = ggml_nbytes(w);
+    std::vector<uint64_t> source(size, 0);
+    std::vector<uint8_t>  bytes(size);
+    ggml_tensor numbers = *w;
+    numbers.data = ggml_sycl_malloc_device(size, *stream);
+    GGML_ASSERT(numbers.data != nullptr && "no memory to restore the layout of a weight");
+    for (int shift = 0; shift < 64 && (size - 1) >> shift != 0; shift += 8) {
+        for (size_t i = 0; i < size; ++i) {
+            bytes[i] = (uint8_t) (i >> shift);
+        }
+        stream->memcpy(numbers.data, bytes.data(), size).wait();
+        if (extra->optimized_feature.tiles) {
+            ggml_sycl_to_tiles(*stream, &numbers);
+        } else {
+            GGML_ASSERT(reorder_qw(&numbers, stream));
+        }
+        stream->memcpy(bytes.data(), numbers.data, size).wait();
+        for (size_t i = 0; i < size; ++i) {
+            source[i] |= (uint64_t) bytes[i] << shift;
+        }
+    }
+    ggml_sycl_free_device(numbers.data, *stream);
+
+    std::vector<uint8_t> plain(size);
+    stream->memcpy(bytes.data(), w->data, size).wait();
+    for (size_t i = 0; i < size; ++i) {
+        plain[source[i]] = bytes[i];
+    }
+    stream->memcpy(w->data, plain.data(), size).wait();
+    extra->optimized_feature.reorder = false;
+    extra->optimized_feature.tiles   = false;
+    ++g_ggml_sycl_layout_changes;
+}
+
+static void ggml_sycl_restore_layout(const ggml_tensor * tensor) {
+    const auto * extra = ggml_sycl_layout_of(tensor);
+    if (extra != nullptr && (extra->optimized_feature.reorder || extra->optimized_feature.tiles)) {
+        restore_weight(tensor->view_src != nullptr ? tensor->view_src : tensor);
+    }
+}
+
+static void ggml_sycl_forget_layout(const ggml_tensor * tensor, size_t size) {
+    auto * extra = ggml_sycl_layout_of(tensor);
+    if (extra == nullptr) {
+        return;
+    }
+    const ggml_tensor * w = tensor->view_src != nullptr ? tensor->view_src : tensor;
+    const optimize_feature & has = extra->optimized_feature;
+    if (!has.reorder && !has.tiles) {
+        return;
+    }
+    if (size != ggml_nbytes(w)) {
+        ggml_sycl_restore_layout(w);
+    }
+    extra->optimized_feature.reorder = false;
+    extra->optimized_feature.tiles   = false;
+    ++g_ggml_sycl_layout_changes;
+}
+
+static void ggml_sycl_settle_layouts(const ggml_cgraph * cgraph) {
+    const auto settle = [](const ggml_tensor * t, bool optimize_feature::* rule) {
+        auto * extra = ggml_sycl_layout_of(t);
+        if (extra == nullptr || extra->optimized_feature.*rule) {
+            return;
+        }
+        if (extra->optimized_feature.tiles || rule == &optimize_feature::plain) {
+            ggml_sycl_restore_layout(t);
+        }
+        extra->optimized_feature.no_tiles = true;
+        extra->optimized_feature.*rule    = true;
+    };
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (ggml_sycl_is_idle(node)) {
+            continue;
+        }
+        if (node->view_src != nullptr) {
+            settle(node, &optimize_feature::plain);
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * src = node->src[j];
+            if (src == nullptr || (src->extra == nullptr && src->view_src == nullptr)) {
+                continue;
+            }
+            const bool is_product = node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID;
+            if (j != 0 || src->view_src != nullptr || (!is_product && node->op != GGML_OP_GET_ROWS)) {
+                settle(src, &optimize_feature::plain);
+            } else if (!is_product || node->src[1]->type != GGML_TYPE_F32 || (node->op == GGML_OP_MUL_MAT && ggml_nrows(node->src[1]) != node->src[1]->ne[1])) {
+                settle(src, &optimize_feature::no_tiles);
+            }
         }
     }
 }
@@ -6626,6 +6766,9 @@ static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tenso
         return;
     }
     if (src0->type == GGML_TYPE_Q2_K && (src0->nb[2] % 4 != 0 || (uintptr_t) src0->data % 4 != 0)) {
+        return;
+    }
+    if (auto * ex_t = static_cast<ggml_tensor_extra_gpu *>(src0->extra); !ex_t || ex_t->optimized_feature.tiles || ex_t->optimized_feature.plain) {
         return;
     }
     if (src0->type == GGML_TYPE_IQ3_XXS && (src0->nb[2] % 8 != 0 || (uintptr_t) src0->data % 8 != 0)) {
@@ -6719,6 +6862,18 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     if (dst->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
         ggml_sycl_op_fwht(ctx, src1, dst)) {
         return;
+    }
+
+    if (ggml_sycl_is_in_tiles(src0)) {
+        ggml_sycl_mul_mat_tiles(ctx, dst);
+        return;
+    }
+
+    if (ggml_sycl_can_mul_mat_dense(ctx, dst)) {
+        opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
+        if (ggml_sycl_mul_mat_dense(ctx, dst)) {
+            return;
+        }
     }
 
     const bool split = ggml_backend_buffer_is_sycl_split(src0->buffer);
@@ -7076,6 +7231,9 @@ static bool ggml_sycl_mul_mat_id_glu_fused(ggml_backend_sycl_context & ctx, ggml
     const ggml_tensor * wg  = gate->src[0];
     const ggml_tensor * wu  = up->src[0];
     const ggml_tensor * act = gate->src[1];
+    if (ggml_sycl_is_in_tiles(wg) || ggml_sycl_is_in_tiles(wu)) {
+        return false;
+    }
     const ggml_tensor * ids = gate->src[2];
     if (act != up->src[1] || ids != up->src[2] || wg->type != wu->type ||
         !ggml_are_same_shape(wg, wu) || wg->nb[2] != wu->nb[2] ||
@@ -7162,6 +7320,9 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
     // this writes glu->data directly rather than the per-device row slices that
     // ggml_sycl_op_mul_mat() stitches back together, so it cannot serve split weights
     if (ggml_backend_buffer_is_sycl_split(wu->buffer) || ggml_backend_buffer_is_sycl_split(wg->buffer)) {
+        return false;
+    }
+    if (ggml_sycl_is_in_tiles(wu) || ggml_sycl_is_in_tiles(wg)) {
         return false;
     }
 
@@ -7669,6 +7830,11 @@ static bool ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
     const int64_t n_as = ne02;
     const int64_t n_ids = ids->ne[0];
+
+    if (ggml_sycl_is_in_tiles(src0)) {
+        ggml_sycl_mul_mat_id_tiles(ctx, dst);
+        return false;
+    }
 
     const ggml_sycl_scale_args scale = ggml_sycl_make_mul_mat_id_scale_args(dst);
 
@@ -13253,7 +13419,7 @@ static inline uint64_t ggml_sycl_mix64(uint64_t h, uint64_t v) {
 
 static inline void ggml_sycl_prescan_fingerprint(const ggml_cgraph * cgraph, uint64_t & out_fp1, uint64_t & out_fp2) {
     uint64_t h1 = ggml_sycl_mix64(0x243f6a8885a308d3ULL, (uint64_t) cgraph->n_nodes | ((uint64_t) cgraph->n_leafs << 32));
-    uint64_t h2 = ggml_sycl_mix64(0x13198a2e03707344ULL, ((uint64_t) g_ggml_sycl_enable_fusion << 1) | (uint64_t) g_ggml_sycl_fuse_conv_window);
+    uint64_t h2 = ggml_sycl_mix64(0x13198a2e03707344ULL, ((uint64_t) g_ggml_sycl_enable_fusion << 1) | (uint64_t) g_ggml_sycl_fuse_conv_window | (g_ggml_sycl_layout_changes.load(std::memory_order_relaxed) << 4));
     const int n_nodes = cgraph->n_nodes;
     for (int k = 0; k < n_nodes; ++k) {
         const ggml_tensor * n = cgraph->nodes[k];
@@ -13300,6 +13466,7 @@ static inline void ggml_sycl_prescan_fingerprint(const ggml_cgraph * cgraph, uin
 }
 
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
+    ggml_sycl_settle_layouts(cgraph);
     sycl_ctx->q8_1_cache.invalidate();
     struct q8_1_end_guard {
         ggml_backend_sycl_context * ctx;
@@ -13376,6 +13543,25 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     auto & conv_replay_at_conv     = plan.conv_replay_at_conv;
 
     if (!prescan_hit) {
+    // Reserve nodes owned by k8 Xe2 fusions so legacy prescan skips do not clobber them.
+    std::vector<uint8_t> k8_owned((size_t) cgraph->n_nodes, 0);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (ggml_sycl_is_idle(cgraph->nodes[i])) {
+            continue;
+        }
+        int nk = ggml_sycl_match_delta_net(*sycl_ctx, cgraph, i);
+        if (nk == 0) nk = ggml_sycl_match_hyper_connection(*sycl_ctx, cgraph, i);
+        if (nk == 0) nk = ggml_sycl_match_moe_tiles(*sycl_ctx, cgraph, i);
+        if (nk == 0) nk = ggml_sycl_match_heads(*sycl_ctx, cgraph, i);
+        if (nk == 0) nk = ggml_sycl_match_flash_attn_ext_few(*sycl_ctx, cgraph, i);
+        if (nk == 0 && cgraph->nodes[i]->op == GGML_OP_LIGHTNING_INDEXER) nk = ggml_sycl_match_block_select(*sycl_ctx, cgraph, i);
+        if (nk > 0) {
+            for (int k = 0; k < nk && i + k < cgraph->n_nodes; ++k) {
+                k8_owned[(size_t) (i + k)] = 1;
+            }
+            i += nk - 1;
+        }
+    }
     // Pre-scan conv_window matches that can read directly from cache[rs_s_copy[0]] so we can
     // safely elide build_rs() GET_ROWS nodes whose only non-empty consumers are disjoint conv_windows.
     if (g_ggml_sycl_fuse_conv_window && g_ggml_sycl_enable_fusion) {
@@ -13394,6 +13580,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             return t;
         };
         for (int i = 0; i < cgraph->n_nodes; ++i) {
+            if (k8_owned[(size_t) i]) continue;
             const ggml_tensor * n = cgraph->nodes[i];
             if (n->op != GGML_OP_CONCAT || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
             ggml_sycl_conv_window_match cm;
@@ -13605,7 +13792,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                                              ggml_get_op_params_f32(n->src[0], 0) == 0.0f;
                 const bool mask_f16        = n->src[0] && n->src[0]->type == GGML_TYPE_F16 &&
                                              n->src[2] == nullptr && n->src[3] == nullptr && n->src[4] == nullptr;
-                if (n->op == GGML_OP_TOP_K_MASK && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                if (!k8_owned[(size_t) k] && n->op == GGML_OP_TOP_K_MASK && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
                     !(n->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                     (mask_const_zero || mask_f16) &&
                     ggml_node_get_use_count(cgraph, k) == 1) {
@@ -13615,7 +13802,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             if (!tkm_idx.empty()) {
                 for (int k = 0; k < cgraph->n_nodes; ++k) {
                     const ggml_tensor * fa = cgraph->nodes[k];
-                    if (fa->op != GGML_OP_FLASH_ATTN_EXT || (fa->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !fa->src[3]) {
+                    if (k8_owned[(size_t) k] || fa->op != GGML_OP_FLASH_ATTN_EXT || (fa->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !fa->src[3] ||
+                        ggml_sycl_flash_attn_ext_few_supported(sycl_ctx->device, fa)) {
                         continue;
                     }
                     const ggml_tensor * m_in = fa->src[3];
@@ -13685,7 +13873,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 std::unordered_map<const ggml_tensor *, int> tkr_idx;
                 for (int k = 0; k < cgraph->n_nodes; ++k) {
                     const ggml_tensor * n = cgraph->nodes[k];
-                    if (is_tkr(n) && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                    if (!k8_owned[(size_t) k] && is_tkr(n) && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
                         !(n->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                         ggml_node_get_use_count(cgraph, k) == 1) {
                         tkr_idx[n] = k;
@@ -13697,8 +13885,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                     };
                     for (int k = 0; k < cgraph->n_nodes; ++k) {
                         const ggml_tensor * fa = cgraph->nodes[k];
-                        if (fa->op != GGML_OP_FLASH_ATTN_EXT || (fa->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
-                            !fa->src[3] || !fa->src[5]) {
+                        if (k8_owned[(size_t) k] || fa->op != GGML_OP_FLASH_ATTN_EXT || (fa->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                            !fa->src[3] || !fa->src[5] || ggml_sycl_flash_attn_ext_few_supported(sycl_ctx->device, fa)) {
                             continue;
                         }
                         const ggml_tensor * r_node = fa->src[5];
@@ -14230,6 +14418,44 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 }
             }
         } q8_inv { sycl_ctx, cgraph, q8_op_start_i, i, nullptr };
+
+        // k8 Xe2 DPAS/ESIMD multi-op fusions (per-module env-gated).
+        if (conv_window.concat == nullptr) {
+            static const int k8_dbg = ggml_sycl_get_env("GGML_SYCL_K8_DEBUG", 0);
+            struct k8_stats_t {
+                std::atomic<int64_t> dn{0}, hc{0}, mt{0}, mm{0}, hd{0}, fa{0}, bs{0};
+                int dbg = 0;
+                ~k8_stats_t() {
+                    if (dbg) {
+                        fprintf(stderr, "[K8_STATS] delta_net=%lld hc=%lld moe_tiles=%lld dense_mm=%lld heads=%lld fattn_few=%lld block_select=%lld\n",
+                            (long long)dn.load(), (long long)hc.load(), (long long)mt.load(), (long long)mm.load(),
+                            (long long)hd.load(), (long long)fa.load(), (long long)bs.load());
+                    }
+                }
+            };
+            static k8_stats_t k8_st;
+            if (k8_dbg) k8_st.dbg = 1;
+            int n_k8 = 0;
+            if (n_k8 == 0 && (n_k8 = ggml_sycl_try_fuse_delta_net(*sycl_ctx, cgraph, i)) > 0) {
+                if (k8_dbg) k8_st.dn.fetch_add(1, std::memory_order_relaxed);
+            } else if (n_k8 == 0 && (n_k8 = ggml_sycl_try_fuse_hyper_connection(*sycl_ctx, cgraph, i)) > 0) {
+                if (k8_dbg) k8_st.hc.fetch_add(1, std::memory_order_relaxed);
+            } else if (n_k8 == 0 && (n_k8 = ggml_sycl_try_fuse_moe_tiles(*sycl_ctx, cgraph, i)) > 0) {
+                if (k8_dbg) k8_st.mt.fetch_add(1, std::memory_order_relaxed);
+            } else if (n_k8 == 0 && (n_k8 = ggml_sycl_try_fuse_mul_mats(*sycl_ctx, cgraph, i)) > 0) {
+                if (k8_dbg) k8_st.mm.fetch_add(1, std::memory_order_relaxed);
+            } else if (n_k8 == 0 && (n_k8 = ggml_sycl_try_fuse_heads(*sycl_ctx, cgraph, i)) > 0) {
+                if (k8_dbg) k8_st.hd.fetch_add(1, std::memory_order_relaxed);
+            } else if (n_k8 == 0 && (n_k8 = ggml_sycl_try_fuse_flash_attn_ext_few(*sycl_ctx, cgraph, i)) > 0) {
+                if (k8_dbg) k8_st.fa.fetch_add(1, std::memory_order_relaxed);
+            } else if (n_k8 == 0 && node->op == GGML_OP_LIGHTNING_INDEXER && (n_k8 = ggml_sycl_try_fuse_block_select(*sycl_ctx, cgraph, i)) > 0) {
+                if (k8_dbg) k8_st.bs.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (n_k8 > 0) {
+                i += n_k8 - 1;
+                continue;
+            }
+        }
 
         // Run the window and cache updates at the convolution.
         if (conv_window.concat == nullptr && node->op == GGML_OP_CONCAT &&
@@ -14912,7 +15138,7 @@ static bool ggml_sycl_graph_update_required(ggml_sycl_graph * graph, ggml_cgraph
 // made before recording started, which SYCL graphs do not allow.
 static bool mul_mat_uses_onednn(int device, ggml_tensor * dst) {
 #if GGML_SYCL_DNNL
-    if (!g_ggml_sycl_enable_dnn) {
+    if (!g_ggml_sycl_enable_dnn || ggml_sycl_is_in_tiles(dst->src[0])) {
         return false;
     }
 
@@ -15009,7 +15235,7 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
         return true;
     }
     const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
-    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst)) {
+    if (ggml_sycl_is_in_tiles(src0) || ggml_sycl_mul_mat_id_should_use_mmvq(dst)) {
         return false;
     }
     return !ggml_sycl_mul_mat_id_device_sched_eligible(dst) ||
@@ -15078,10 +15304,14 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
             return false;
         }
 
+        ggml_sycl_prepare_hyper_connection(*ctx, cgraph, i);
         // Reorder expert weights before recording, so the reorder state that
         // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
-        if (node_op == GGML_OP_MUL_MAT_ID && mul_mat_id_reorders_src0(node)) {
-            opt_for_reorder_id(ctx, node->src[0]);
+        if (node_op == GGML_OP_MUL_MAT_ID) {
+            ggml_sycl_prepare_moe_tiles(*ctx, cgraph, i);
+            if (mul_mat_id_reorders_src0(node)) {
+                opt_for_reorder_id(ctx, node->src[0]);
+            }
         }
 
         switch (node_op) {
@@ -15288,7 +15518,32 @@ static void ggml_backend_sycl_event_wait(ggml_backend_t backend, ggml_backend_ev
 
 static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph,
                                               ggml_backend_graph_optimize_params * params) {
-    GGML_UNUSED(backend);
+    auto & k8_ctx = *static_cast<ggml_backend_sycl_context *>(backend->context);
+    auto add_k8_alloc_deps = [&](int start, int last_node) {
+        for (int k = start; k < last_node; ++k) {
+            params->add_alloc_dep(params->user_data, cgraph->nodes[k], cgraph->nodes[last_node]);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                if (cgraph->nodes[k]->src[j]) {
+                    params->add_alloc_dep(params->user_data, cgraph->nodes[k]->src[j], cgraph->nodes[last_node]);
+                }
+            }
+        }
+    };
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        i = std::max({ i,
+            ggml_sycl_gather_delta_net(k8_ctx, cgraph, i, params),
+            ggml_sycl_gather_hyper_connection(k8_ctx, cgraph, i, params),
+            ggml_sycl_gather_moe_tiles(k8_ctx, cgraph, i, params),
+            ggml_sycl_gather_mul_mats(k8_ctx, cgraph, i) });
+    }
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (const int n = std::max({ ggml_sycl_match_heads(k8_ctx, cgraph, i),
+                                     ggml_sycl_match_flash_attn_ext_few(k8_ctx, cgraph, i),
+                                     cgraph->nodes[i]->op == GGML_OP_LIGHTNING_INDEXER ? ggml_sycl_match_block_select(k8_ctx, cgraph, i) : 0 })) {
+            add_k8_alloc_deps(i, i + n - 1);
+            i += n - 1;
+        }
+    }
     auto add_compute_dep = [&](const ggml_tensor * t, ggml_tensor * until) {
         if (t == nullptr) {
             return;

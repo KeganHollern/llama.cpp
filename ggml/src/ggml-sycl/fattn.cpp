@@ -19,6 +19,7 @@
 #include "fattn-vec.hpp"
 #include "fattn.hpp"
 #include "fattn-onednn.hpp"
+#include "fattn-few.hpp"
 #include "fattn-sparse.hpp"
 #include "fattn-dpas.hpp"
 
@@ -400,6 +401,11 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         const int64_t n_heads = (V->ne[0] * V->ne[2]) / d;
         V->ne[0] = d;
         V->ne[2] = n_heads;
+    }
+
+    if (ggml_sycl_flash_attn_ext_few_supported(ctx.device, dst)) {
+        ggml_sycl_flash_attn_ext_few(ctx, dst);
+        return;
     }
 
     // sparse nodes are gathered down to n_kv_max rows and re-dispatched here

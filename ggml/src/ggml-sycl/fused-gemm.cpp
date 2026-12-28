@@ -1361,8 +1361,10 @@ static bool ggml_sycl_build_mmid_schedule_bn(const int32_t * ids_dev, size_t ids
                 for (int64_t t = n_tiles + tid; t < n_tiles_max; t += MMID_SCHED_WG) {
                     tiles[t] = { 0, 0, 0 };
                 }
-                for (int64_t e = tid; e <= n_as; e += MMID_SCHED_WG) {
-                    expert_offsets[e] = off[e];
+                if (expert_offsets != nullptr) {
+                    for (int64_t e = tid; e <= n_as; e += MMID_SCHED_WG) {
+                        expert_offsets[e] = off[e];
+                    }
                 }
                 // Zero any skipped slots (e < 0 || e >= n_as) inline so callers do not pay an extra kernel launch.
                 // Common-case inference has off[n_as] == n_routes and skips this loop completely.
@@ -1383,6 +1385,42 @@ static bool ggml_sycl_build_mmid_schedule_bn(const int32_t * ids_dev, size_t ids
             });
     });
     return true;
+}
+
+int64_t ggml_sycl_mmid_max_tiles(int64_t total_rows, int64_t n_as, int64_t bn) {
+    return grouped_gemm_max_tiles(total_rows, n_as, bn);
+}
+
+bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
+                                   int64_t n_tokens, int bn, mmid_row_mapping * row_mapping,
+                                   ggml_sycl_grouped_gemm_tile * tiles, dpct::queue_ptr stream) {
+    const int64_t n_tiles_max = grouped_gemm_max_tiles(n_tokens * n_ids, n_as, bn);
+    return ggml_sycl_build_mmid_schedule_bn(ids_dev, ids_token_stride, n_as, n_ids, n_tokens, n_tiles_max,
+                                            bn, row_mapping, tiles, nullptr, stream, {}, 0);
+}
+
+void ggml_sycl_zero_skipped_rows(const ggml_sycl_grouped_gemm_rows & dst, int64_t n_cols,
+                                 const int32_t * ids_dev, size_t ids_token_stride,
+                                 int64_t n_ids, int64_t n_tokens, dpct::queue_ptr stream) {
+    const int64_t n_routes = n_tokens * n_ids;
+    if (n_routes <= 0 || n_cols <= 0) {
+        return;
+    }
+    constexpr int WG = 256;
+    stream->parallel_for(
+        sycl::nd_range<1>((size_t) n_routes * WG, WG),
+        [=](sycl::nd_item<1> item) {
+            const int64_t r     = (int64_t) item.get_group(0);
+            const int64_t token = r / n_ids;
+            const int64_t slot  = r - token * n_ids;
+            const int32_t e     = ((const int32_t *) ((const char *) ids_dev + token * ids_token_stride))[slot];
+            if (e < 0) {
+                float * out = (float *) (dst.base + (slot % dst.ne1) * dst.nb1 + token * dst.nb2);
+                for (int64_t j = (int64_t) item.get_local_id(0); j < n_cols; j += WG) {
+                    out[j] = 0.0f;
+                }
+            }
+        });
 }
 
 bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,

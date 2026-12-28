@@ -139,6 +139,14 @@ bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, bool reordered, const v
                                     int64_t total_rows, std::vector<ggml_sycl_grouped_gemm_tile> & tiles,
                                     ggml_sycl_pool & pool, dpct::queue_ptr stream);
 
+int64_t ggml_sycl_mmid_max_tiles(int64_t total_rows, int64_t n_as, int64_t bn);
+bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
+                                   int64_t n_tokens, int bn, mmid_row_mapping * row_mapping,
+                                   ggml_sycl_grouped_gemm_tile * tiles, dpct::queue_ptr stream);
+void ggml_sycl_zero_skipped_rows(const ggml_sycl_grouped_gemm_rows & dst, int64_t n_cols,
+                                 const int32_t * ids_dev, size_t ids_token_stride,
+                                 int64_t n_ids, int64_t n_tokens, dpct::queue_ptr stream);
+
 // Build routing and tile tables on the device; unused tile slots are empty.
 bool ggml_sycl_build_mmid_schedule(const int32_t * ids_dev, size_t ids_token_stride, int64_t n_as, int64_t n_ids,
                                    int64_t n_tokens, int64_t n_tiles_max, mmid_row_mapping * row_mapping,

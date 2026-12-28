@@ -437,14 +437,14 @@ struct common_sampler * common_sampler_init(
     }
 
     const bool rbudget_unlimited = rbudget == nullptr || (params.reasoning_budget_tokens < 0 && !params.reasoning_control);
-    const bool opt_gpu_grammar = common_sampler_gpu_grammar_optimistic() && params.n_probs == 0 && rbudget_unlimited;
-    if (grmr && params.backend_sampling && !llama_sampler_grammar_is_unconstrained(grmr) && !opt_gpu_grammar) {
+    const bool opt_gpu_fallback = common_sampler_gpu_grammar_optimistic() && params.n_probs == 0;
+    if (grmr && params.backend_sampling && !llama_sampler_grammar_is_unconstrained(grmr) && !opt_gpu_fallback) {
         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
 
         params.backend_sampling = false;
     }
 
-    if (!rbudget_unlimited && params.backend_sampling) {
+    if (!rbudget_unlimited && params.backend_sampling && !opt_gpu_fallback) {
         LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
 
         params.backend_sampling = false;
@@ -629,11 +629,11 @@ bool common_sampler_reinit(
     }
 
     const bool rbudget_unlimited = new_rbudget == nullptr || (params.reasoning_budget_tokens < 0 && !params.reasoning_control);
-    const bool opt_gpu_grammar = common_sampler_gpu_grammar_optimistic() && params.n_probs == 0 && rbudget_unlimited;
-    if (new_grmr && params.backend_sampling && !llama_sampler_grammar_is_unconstrained(new_grmr) && !opt_gpu_grammar) {
+    const bool opt_gpu_fallback = common_sampler_gpu_grammar_optimistic() && params.n_probs == 0;
+    if (new_grmr && params.backend_sampling && !llama_sampler_grammar_is_unconstrained(new_grmr) && !opt_gpu_fallback) {
         params.backend_sampling = false;
     }
-    if (!rbudget_unlimited && params.backend_sampling) {
+    if (!rbudget_unlimited && params.backend_sampling && !opt_gpu_fallback) {
         params.backend_sampling = false;
     }
 
@@ -1070,35 +1070,13 @@ llama_token common_sampler_sample_from_outputs(common_sampler * gsmpl, const lla
         if (id != LLAMA_TOKEN_NULL) {
             LOG_DBG("%s: Backend sampler selected token: '%d'.\n", __func__, id);
 
-            const bool rbudget_constraining = gsmpl->rbudget &&
-                (common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING ||
-                 common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_WAITING_UTF8);
-            GGML_ASSERT(!rbudget_constraining && "using active reasoning budget forcing in combination with backend sampling is not supported");
-
+            const bool rbudget_forcing = gsmpl->rbudget &&
+                common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING;
             const bool grmr_active = grammar_should_apply(gsmpl);
-            if (!grmr_active) {
-                if (output.probs || output.sampled_logits || output.logits) {
-                    gsmpl->set_logits(n_vocab, output);
-                    for (size_t i = 0; i < cur_p.size; ++i) {
-                        if (cur_p.data[i].id == id) {
-                            cur_p.selected = i;
-                            break;
-                        }
-                    }
-                }
-                return id;
-            }
 
-            // Optimistic GPU grammar rejection sampling: validate the GPU-sampled token on CPU (~4 us).
-            // Only on the rare rejection (~0-8% of tokens) fetch this single row of raw logits on demand.
-            if (!grammar_first) {
-                llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
-                llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
-
-                llama_sampler_apply(grmr, &single_token_data_array);
-
-                if (single_token_data_array.data[0].logit != -INFINITY) {
-                    if (output.probs || output.sampled_logits) {
+            if (!rbudget_forcing) {
+                if (!grmr_active) {
+                    if (output.probs || output.sampled_logits || output.logits) {
                         gsmpl->set_logits(n_vocab, output);
                         for (size_t i = 0; i < cur_p.size; ++i) {
                             if (cur_p.data[i].id == id) {
@@ -1106,25 +1084,104 @@ llama_token common_sampler_sample_from_outputs(common_sampler * gsmpl, const lla
                                 break;
                             }
                         }
+                    } else {
+                        gsmpl->cur.assign(1, { id, 0.0f, 1.0f });
+                        cur_p = { gsmpl->cur.data(), 1, 0, true };
                     }
                     return id;
                 }
+
+                // Optimistic GPU grammar rejection sampling: validate the GPU-sampled token on CPU (~4 us).
+                // Only on the rare rejection (~0-8% of tokens) fetch this single row of raw logits on demand.
+                if (!grammar_first) {
+                    llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
+                    llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+
+                    llama_sampler_apply(grmr, &single_token_data_array);
+
+                    if (single_token_data_array.data[0].logit != -INFINITY) {
+                        if (output.probs || output.sampled_logits) {
+                            gsmpl->set_logits(n_vocab, output);
+                            for (size_t i = 0; i < cur_p.size; ++i) {
+                                if (cur_p.data[i].id == id) {
+                                    cur_p.selected = i;
+                                    break;
+                                }
+                            }
+                        } else {
+                            gsmpl->cur.assign(1, { id, 0.0f, 1.0f });
+                            cur_p = { gsmpl->cur.data(), 1, 0, true };
+                        }
+                        return id;
+                    }
+                }
             }
 
-            // Grammar rejected the unconstrained GPU token (or grammar_first was requested):
-            // fetch ONLY this row of raw logits from GPU VRAM and resample with grammar applied first.
+            // Grammar rejected the unconstrained GPU token, grammar_first was requested, or reasoning budget is forcing:
+            // fetch ONLY this row of raw logits from GPU VRAM and resample on CPU.
             const float * raw_logits = outputs->fetch_logits_ith(idx);
-            GGML_ASSERT(raw_logits != nullptr && "failed to fetch raw logits for grammar fallback");
+            GGML_ASSERT(raw_logits != nullptr && "failed to fetch raw logits for grammar/rbudget fallback");
 
-            gsmpl->set_raw_logits(n_vocab, raw_logits);
-            llama_sampler_apply(rbudget, &cur_p);
-            llama_sampler_apply(grmr,    &cur_p);
-            // chain is active on the GPU backend, so apply each stage explicitly on CPU for this fallback row
-            for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
-                llama_sampler_apply(llama_sampler_chain_get(chain, i), &cur_p);
+            // Lossless top-256 grammar fast path: if top-k (k <= 256) is the first active chain stage and
+            // >= k tokens in the global top-256 pass the grammar with logit strictly above the 256th token,
+            // no token outside top-256 can enter the valid top-k set.
+            bool fast_valid_done = false;
+            if (!rbudget_forcing && grmr_active && common_sampler_fast_cpu_topk_enabled() &&
+                gsmpl->params.n_probs == 0 && n_vocab > 1024) {
+                const int n_stages = llama_sampler_chain_n(chain);
+                int first_active = -1;
+                const char * first_name = nullptr;
+                for (int si = 0; si < n_stages; ++si) {
+                    const llama_sampler * sub = llama_sampler_chain_get(chain, si);
+                    const char * nm = sub ? llama_sampler_name(sub) : nullptr;
+                    if (!nm || nm[0] == '?') continue;
+                    first_active = si;
+                    first_name   = (nm[0] == '+') ? nm + 1 : nm;
+                    break;
+                }
+                const bool is_topk = first_active >= 0 && first_name != nullptr &&
+                    std::strcmp(first_name, "top-k") == 0 &&
+                    gsmpl->params.top_k > 0 && gsmpl->params.top_k <= 256;
+                const bool is_greedy_only = first_active == n_stages - 1 && first_name != nullptr &&
+                    std::strcmp(first_name, "greedy") == 0;
+                const int need_k = is_topk ? gsmpl->params.top_k : (is_greedy_only ? 1 : 0);
+                if (need_k > 0 && fast_top_k_f32(raw_logits, n_vocab, 256, gsmpl->cur)) {
+                    const float min_256 = gsmpl->cur.back().logit;
+                    cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, true };
+                    llama_sampler_apply(grmr, &cur_p);
+                    gsmpl->cur.erase(
+                        std::remove_if(gsmpl->cur.begin(), gsmpl->cur.end(),
+                            [](const llama_token_data & t) { return t.logit == -INFINITY; }),
+                        gsmpl->cur.end());
+                    if ((int) gsmpl->cur.size() >= need_k && gsmpl->cur[(size_t) need_k - 1].logit > min_256) {
+                        gsmpl->cur.resize((size_t) need_k);
+                        cur_p = { gsmpl->cur.data(), gsmpl->cur.size(), -1, true };
+                        if (is_greedy_only) {
+                            cur_p.selected = 0;
+                            fast_valid_done = true;
+                        } else {
+                            for (int si = first_active + 1; si < n_stages; ++si) {
+                                llama_sampler_apply(llama_sampler_chain_get(chain, si), &cur_p);
+                            }
+                            fast_valid_done = (cur_p.selected >= 0 && (size_t) cur_p.selected < cur_p.size);
+                        }
+                    }
+                }
             }
 
-            GGML_ASSERT(cur_p.selected != -1 && "no selected token during grammar fallback sampling");
+            if (!fast_valid_done) {
+                gsmpl->set_raw_logits(n_vocab, raw_logits);
+                llama_sampler_apply(rbudget, &cur_p);
+                if (grmr_active) {
+                    llama_sampler_apply(grmr, &cur_p);
+                }
+                // chain is active on the GPU backend, so apply each stage explicitly on CPU for this fallback row
+                for (int i = 0; i < llama_sampler_chain_n(chain); ++i) {
+                    llama_sampler_apply(llama_sampler_chain_get(chain, i), &cur_p);
+                }
+            }
+
+            GGML_ASSERT(cur_p.selected != -1 && "no selected token during grammar/rbudget fallback sampling");
             return cur_p.data[cur_p.selected].id;
         }
     }

@@ -1,4 +1,10 @@
 #include "llama-context.h"
+extern "C" {
+    GGML_API bool ggml_backend_is_meta(ggml_backend_t backend);
+    GGML_API const struct ggml_tensor * ggml_backend_meta_get_mirrored_simple_tensor(
+        ggml_backend_t meta_backend, const struct ggml_tensor * tensor,
+        ggml_backend_t target_backend, ggml_backend_t * out_simple_backend);
+}
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -1768,34 +1774,42 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     layer_inp_dev_alloc();
 }
 
-bool llama_context::supports_embd_row() const {
-    // the DFlash/DSpark decoder graphs read the device buffer
+ggml_tensor * llama_context::resolve_layer_inp_src() const {
     if (model.arch != LLM_ARCH_DFLASH) {
-        return false;
+        return nullptr;
     }
 
-    const ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
-    if (src == nullptr) {
-        return false;
+    ggml_tensor * src = cparams.ctx_other ? cparams.ctx_other->get_layer_inp_dev() : nullptr;
+    if (src == nullptr || src->buffer == nullptr) {
+        return nullptr;
     }
 
-    // the device running the draft encoder/layers must be able to read the buffer directly;
-    // otherwise (e.g. a single-GPU draft sharing a Meta TP target output head), reading layer_inp_dev
-    // forces the scheduler to copy the entire target batch buffer through host staging every step
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(src->buffer);
-    if (model.hparams.n_layer() > 0) {
-        ggml_backend_dev_t dev_enc = model.dev_layer(0);
-        if (dev_enc != nullptr && !ggml_backend_dev_supports_buft(dev_enc, buft)) {
-            return false;
+    ggml_backend_dev_t dev_enc = model.hparams.n_layer() > 0 ? model.dev_layer(0) : nullptr;
+    if (dev_enc != nullptr && !ggml_backend_dev_supports_buft(dev_enc, buft)) {
+        // Zero-copy lookup: if target's layer_inp_dev is a Meta mirrored tensor and the draft
+        // runs on one of Meta's member devices (e.g. --spec-draft-device SYCL0), read its local shard.
+        ggml_backend_t meta_be = cparams.ctx_other->get_layer_inp_backend();
+        ggml_backend_t enc_be  = backend_from_dev(dev_enc);
+        if (meta_be != nullptr && enc_be != nullptr && ggml_backend_is_meta(meta_be)) {
+            const ggml_tensor * shard = ggml_backend_meta_get_mirrored_simple_tensor(meta_be, src, enc_be, nullptr);
+            if (shard != nullptr) {
+                return const_cast<ggml_tensor *>(shard);
+            }
         }
+        return nullptr;
     }
     for (const auto & backend : backends) {
         if (ggml_backend_supports_buft(backend.get(), buft)) {
-            return true;
+            return src;
         }
     }
 
-    return false;
+    return nullptr;
+}
+
+bool llama_context::supports_embd_row() const {
+    return resolve_layer_inp_src() != nullptr;
 }
 
 ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
@@ -3825,7 +3839,7 @@ llm_graph_params llama_context::graph_params(
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
         /*.layer_inp_dev =*/ layer_inp_dev,
-        /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
+        /*.layer_inp_src =*/ resolve_layer_inp_src(),
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,

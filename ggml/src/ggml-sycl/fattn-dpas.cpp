@@ -666,9 +666,9 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         }
                         lt = sycl::reduce_over_group(sg, lt, sycl::plus<float>());
                         if (lane == 0) {
-                            const float a = (valid && sycl::isfinite(m_old)) ? sycl::native::exp(m_old - m_new) : 0.0f;
+                            const float a = (!valid || !sycl::isfinite(m_old)) ? 0.0f : (mt <= m_old ? 1.0f : sycl::native::exp(m_old - m_new));
                             sA[r] = a;
-                            sL[r] = sL[r] * a + lt;
+                            sL[r] = (a == 1.0f ? sL[r] : sL[r] * a) + lt;
                             sM[r] = m_new;
                         }
                     }
@@ -682,13 +682,15 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                         prefetch_rows(std::false_type{}, Kh, p.nb11, t0 + TK);
                     }
 
-                    // O^T = diag(alpha) O^T + V^T P^T. A = V^T (8 dims x 16 keys, lane = key), B = P^T (16 keys x 16 rows)
+                    // O^T = diag(alpha) O^T + V^T P^T. Skip rescale when all rows in tile kept m_old (a == 1.0f, exact 0-ULP).
 #pragma unroll
                     for (int t = 0; t < NR16; ++t) {
                         const float a = sA[t * 16 + lane];
+                        if (sycl::any_of_group(sg, a != 1.0f)) {
 #pragma unroll
-                        for (int x = 0; x < XT; ++x) {
-                            o[t][x] *= a;
+                            for (int x = 0; x < XT; ++x) {
+                                o[t][x] *= a;
+                            }
                         }
                     }
 #pragma unroll 1

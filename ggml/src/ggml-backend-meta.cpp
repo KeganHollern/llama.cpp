@@ -4035,8 +4035,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     ggml_tensor * node_j = bcj.nodes[nidx];
                     ggml_tensor * src0_j = node_j->src[0];
                     const int64_t V_j   = src0_j->ne[0];
-                    const int64_t k     = node_j->ne[0];
-                    const int64_t nrows = ggml_nrows(node_j);
+                    const int64_t k     = (node_j->op == GGML_OP_ARGMAX) ? 1 : node_j->ne[0];
+                    const int64_t nrows = (node_j->op == GGML_OP_ARGMAX) ? ggml_nelements(node_j) : ggml_nrows(node_j);
                     GGML_ASSERT(src0_j->type == GGML_TYPE_F32 && ggml_is_contiguous(src0_j));
                     GGML_ASSERT(ggml_is_contiguous(node_j));
                     ggml_tensor * s3d = ggml_new_tensor_3d(backend_ctx->select_aux_ctx.get(), GGML_TYPE_F32, 1, V_j, nrows);
@@ -4079,8 +4079,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             for (size_t m = 0; m < n_sel; m++) {
                 const int nidx = active_idxs[m];
                 ggml_tensor * mnode = cgraph->nodes[nidx];
-                const int64_t k     = mnode->ne[0];
-                const int64_t nrows = ggml_nrows(mnode);
+                const int64_t k     = (mnode->op == GGML_OP_ARGMAX) ? 1 : mnode->ne[0];
+                const int64_t nrows = (mnode->op == GGML_OP_ARGMAX) ? ggml_nelements(mnode) : ggml_nrows(mnode);
                 const size_t  voff  = node_val_offs[m] / sizeof(float);
 
                 std::vector<int32_t> dev_off(n_backends, 0);

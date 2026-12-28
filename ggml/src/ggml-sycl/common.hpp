@@ -13,7 +13,10 @@
 #ifndef GGML_SYCL_COMMON_HPP
 #define GGML_SYCL_COMMON_HPP
 
+#include <array>
+#include <atomic>
 #include <cstddef>
+#include <map>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -74,6 +77,15 @@ extern int g_ggml_sycl_enable_fusion;
 extern int g_ggml_sycl_fuse_conv_window;
 extern int g_ggml_sycl_enable_esimd;
 extern int g_ggml_sycl_mmid_esimd;
+extern int g_ggml_sycl_fa_few;
+extern int g_ggml_sycl_moe_tiles;
+extern int g_ggml_sycl_moe_tiles_q8;
+extern int g_ggml_sycl_dense_fp32;
+extern int g_ggml_sycl_k8_block_select;
+extern int g_ggml_sycl_k8_heads;
+extern int g_ggml_sycl_k8_hc;
+extern int g_ggml_sycl_k8_delta_net;
+extern std::atomic<uint64_t> g_ggml_sycl_layout_changes;
 extern int g_ggml_sycl_mmvq_wide;
 extern int g_ggml_sycl_enable_xmx_esimd;
 extern int g_ggml_sycl_xmx_max_cols;
@@ -358,6 +370,9 @@ inline dpct::err0 ggml_sycl_set_device(const int device) try {
 struct optimize_feature {
     bool reorder=false;
     bool onednn_optimized_gemm=false;
+    bool tiles=false;
+    bool plain=false;
+    bool no_tiles=false;
 };
 
 struct sycl_device_info {
@@ -551,6 +566,11 @@ struct ggml_sycl_q8_1_emit_spec {
     int64_t kx        = 0;
     int64_t kx_padded = 0;
     int64_t nrows     = 0;
+};
+
+struct ggml_sycl_group_counters {
+    uint32_t router_done[16];
+    uint32_t delta_net_readers[32];
 };
 
 struct ggml_backend_sycl_context {
@@ -783,7 +803,27 @@ struct ggml_backend_sycl_context {
         }
     } q8_1_cache;
 
+    std::map<std::array<int32_t, 8>, void *> rope_tables;
+    ggml_sycl_group_counters * group_counters   = nullptr;
+    sycl::queue *              group_counters_q = nullptr;
+
+    ggml_sycl_group_counters * get_group_counters(sycl::queue * q) {
+        if (group_counters == nullptr) {
+            group_counters = sycl::malloc_device<ggml_sycl_group_counters>(1, *q);
+            q->memset(group_counters, 0, sizeof(*group_counters)).wait();
+            group_counters_q = q;
+        }
+        return group_counters;
+    }
+
     ~ggml_backend_sycl_context() {
+        for (const auto & [parameters, table] : rope_tables) {
+            try { sycl::free(table, *stream()); } catch (...) {}
+        }
+        if (group_counters != nullptr && group_counters_q != nullptr) {
+            try { sycl::free(group_counters, *group_counters_q); } catch (...) {}
+            group_counters = nullptr;
+        }
         q8_1_cache.release();
     }
 };

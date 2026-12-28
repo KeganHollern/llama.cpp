@@ -290,14 +290,15 @@ ESIMD_INLINE sycl::ext::intel::esimd::simd<T, BW * BH * NB> load_2d_soft(const T
 }
 }  // namespace detail
 
-template <typename Arch, typename T, int BW, int BH = 1, int NB = 1, bool Transposed = false, bool Transformed = false>
-ESIMD_INLINE auto load_2d(const T * p, unsigned sw, unsigned sh, unsigned sp, int x, int y) {
+template <typename Arch, typename T, int BW, int BH = 1, int NB = 1, bool Transposed = false, bool Transformed = false,
+          typename PropertyListT = sycl::ext::oneapi::experimental::empty_properties_t>
+ESIMD_INLINE auto load_2d(const T * p, unsigned sw, unsigned sh, unsigned sp, int x, int y, PropertyListT props = {}) {
     static_assert(Arch::block_2d, "2D block load in a kernel built for an architecture without 2D block messages");
     if constexpr (emulated) {
         static_assert(!Transformed, "the emulated 2D load does not transform (VNNI)");
         return detail::load_2d_soft<T, BW, BH, NB, Transposed>(p, sw, sh, sp, x, y);
     } else {
-        return sycl::ext::intel::esimd::load_2d<T, BW, BH, NB, Transposed, Transformed>(p, sw, sh, sp, x, y);
+        return sycl::ext::intel::esimd::load_2d<T, BW, BH, NB, Transposed, Transformed>(p, sw, sh, sp, x, y, props);
     }
 }
 }  // namespace esimd

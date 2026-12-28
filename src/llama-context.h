@@ -126,7 +126,8 @@ struct llama_context {
 
     float * get_embeddings_layer_inp(uint32_t lid);
 
-    ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
+    ggml_tensor *  get_layer_inp_dev()     const { return layer_inp_dev; }
+    ggml_backend_t get_layer_inp_backend() const { return layer_inp_backend; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
 
     llama_token * get_sampled_tokens() const;
@@ -161,6 +162,7 @@ struct llama_context {
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
+    ggml_tensor * resolve_layer_inp_src() const;
 
     // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);

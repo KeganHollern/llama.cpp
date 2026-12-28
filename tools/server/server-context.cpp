@@ -2557,14 +2557,16 @@ private:
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
             const bool rbudget_unlimited = !task.params.sampling.reasoning_control &&
                 task.params.sampling.reasoning_budget_tokens < 0;
+            const bool opt_gpu_rbudget = common_sampler_gpu_grammar_optimistic() &&
+                task.params.sampling.n_probs == 0 &&
+                !slot.use_spec_rejection();
             const bool opt_gpu_grammar = common_sampler_gpu_grammar_optimistic() &&
                 task.params.sampling.n_probs == 0 &&
-                rbudget_unlimited &&
                 !slot.use_spec_rejection();
             use_backend_sampling &= task.params.sampling.grammar.empty() ||
                 !common_sampler_grammar_active(slot.smpl.get()) ||
                 opt_gpu_grammar;
-            use_backend_sampling &= rbudget_unlimited;
+            use_backend_sampling &= rbudget_unlimited || opt_gpu_rbudget;
 
             slot.backend_sampling_eligible           = use_backend_sampling;
             slot.backend_sampling_optimistic_grammar = use_backend_sampling && opt_gpu_grammar;
