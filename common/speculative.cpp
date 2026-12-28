@@ -1885,12 +1885,82 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // CaDDTree / EcoSpec online EMA acceptance calibration per sequence
+    std::vector<float>        ema_cal;
+    std::vector<llama_pos>    last_draft_pos0;
+    std::vector<float>        last_pred_exp_tok;
+
+    // Expert-Bytes MoE parameters cached from target metadata (0 = dense)
+    int32_t tgt_n_expert      = 0;
+    int32_t tgt_n_expert_used = 0;
+
+    // Lightweight Token Recycling table (arXiv:2408.08696): direct-mapped (prev_tok -> top-2 verified next tokens)
+    struct recycle_slot {
+        llama_token prev = -1;
+        llama_token tok[2] = { -1, -1 };
+        uint16_t    cnt[2] = { 0, 0 };
+    };
+    static constexpr uint32_t RECYCLE_MASK = 65535u;
+    std::vector<recycle_slot> recycle_tbl;
+    std::vector<size_t>       recycle_seen_len;
+
+    void recycle_record(llama_token prev, llama_token next) {
+        if (prev < 0 || next < 0) return;
+        const uint32_t h = ((uint32_t) prev * 2654435761u) & RECYCLE_MASK;
+        auto & sl = recycle_tbl[h];
+        if (sl.prev != prev) {
+            sl.prev   = prev;
+            sl.tok[0] = next; sl.cnt[0] = 1;
+            sl.tok[1] = -1;   sl.cnt[1] = 0;
+            return;
+        }
+        if (sl.tok[0] == next) {
+            if (sl.cnt[0] < 60000) sl.cnt[0]++;
+            return;
+        }
+        if (sl.tok[1] == next) {
+            if (sl.cnt[1] < 60000) sl.cnt[1]++;
+            if (sl.cnt[1] > sl.cnt[0]) {
+                std::swap(sl.tok[0], sl.tok[1]);
+                std::swap(sl.cnt[0], sl.cnt[1]);
+            }
+            return;
+        }
+        if (sl.cnt[1] <= 1) {
+            sl.tok[1] = next;
+            sl.cnt[1] = 1;
+        } else {
+            sl.cnt[1]--;
+        }
+    }
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        ema_cal.assign(n_seq, 1.0f);
+        last_draft_pos0.assign(n_seq, -1);
+        last_pred_exp_tok.assign(n_seq, 0.0f);
+        recycle_tbl.resize(RECYCLE_MASK + 1);
+        recycle_seen_len.assign(n_seq, 0);
+
+        if (this->params.ctx_tgt) {
+            const llama_model * mt = llama_get_model(this->params.ctx_tgt);
+            char arch[64] = {};
+            if (mt && llama_model_meta_val_str(mt, "general.architecture", arch, sizeof(arch)) > 0) {
+                char key[128], val[64];
+                std::snprintf(key, sizeof(key), "%s.expert_count", arch);
+                if (llama_model_meta_val_str(mt, key, val, sizeof(val)) > 0) {
+                    tgt_n_expert = std::atoi(val);
+                }
+                std::snprintf(key, sizeof(key), "%s.expert_used_count", arch);
+                if (llama_model_meta_val_str(mt, key, val, sizeof(val)) > 0) {
+                    tgt_n_expert_used = std::atoi(val);
+                }
+            }
+        }
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1904,7 +1974,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
-            dflash2_seed[seq_id] = -1;
+            dflash2_seed[seq_id]      = -1;
+            ema_cal[seq_id]           = 1.0f;
+            last_draft_pos0[seq_id]   = -1;
+            last_pred_exp_tok[seq_id] = 0.0f;
+            recycle_seen_len[seq_id]  = prompt.size();
+            const size_t start = prompt.size() > 8192 ? prompt.size() - 8192 : 0;
+            for (size_t i = start + 1; i < prompt.size(); ++i) {
+                recycle_record(prompt[i - 1], prompt[i]);
+            }
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -2058,7 +2136,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const float dyn_c1 = env_c1 ? (float) std::atof(env_c1)
                                         : (is_dense_muse ? (float) (0.25 + 0.007 * tgt_gib)
                                         : (is_nemochonk  ? 0.85f : 0.68f));
+            static const bool use_expert_cost = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_EXPERT_COST");
+                return e ? (std::atoi(e) != 0) : true;
+            }();
             const auto step_cost = [&](int32_t B, float extra_c0) -> float {
+                if (use_expert_cost && tgt_n_expert > 1 && tgt_n_expert_used > 0 && !is_dense_muse) {
+                    const float N = (float) tgt_n_expert;
+                    const float k = (float) tgt_n_expert_used;
+                    const float m = (float) (B + 1);
+                    const float e_ratio = (N * (1.0f - std::pow(1.0f - k / N, m))) / k;
+                    return dyn_c0 + extra_c0 + dyn_c1 * e_ratio;
+                }
                 return dyn_c0 + extra_c0 + dyn_c1 * (float) (B + 1);
             };
             // Discrete verify draft lengths L (Qwen4 MoE: {3, 5, 7, 13}; NemoChonk 512-MoE: {2, 4, 6, 8}; Dense Muse: {5, 7, 11, 15})
@@ -2109,10 +2198,32 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dp.result_parent->clear();
             }
 
-            const float gamma_eff = dyn_gamma * (dp.temp > 0.0f ? dyn_temp_gamma : 1.0f);
+            static const bool use_ema_cal = []() {
+                const char * e = std::getenv("LLAMA_DFLASH2_EMA_CAL");
+                return e ? (std::atoi(e) != 0) : true;
+            }();
+            if (use_ema_cal && last_draft_pos0[seq_id] >= 0 && last_pred_exp_tok[seq_id] > 1.05f &&
+                    dp.pos0 > last_draft_pos0[seq_id] && dp.pos0 - last_draft_pos0[seq_id] <= 24) {
+                const float realized = (float) (dp.pos0 - last_draft_pos0[seq_id]);
+                const float ratio    = std::clamp(realized / last_pred_exp_tok[seq_id], 0.50f, 1.50f);
+                ema_cal[seq_id]      = std::clamp(0.85f * ema_cal[seq_id] + 0.15f * ratio, 0.72f, 1.18f);
+            }
+            if (dp.prompt && dp.prompt->size() > recycle_seen_len[seq_id]) {
+                const auto & pr = *dp.prompt;
+                const size_t st = std::max<size_t>(1, recycle_seen_len[seq_id]);
+                for (size_t i = st; i < pr.size(); ++i) {
+                    recycle_record(pr[i - 1], pr[i]);
+                }
+                recycle_seen_len[seq_id] = pr.size();
+            }
+            if (dp.prompt && !dp.prompt->empty()) {
+                recycle_record(dp.prompt->back(), dp.id_last);
+            }
+
+            const float gamma_eff = dyn_gamma * (dp.temp > 0.0f ? dyn_temp_gamma : 1.0f) * (use_ema_cal ? ema_cal[seq_id] : 1.0f);
             const auto cal_p = [&](float p_raw) -> float {
                 const float pr = std::clamp(p_raw, 0.0f, 1.0f);
-                return (dyn_alpha == 1.0f ? pr : std::pow(pr, dyn_alpha)) * gamma_eff;
+                return std::min(0.995f, (dyn_alpha == 1.0f ? pr : std::pow(pr, dyn_alpha)) * gamma_eff);
             };
 
             const bool use_dyn = (dyn_mode >= 1 && n_drafting == 1 && n_block_tokens >= 5 && (!sample || dyn_sample_mode > 0));
@@ -2205,6 +2316,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             }
 
             float best_linear_rate = -1.0f;
+            float best_pred_exp    = 1.0f;
             int32_t best_L = (int32_t) result.size();
             if (use_dyn && dyn_n_cand > 0) {
                 const int32_t min_L = std::max<int32_t>(1, params.n_min);
@@ -2219,6 +2331,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         const float rate = exp_tok / step_cost(L, 0.0f);
                         if (rate > best_linear_rate) {
                             best_linear_rate = rate;
+                            best_pred_exp    = exp_tok;
                             best_L = L;
                         }
                     }
@@ -2330,6 +2443,36 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             c.surv      = tnodes[u_idx].surv * sc;
                             sibs.push_back(std::move(c));
                         }
+                        static const bool use_recycle = []() {
+                            const char * e = std::getenv("LLAMA_DFLASH2_RECYCLE");
+                            return e ? (std::atoi(e) != 0) : true;
+                        }();
+                        if (use_recycle && top1_p < 0.75f && next_depth <= ddtree_max_fork_depth && (int32_t) sibs.size() < eff_max_c) {
+                            const llama_token ptok = tnodes[u_idx].tok;
+                            if (ptok >= 0) {
+                                const auto & rsl = recycle_tbl[((uint32_t) ptok * 2654435761u) & RECYCLE_MASK];
+                                if (rsl.prev == ptok && rsl.tok[0] >= 0 && rsl.cnt[0] >= 2) {
+                                    bool dup = false;
+                                    for (const auto & sc_ex : sibs) {
+                                        if (sc_ex.tok == rsl.tok[0]) { dup = true; break; }
+                                    }
+                                    if (!dup) {
+                                        float sc = std::min(cal_p(0.15f) * ddtree_alt_gamma, std::max(0.0f, 0.98f - sc_sum));
+                                        if (sc > 1e-4f) {
+                                            tree_cand c;
+                                            c.parent    = u_idx;
+                                            c.depth     = next_depth;
+                                            c.cand_k    = ord[0];
+                                            c.draw_rank = (int32_t) sibs.size();
+                                            c.tok       = rsl.tok[0];
+                                            c.p_raw     = 0.15f;
+                                            c.surv      = tnodes[u_idx].surv * sc;
+                                            sibs.push_back(std::move(c));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         // Sequential without-replacement sampling from q_u: exact conditional q^{(r)} per child!
                         int32_t id_stack[64];
@@ -2396,6 +2539,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 int32_t n_forks = 0;
                 float exp_acc_tree = 1.0f;
                 float best_tree_rate = -1.0f;
+                float best_tree_exp  = 1.0f;
                 int32_t best_B = 0;
                 int32_t best_B_forks = 0;
                 const int32_t min_B = std::max<int32_t>(1, params.n_min);
@@ -2449,6 +2593,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         const float rate = exp_acc_tree / step_cost(cur_B, c_pen);
                         if (rate > best_tree_rate) {
                             best_tree_rate = rate;
+                            best_tree_exp  = exp_acc_tree;
                             best_B         = cur_B;
                             best_B_forks   = n_forks;
                         }
@@ -2502,6 +2647,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     if (sample) {
                         dflash2_rng[seq_id] = tree_rng;
                     }
+                    best_pred_exp = best_tree_exp;
                 }
             }
 
@@ -2510,6 +2656,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 if (sample) {
                     dp.result_q->clear();
                 }
+            } else if (n_drafting == 1 && best_pred_exp > 1.0f) {
+                last_draft_pos0[seq_id]   = dp.pos0;
+                last_pred_exp_tok[seq_id] = best_pred_exp;
             }
         }
     }
@@ -4265,6 +4414,129 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
     std::vector<seq_info> sinfos;
 
+    // Lossless SuffixDecoding (arXiv:2411.04975) + tau-gated hybrid (arXiv:2604.05417)
+    static constexpr uint32_t SFX_K         = 6;
+    static constexpr uint32_t SFX_RING_SIZE = 262144u;
+    static constexpr uint32_t SFX_RING_MASK = SFX_RING_SIZE - 1u;
+    static constexpr uint32_t SFX_TBL_SIZE  = 262144u;
+    static constexpr uint32_t SFX_TBL_MASK  = SFX_TBL_SIZE - 1u;
+    struct sfx_bucket {
+        uint64_t hash = 0;
+        uint32_t pos[4] = { 0, 0, 0, 0 };
+        uint8_t  cnt = 0;
+    };
+    std::vector<llama_token> sfx_ring;
+    std::vector<sfx_bucket>  sfx_tbl;
+    uint32_t                 sfx_head = 0;
+    std::vector<size_t>      sfx_indexed_len;
+
+    static inline uint64_t sfx_hash6(const llama_token * t) {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (uint32_t i = 0; i < SFX_K; ++i) {
+            h ^= (uint64_t) (uint32_t) t[i] + 0x9e3779b97f4a7c15ULL;
+            h *= 0x100000001b3ULL;
+        }
+        return h ? h : 1ULL;
+    }
+
+    void sfx_append_slice(const llama_token * data, size_t len) {
+        if (len == 0) return;
+        const size_t start = len > SFX_RING_SIZE / 2 ? len - SFX_RING_SIZE / 2 : 0;
+        for (size_t i = start; i < len; ++i) {
+            const uint32_t abs_pos = sfx_head;
+            sfx_ring[abs_pos & SFX_RING_MASK] = data[i];
+            sfx_head++;
+            if (i >= SFX_K - 1 && abs_pos >= SFX_K - 1) {
+                llama_token key[SFX_K];
+                for (uint32_t k = 0; k < SFX_K; ++k) {
+                    key[k] = sfx_ring[(abs_pos - (SFX_K - 1) + k) & SFX_RING_MASK];
+                }
+                const uint64_t h = sfx_hash6(key);
+                auto & b = sfx_tbl[(uint32_t) (h ^ (h >> 32)) & SFX_TBL_MASK];
+                if (b.hash != h) {
+                    b.hash = h;
+                    b.pos[0] = abs_pos + 1;
+                    b.pos[1] = b.pos[2] = b.pos[3] = 0;
+                    b.cnt = 1;
+                } else {
+                    b.pos[3] = b.pos[2];
+                    b.pos[2] = b.pos[1];
+                    b.pos[1] = b.pos[0];
+                    b.pos[0] = abs_pos + 1;
+                    if (b.cnt < 4) b.cnt++;
+                }
+            }
+        }
+    }
+
+    void sfx_try_draft(const llama_tokens & prompt, llama_token id_last, int32_t lim, llama_tokens & result) {
+        static const bool sfx_en = []() {
+            const char * e = std::getenv("LLAMA_SPEC_SUFFIX");
+            return e ? (std::atoi(e) != 0) : true;
+        }();
+        if (!sfx_en || prompt.size() < SFX_K - 1 || lim < 4 || sfx_head < SFX_K + 4) {
+            return;
+        }
+        llama_token tail[32];
+        const uint32_t tail_len = (uint32_t) std::min<size_t>(32, prompt.size() + 1);
+        for (uint32_t i = 0; i + 1 < tail_len; ++i) {
+            tail[i] = prompt[prompt.size() - (tail_len - 1) + i];
+        }
+        tail[tail_len - 1] = id_last;
+
+        const uint64_t h = sfx_hash6(tail + (tail_len - SFX_K));
+        const auto & b = sfx_tbl[(uint32_t) (h ^ (h >> 32)) & SFX_TBL_MASK];
+        if (b.hash != h || b.cnt == 0) {
+            return;
+        }
+
+        uint32_t best_match_len = 0;
+        uint32_t best_next_pos  = 0;
+        uint32_t valid_occ      = 0;
+        llama_token next_toks[4];
+
+        const uint32_t min_live = sfx_head > SFX_RING_SIZE - 64 ? sfx_head - (SFX_RING_SIZE - 64) : 0;
+        for (uint8_t c = 0; c < b.cnt; ++c) {
+            if (b.pos[c] == 0) continue;
+            const uint32_t end_abs = b.pos[c] - 1;
+            if (end_abs < min_live + 32 || end_abs + 4 >= sfx_head) continue;
+            uint32_t mlen = 0;
+            while (mlen < tail_len && end_abs >= min_live + mlen &&
+                   sfx_ring[(end_abs - mlen) & SFX_RING_MASK] == tail[tail_len - 1 - mlen]) {
+                mlen++;
+            }
+            if (mlen < SFX_K) continue;
+            next_toks[valid_occ] = sfx_ring[(end_abs + 1) & SFX_RING_MASK];
+            if (mlen > best_match_len) {
+                best_match_len = mlen;
+                best_next_pos  = end_abs + 1;
+            }
+            valid_occ++;
+        }
+        if (valid_occ == 0) return;
+
+        const llama_token best_tok = sfx_ring[best_next_pos & SFX_RING_MASK];
+        uint32_t agree = 0;
+        for (uint32_t i = 0; i < valid_occ; ++i) {
+            if (next_toks[i] == best_tok) agree++;
+        }
+        const float conf = (float) agree / (float) valid_occ;
+
+        if (best_match_len < 10 && !(valid_occ >= 2 && conf >= 0.75f)) {
+            return;
+        }
+
+        const int32_t max_sfx = std::min<int32_t>(lim, best_match_len >= 14 ? 24 : 16);
+        const uint32_t avail  = sfx_head > best_next_pos ? sfx_head - best_next_pos : 0;
+        const int32_t n_emit  = std::min<int32_t>(max_sfx, (int32_t) avail);
+        if (n_emit < 4) return;
+
+        result.resize(n_emit);
+        for (int32_t i = 0; i < n_emit; ++i) {
+            result[i] = sfx_ring[(best_next_pos + (uint32_t) i) & SFX_RING_MASK];
+        }
+    }
+
     common_speculative_impl_ngram_mod(
             const common_params_speculative & params,
             uint32_t n_seq)
@@ -4286,6 +4558,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
 
         sinfos.resize(n_seq);
+        sfx_ring.resize(SFX_RING_SIZE, -1);
+        sfx_tbl.resize(SFX_TBL_SIZE);
+        sfx_indexed_len.assign(n_seq, 0);
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -4335,6 +4610,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         sinfo.i_last = end_i;
         sinfo.mod_gen = mod_gen;
         sinfo.tail_anchor.assign(prompt.data() + end_i, prompt.data() + end_i + n);
+        sfx_append_slice(prompt.data(), prompt.size());
+        sfx_indexed_len[seq_id] = prompt.size();
 
         const double f = (double)mod.get_used() / (double)mod.size();
         SPC_TRC("ngram_mod occupancy = %zu/%zu (%.2f), indexed %zu tokens\n", mod.get_used(), mod.size(), f, end_i - start_i);
@@ -4370,9 +4647,17 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             sinfo.tail_anchor.assign(prompt.data() + end_i, prompt.data() + end_i + n);
         }
 
+        if (cur_len > sfx_indexed_len[seq_id]) {
+            const size_t prev = sfx_indexed_len[seq_id];
+            sfx_append_slice(prompt.data() + prev, cur_len - prev);
+            sfx_indexed_len[seq_id] = cur_len;
+        }
+
         const int lim = dparams.n_max > 0 ? std::min<int>(params.n_max, dparams.n_max) : params.n_max;
         if (lim < params.n_min) {
             result.clear();
+            sfx_try_draft(prompt, dparams.id_last, dparams.n_max > 0 ? dparams.n_max : params.n_max, result);
+            sinfo.n_draft_last = result.size();
             return;
         }
 
@@ -4387,6 +4672,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             if (token == common_ngram_mod::EMPTY) {
                 if (i < params.n_min) {
                     result.clear();
+                    sfx_try_draft(prompt, dparams.id_last, lim, result);
+                    sinfo.n_draft_last = result.size();
                     return;
                 }
 

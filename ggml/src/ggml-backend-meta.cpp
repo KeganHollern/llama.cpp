@@ -3885,7 +3885,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
             bool hit = false;
             for (const auto & entry : backend_ctx->topk_cache) {
-                if (entry.src0_data == mnode->src[0]->data && entry.idx_node == mnode->src[1] &&
+                const bool idx_match = entry.idx_node == mnode->src[1] ||
+                    (mnode->src[1]->view_src == entry.idx_node && mnode->src[1]->view_offs == 0);
+                if (entry.src0_data == mnode->src[0]->data && idx_match &&
                         entry.vals.size() * sizeof(float) == ggml_nbytes(mnode)) {
                     for (size_t j = 0; j < n_backends; j++) {
                         auto & bcj = backend_ctx->backend_configs[j];
