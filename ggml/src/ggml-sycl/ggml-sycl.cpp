@@ -3639,9 +3639,10 @@ static void top_k_f32_sycl(
 }
 
 static void argmax_f32_i32_sycl(ggml_backend_sycl_context & ctx, const float * x, int * dst,
-                                const int ncols, const int nrows, queue_ptr stream) {
+                                const int ncols, const int nrows, const int64_t s00, const int64_t s01,
+                                queue_ptr stream) {
     constexpr int WG = SYCL_ARGMAX_BLOCK_SIZE; // 256
-    if (ncols >= 4096) {
+    if (ncols >= 4096 && s00 == 1 && s01 == ncols) {
         const int nsplit = std::min<int>(128, (ncols + WG - 1) / WG);
         ggml_sycl_pool_alloc<float>   part_vals(ctx.pool(), (size_t) nrows * (size_t) nsplit);
         ggml_sycl_pool_alloc<int32_t> part_idxs(ctx.pool(), (size_t) nrows * (size_t) nsplit);
@@ -3753,8 +3754,10 @@ static void argmax_f32_i32_sycl(ggml_backend_sycl_context & ctx, const float * x
                 float max_val = -INFINITY;
                 int   max_idx = -1;
 
-                for (int col = tid; col < ncols; col += WG) {
-                    const float val = x[(size_t) row * (size_t) ncols + col];
+                const int64_t col_step = (int64_t) WG * s00;
+                const float * src = x + (int64_t) row * s01 + (int64_t) tid * s00;
+                for (int col = tid; col < ncols; col += WG, src += col_step) {
+                    const float val = *src;
                     if (val > max_val || (max_idx < 0 && val == max_val)) {
                         max_val = val;
                         max_idx = col;
@@ -4181,10 +4184,12 @@ inline void ggml_sycl_op_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * d
 
     const int64_t ncols = dst->src[0]->ne[0];
     const int64_t nrows = ggml_nrows(dst->src[0]);
-    // the kernel indexes in 32-bit
-    GGML_ASSERT(ncols * nrows <= INT32_MAX);
+    const int64_t s00   = dst->src[0]->nb[0] / sizeof(float);
+    const int64_t s01   = dst->src[0]->nb[1] / sizeof(float);
+    // the kernel counts columns and rows in 32-bit
+    GGML_ASSERT(ncols <= INT32_MAX - SYCL_ARGMAX_BLOCK_SIZE && nrows <= INT32_MAX);
 
-    argmax_f32_i32_sycl(ctx, src0_dd, dst_dd, ncols, nrows, main_stream);
+    argmax_f32_i32_sycl(ctx, src0_dd, dst_dd, ncols, nrows, s00, s01, main_stream);
 }
 
 static void tri_f32_sycl(
@@ -7956,7 +7961,7 @@ static void ggml_sycl_argsort(ggml_backend_sycl_context & ctx, ggml_tensor * dst
 
 static void ggml_sycl_argmax(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/1);
-    GGML_ASSERT(ggml_is_contiguous(dst->src[0]));
+    GGML_ASSERT(ggml_is_matrix(dst->src[0]));
     ggml_sycl_op_argmax(ctx, dst);
 }
 
@@ -14567,14 +14572,22 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 continue;
             }
             if (ggml_sycl_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { ggml_get_unary_op(node) })) {
+                ggml_tensor * mul_t   = cgraph->nodes[i + 1];
+                ggml_tensor * q8_t    = mul_t;
+                int           q8_scan = i + 2;
+                if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_RESHAPE &&
+                    cgraph->nodes[i + 2]->src[0] == mul_t && ggml_is_contiguous(cgraph->nodes[i + 2])) {
+                    q8_t    = cgraph->nodes[i + 2];
+                    q8_scan = i + 3;
+                }
                 ggml_sycl_q8_1_emit_spec q8_spec;
-                const bool has_q8 = ggml_sycl_prepare_norm_q8_spec(*sycl_ctx, cgraph, i + 2, cgraph->nodes[i + 1], q8_spec);
+                const bool has_q8 = ggml_sycl_prepare_norm_q8_spec(*sycl_ctx, cgraph, q8_scan, q8_t, q8_spec);
                 bool q8_emitted = false;
-                ggml_sycl_op_unary_mul_fused(*sycl_ctx, node, cgraph->nodes[i + 1],
+                ggml_sycl_op_unary_mul_fused(*sycl_ctx, node, mul_t,
                                              has_q8 ? &q8_spec : nullptr, &q8_emitted);
                 if (q8_emitted) {
-                    ggml_sycl_commit_norm_q8_spec(*sycl_ctx, cgraph->nodes[i + 1], q8_spec);
-                    q8_inv.keep_ptr = cgraph->nodes[i + 1]->data;
+                    ggml_sycl_commit_norm_q8_spec(*sycl_ctx, q8_t, q8_spec);
+                    q8_inv.keep_ptr = q8_t->data;
                 }
                 i++;
                 continue;

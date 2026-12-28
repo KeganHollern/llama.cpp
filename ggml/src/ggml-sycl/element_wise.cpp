@@ -1026,8 +1026,11 @@ template <bool Q8_SOA, typename Op>
 static void unary_mul_q8_f32_sycl(
         const float * x, const float * g, float * dst, void * q8_out,
         const int ncols, const int nrows, const int kx_padded,
+        const int head_f4, const int x_stride_f4,
         queue_ptr stream, Op op) {
     const int n4 = ncols / 4;
+    const int n_heads = (head_f4 > 0 && head_f4 < n4) ? (n4 / head_f4) : 1;
+    const bool x_strided = (x_stride_f4 != head_f4);
     constexpr int WG = 256;
     const int wg_per_row = (n4 + WG - 1) / WG;
     const sycl::range<2> global_dims((size_t) nrows, (size_t) wg_per_row * WG);
@@ -1041,7 +1044,14 @@ static void unary_mul_q8_f32_sycl(
                 if (i_f4 >= n4) {
                     return;
                 }
-                const sycl::float4 xv = ((const sycl::float4 *) (x + (size_t) row * ncols))[i_f4];
+                sycl::float4 xv;
+                if (!x_strided) {
+                    xv = ((const sycl::float4 *) (x + (size_t) row * ncols))[i_f4];
+                } else {
+                    const int h = i_f4 / head_f4;
+                    const int c = i_f4 - h * head_f4;
+                    xv = ((const sycl::float4 *) x)[((size_t) row * n_heads + h) * x_stride_f4 + c];
+                }
                 const sycl::float4 gv = ((const sycl::float4 *) (g + (size_t) row * ncols))[i_f4];
                 const sycl::float4 r(op(xv.x()) * gv.x(), op(xv.y()) * gv.y(),
                                      op(xv.z()) * gv.z(), op(xv.w()) * gv.w());
@@ -1114,19 +1124,30 @@ void ggml_sycl_op_unary_mul_fused(ggml_backend_sycl_context & ctx, ggml_tensor *
     const int64_t n = mul_node->ne[0];
     const int64_t nrows = ggml_nrows(mul_node);
 
+    const bool x_contig = ggml_is_contiguous(x);
+    const bool x_head_strided = !x_contig && x->ne[3] == 1 && (x->ne[0] % 4 == 0) && (x->nb[1] % 16 == 0) &&
+                                (x->nb[2] == (size_t) x->ne[1] * x->nb[1]) &&
+                                q8_spec != nullptr && (x->ne[0] * x->ne[1] == q8_spec->kx) && (x->ne[2] == q8_spec->nrows);
+    const bool shape_ok = q8_spec != nullptr && (
+        (x_contig && n == q8_spec->kx && nrows == q8_spec->nrows) ||
+        x_head_strided);
     if (mul_node->type == GGML_TYPE_F32 && q8_spec != nullptr && q8_spec->buf != nullptr &&
         (q8_spec->slot_idx == 0 || q8_spec->slot_idx == 1) &&
-        n == q8_spec->kx && nrows == q8_spec->nrows &&
-        n % 64 == 0 && (n / 4) % WARP_SIZE == 0 && (q8_spec->kx_padded % QK8_1) == 0 &&
-        ggml_is_contiguous(x) && ggml_is_contiguous(g) &&
+        shape_ok &&
+        q8_spec->kx % 64 == 0 && (q8_spec->kx / 4) % WARP_SIZE == 0 && (q8_spec->kx_padded % QK8_1) == 0 &&
+        ggml_is_contiguous(g) &&
         ((uintptr_t) x->data % 16) == 0 && ((uintptr_t) g->data % 16) == 0 && ((uintptr_t) mul_node->data % 16) == 0) {
+        const int head_f4     = x_head_strided ? (int) (x->ne[0] / 4) : (int) (q8_spec->kx / 4);
+        const int x_stride_f4 = x_head_strided ? (int) (x->nb[1] / 16) : head_f4;
         const auto dispatch_q8 = [&](auto op) {
             if (q8_spec->slot_idx == 1) {
                 unary_mul_q8_f32_sycl<true>((const float *) x->data, (const float *) g->data, (float *) mul_node->data,
-                                            q8_spec->buf, (int) n, (int) nrows, (int) q8_spec->kx_padded, main_stream, op);
+                                            q8_spec->buf, (int) q8_spec->kx, (int) q8_spec->nrows, (int) q8_spec->kx_padded,
+                                            head_f4, x_stride_f4, main_stream, op);
             } else {
                 unary_mul_q8_f32_sycl<false>((const float *) x->data, (const float *) g->data, (float *) mul_node->data,
-                                             q8_spec->buf, (int) n, (int) nrows, (int) q8_spec->kx_padded, main_stream, op);
+                                             q8_spec->buf, (int) q8_spec->kx, (int) q8_spec->nrows, (int) q8_spec->kx_padded,
+                                             head_f4, x_stride_f4, main_stream, op);
             }
         };
         dispatch_fused_unary_op(ggml_get_unary_op(unary_node), dispatch_q8);

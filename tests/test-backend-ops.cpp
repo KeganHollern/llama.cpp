@@ -16626,6 +16626,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, nb*2304, nb, 4, type_KV));
         }
     }
+    // QSA prefill groups whose union fills only part of the list, and an empty list
+    for (int64_t nb : {2, 8}) {
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 4096, nb*2304, nb, 4, GGML_TYPE_Q8_0));
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 4096, nb*2304, nb, 4, GGML_TYPE_Q8_0, true));
+    }
     // many lists over a short quantized cache (f16 copy of the whole cache)
     for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int64_t nb : {1, 8}) {
@@ -17266,6 +17271,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_ssm_conv_state(10240, 1, 1, false, false));
     test_cases.emplace_back(new test_ssm_conv_state(256,   3, 5, false, false));
+    test_cases.emplace_back(new test_ssm_conv_state(1024, 130, 2, false, false));
 
     // gdn + its inputs + the stores fusion; with replay and 5 tokens, or without it and 65 tokens, it is not fused
     test_cases.emplace_back(new test_gdn_prologue(2,  2,  4, 1, true,  true,  false));

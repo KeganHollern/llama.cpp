@@ -856,6 +856,26 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
     p.meta  = meta.get();
 
     dpct::queue_ptr stream = ctx.stream();
+    ggml_sycl_pool_alloc<int32_t> kv_len(ctx.pool());
+    if (kv_rows && ne01 > 1 && !p.kv_cnt) {
+        kv_len.alloc(ne03);
+        const int32_t * rows = p.kv_rows;
+        int32_t *       len  = kv_len.get();
+        stream->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ne03 * 256), sycl::range<1>(256)),
+                             [=](sycl::nd_item<1> it) {
+                                 const int64_t   s = it.get_group(0);
+                                 const int32_t * r = rows + s * ne11;
+                                 int             n = 0;
+                                 for (int e = it.get_local_id(0); e < ne11; e += 256) {
+                                     n = r[e] >= 0 ? e + 1 : n;
+                                 }
+                                 n = sycl::reduce_over_group(it.get_group(), n, sycl::maximum<int>());
+                                 if (it.get_local_id(0) == 0) {
+                                     len[s] = n;
+                                 }
+                             });
+        p.kv_cnt = kv_len.get();
+    }
     // the large register file pays off for 32-row launches from about 4K keys, and for PIPE register prefetching
     if (PIPE || (NR16 == 2 && (ne11 >= 4096 || ne01 >= 32))) {
         fattn_dpas_kernel<D, NR16, KG, TC, ST, true, KQ8, PIPE, VQ8>(p, nkvh, ne03, stream);
@@ -1438,6 +1458,26 @@ static void fattn_dpas_f16_case(ggml_backend_sycl_context & ctx, ggml_tensor * d
     p.meta  = meta.get();
 
     dpct::queue_ptr stream = ctx.stream();
+    ggml_sycl_pool_alloc<int32_t> kv_len(ctx.pool());
+    if (kv_rows && ne01 > 1 && !p.kv_cnt) {
+        kv_len.alloc(ne03);
+        const int32_t * rows = p.kv_rows;
+        int32_t *       len  = kv_len.get();
+        stream->parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) ne03 * 256), sycl::range<1>(256)),
+                             [=](sycl::nd_item<1> it) {
+                                 const int64_t   s = it.get_group(0);
+                                 const int32_t * r = rows + s * ne11;
+                                 int             n = 0;
+                                 for (int e = it.get_local_id(0); e < ne11; e += 256) {
+                                     n = r[e] >= 0 ? e + 1 : n;
+                                 }
+                                 n = sycl::reduce_over_group(it.get_group(), n, sycl::maximum<int>());
+                                 if (it.get_local_id(0) == 0) {
+                                     len[s] = n;
+                                 }
+                             });
+        p.kv_cnt = kv_len.get();
+    }
     if constexpr (NR16 == 2) {
         if (ne11 >= 4096 || ne01 >= 32) {
             fattn_dpas_f16_kernel<D, NR16, KG, TC, ST, true, BIAS>(p, nkvh, ne03, stream);

@@ -96,6 +96,10 @@ bool common_speculative_need_prompt(const common_speculative * spec);
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
+// returns the sliding-window bound in tokens if every speculative impl only depends
+// on the last `bound` prompt positions (0 otherwise, meaning all prompt batches must run)
+int32_t common_speculative_swa_bound(const common_speculative * spec);
+
 // inject specific target batch rows (winning tree path) at explicit positions into the draft context
 bool common_speculative_process_rows(
         common_speculative * spec,

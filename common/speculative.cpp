@@ -223,6 +223,9 @@ struct common_speculative_impl {
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
+
+    // >0 when the impl only depends on the last `swa_bound` prompt positions, -1 when process() is a no-op (0 = unbounded).
+    virtual int32_t get_swa_bound() const { return 0; }
 };
 
 struct common_speculative_impl_draft_simple : public common_speculative_impl {
@@ -1107,10 +1110,17 @@ protected:
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
         {
-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            const bool is_all_swa_dflash =
+                (this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                 this->type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) &&
+                llama_model_n_layer(model_dft) > 0 &&
+                llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
+            const bool is_swa_bounded = n_swa_dft > 1 &&
+                (is_all_swa_dflash || llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0);
             if (is_swa_bounded) {
-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
+                GGML_ASSERT(llama_model_n_layer(model_dft) > 0 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+                LOG_INF("%s: DFlash SWA-bounded prefill skip enabled (swa_bound=%d)\n", __func__, swa_bound);
             }
         }
 
@@ -1213,6 +1223,8 @@ public:
         backend_chains.clear();
     }
 
+    int32_t get_swa_bound() const override { return swa_bound; }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
@@ -1292,14 +1304,25 @@ public:
                 if (has_embeddings && n_rows > 1 && pos_pinned) {
                     continue;
                 }
-                const llama_pos first_p     = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
-                const llama_pos pos_max_dft = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-                if (pos_max_dft >= 0 && first_p != pos_max_dft + 1) {
-                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                int32_t k_start = i_batch_beg[seq_id];
+                if (swa_bound > 0) {
+                    const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                    k_start = i_batch_end[seq_id] + 1;
+                    while (k_start > i_batch_beg[seq_id] &&
+                           (int64_t) pos_max - (int64_t) batch_in.tokens[k_start - 1].pos[0] < swa_bound) {
+                        --k_start;
+                    }
                 }
-                for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
-                    if (batch_in.tokens[k].seq_id == seq_id) {
-                        items.push_back({ k, batch_in.tokens[k].pos[0], seq_id });
+                if (k_start <= i_batch_end[seq_id]) {
+                    const llama_pos first_p     = batch_in.tokens[k_start].pos[0];
+                    const llama_pos pos_max_dft = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                    if (pos_max_dft >= 0 && first_p != pos_max_dft + 1) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                    for (int32_t k = k_start; k <= i_batch_end[seq_id]; ++k) {
+                        if (batch_in.tokens[k].seq_id == seq_id) {
+                            items.push_back({ k, batch_in.tokens[k].pos[0], seq_id });
+                        }
                     }
                 }
             }
@@ -2257,12 +2280,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     for (int32_t k = 1; k < top_k; ++k) {
                         if (scores[k] > scores[best_k]) best_k = k;
                     }
+                    const char * env_dtau = std::getenv("LLAMA_DFLASH2_DDTREE_TAU");
+                    const float ddtree_tau_rank = env_dtau ? std::max(0.1f, (float) std::atof(env_dtau))
+                                                           : (is_dense_muse ? 1.5f : 1.0f);
                     float p_stack[64];
                     std::vector<float> p_vec;
                     float * p = top_k <= 64 ? p_stack : (p_vec.resize(top_k), p_vec.data());
+                    // Only flatten DDTree ranking distribution when target sampling is stochastic (dp.temp > 0);
+                    // greedy targets (dp.temp <= 0) maximize deep argmax chains at tau=1.0.
+                    const float eff_tau = (!sample && dp.temp > 0.0f) ? (temp * ddtree_tau_rank) : temp;
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
-                        p[k] = std::exp((scores[k] - scores[best_k]) / temp);
+                        p[k] = std::exp((scores[k] - scores[best_k]) / eff_tau);
                         sum += p[k];
                     }
                     const float inv_s = 1.0f / sum;
@@ -4126,6 +4155,8 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         // noop
     }
 
+    int32_t get_swa_bound() const override { return -1; }
+
     bool process(const common_batch & /*batch*/) override {
         // TODO: implement
         return true;
@@ -4173,6 +4204,8 @@ struct common_speculative_impl_ngram_map_k : public common_speculative_impl {
 
         common_ngram_map_begin(config[seq_id], prompt);
     }
+
+    int32_t get_swa_bound() const override { return -1; }
 
     bool process(const common_batch & /*batch*/) override {
         // TODO: implement
@@ -4384,6 +4417,8 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         sinfo.n_draft_last = result.size();
     }
 
+    int32_t get_swa_bound() const override { return -1; }
+
     bool process(const common_batch & /*batch*/) override {
         // TODO: implement
         return true;
@@ -4556,6 +4591,8 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             result.erase(result.begin());
         }
     }
+
+    int32_t get_swa_bound() const override { return -1; }
 
     bool process(const common_batch & /*batch*/) override {
         // TODO: implement
@@ -5295,6 +5332,25 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+int32_t common_speculative_swa_bound(const common_speculative * spec) {
+    if (spec == nullptr || spec->impls.empty()) {
+        return 0;
+    }
+
+    int32_t max_bound = 0;
+    for (const auto & impl : spec->impls) {
+        const int32_t b = impl->get_swa_bound();
+        if (b == 0) {
+            return 0;
+        }
+        if (b > 0) {
+            max_bound = std::max(max_bound, b);
+        }
+    }
+
+    return max_bound;
 }
 
 bool common_speculative_process_rows(

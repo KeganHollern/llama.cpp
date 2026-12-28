@@ -736,13 +736,15 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
         return false;
     }
     if (state_base == cache) {
-        if (n_t > 32 || r.set_rows != nullptr || r.n_slots != 1) {
+        // exception: the t0 == 0 work-item reads sp[0..2] into win[1..3] and writes cd[0..2] from registers before any other write;
+        // work-items with t0 >= 8 only read xp (x_base != cache).
+        if (r.set_rows != nullptr || r.n_slots != 1) {
             return false;
         }
         const ggml_tensor * cell = r.cpy[0]->src[1];
         if (state->view_offs != cell->view_offs ||
             state->nb[0] != fs || state->nb[1] != (size_t) state_cols * fs ||
-            state->nb[2] != cell->nb[1]) {
+            (n_seqs > 1 && state->nb[2] != cell->nb[1])) {
             return false;
         }
         r.in_place = true;
@@ -1021,7 +1023,8 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const int32_t
                                    bool apply_silu, bool residual_x, bool in_place, float out_scale) {
     constexpr int DC = 4;
     constexpr int NC = DC - 1;
-    const int tt_step = in_place ? n_t : 8;
+    const int tt_step = 8;
+    GGML_UNUSED(in_place);
 
     // a 3D range: 64-bit div/mod of a flat index is emulated and costs a lot at the prefill shape
     const int wg    = 256;
@@ -1041,11 +1044,26 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const int32_t
         const float * sp = state + st_row * st_seq + state_chan_off + c * st_ch;
         const float * xp = x + s * x_seq + c * x_ch;
 
+        const auto column = [=](int w) { return w < NC ? sp[w * st_col] : xp[(w - NC) * x_tok]; };
+
         float win[DC];
 #pragma unroll
         for (int k = 0; k < NC; ++k) {
-            const int w = t0 + k;
-            win[k + 1] = w < NC ? sp[w * st_col] : xp[(w - NC) * x_tok];
+            win[k + 1] = column(t0 + k);
+        }
+
+        // Only t0 == 0 touches sp[0..2]; read its cache tail into registers before writing cd[0..2] so state == cache is race-free for any n_t.
+        for (int p = 0; t0 == 0 && p < slots.n; ++p) {
+            float   tail[NC];
+            float * cd = slots.dst[p] + s * cache_seq + static_cast<size_t>(c) * NC;
+#pragma unroll
+            for (int k = 0; k < NC; ++k) {
+                tail[k] = column(slots.s_idx[p] + k);
+            }
+#pragma unroll
+            for (int k = 0; k < NC; ++k) {
+                cd[k] = tail[k];
+            }
         }
 
         float cw[DC];
@@ -1091,19 +1109,6 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const int32_t
                 }
             }
             dst[out_idx] = sumf;
-
-            // constant win[] indices keep the window in registers
-            for (int p = 0; p < slots.n; ++p) {
-                float * cd = slots.dst[p] + s * cache_seq + static_cast<size_t>(c) * NC;
-#pragma unroll
-                for (int k = 0; k < DC; ++k) {
-                    const int w = t + k;
-                    const int j = w - slots.s_idx[p];
-                    if (j >= 0 && j < NC && sycl::max(w - NC, 0) == t) {
-                        cd[j] = win[k];
-                    }
-                }
-            }
         }
     });
 }

@@ -5911,8 +5911,49 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        // For tree batches, skip pre-verify draft feature injection; post_decode injects ONLY the winning path rows
-        if (spec && !batch_is_tree) {
+        // For tree batches or SWA-bounded early prompt batches, skip draft feature injection
+        const auto can_skip_spec_batch = [&]() -> bool {
+            const int32_t spec_swa_bound = common_speculative_swa_bound(spec.get());
+            if (spec_swa_bound <= 0 || batch.view.size() <= 0 || batch.view.has_embd()) {
+                return false;
+            }
+            const int64_t margin = (int64_t) spec_swa_bound +
+                (params_base.n_ctx_checkpoints > 0 ? (int64_t) n_batch + (int64_t) llama_n_ubatch(ctx_tgt) : 0);
+            std::vector<llama_pos> seq_pos_max(slots.size(), -1);
+            for (int32_t k = 0; k < batch.view.size(); ++k) {
+                const llama_seq_id seq_id = batch.view.tokens[k].seq_id;
+                if (seq_id < 0 || seq_id >= (llama_seq_id) slots.size()) {
+                    return false;
+                }
+                seq_pos_max[seq_id] = std::max(seq_pos_max[seq_id], batch.view.tokens[k].pos[0]);
+            }
+            for (size_t id = 0; id < slots.size(); ++id) {
+                if (seq_pos_max[id] < 0) {
+                    continue;
+                }
+                const server_slot * s = get_slot_by_id((int32_t) id);
+                if (!s || !s->task || s->state != SLOT_STATE_PROCESSING_PROMPT ||
+                    s->task->is_parent() || s->need_embd() ||
+                    s->task->tokens.n_media() != 0 || s->prompt.tokens.n_media() != 0) {
+                    return false;
+                }
+                const int64_t p_max = seq_pos_max[id];
+                if ((int64_t) s->task->n_tokens() - 1 - p_max < margin) {
+                    return false;
+                }
+                if (params_base.n_ctx_checkpoints > 0) {
+                    for (const auto & sp : s->task->params.message_spans.spans) {
+                        if (sp.role == COMMON_CHAT_ROLE_USER &&
+                            (int64_t) sp.pos > p_max &&
+                            (int64_t) sp.pos <= p_max + spec_swa_bound) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        };
+        if (spec && !batch_is_tree && !can_skip_spec_batch()) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);

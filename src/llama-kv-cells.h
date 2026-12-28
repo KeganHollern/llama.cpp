@@ -334,11 +334,13 @@ public:
         assert(i < pos.size());
 
         if (seq[i].test(seq_id)) {
-            seq_pos_rm(i);
-            seq[i].reset();
-
+            // Exclude the retained sequence from seq_pos_rm so its index stays intact.
+            seq[i].reset(seq_id);
+            if (seq[i].any()) {
+                seq_pos_rm(i);
+                seq[i].reset();
+            }
             seq[i].set(seq_id);
-            seq_pos_inc(seq_id, i);
 
             return false;
         }
@@ -450,6 +452,38 @@ public:
         const auto & sp = seq_pos[seq_id];
 
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
+    }
+
+    // number of distinct cells that contain any sequence in seq_ids (optionally at pos >= p_min)
+    uint32_t seq_n_cells_union(const std::vector<llama_seq_id> & seq_ids, llama_pos p_min = -1) const {
+        const uint32_t n_words = (used_max_p1() + 63)/64;
+        uint32_t count = 0;
+
+        for (uint32_t w = 0; w < n_words; ++w) {
+            uint64_t word = 0;
+            for (const llama_seq_id seq_id : seq_ids) {
+                assert(seq_id >= 0);
+                assert(seq_id < LLAMA_MAX_SEQ);
+
+                const auto & bits = seq_bits[seq_id];
+                if (w < bits.size()) {
+                    word |= bits[w];
+                }
+            }
+
+            if (p_min < 0) {
+                count += (uint32_t) std::bitset<64>(word).count();
+            } else {
+                for (uint64_t b = word; b != 0; b &= b - 1) {
+                    const int32_t i = 64*w + ctz64(b);
+                    if (pos[i] >= p_min) {
+                        ++count;
+                    }
+                }
+            }
+        }
+
+        return count;
     }
 
     // get the lists of the cells that contain any of the sequences of each slice, in cell order
