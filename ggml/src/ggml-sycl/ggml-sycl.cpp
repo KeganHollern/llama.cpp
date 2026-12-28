@@ -16657,7 +16657,11 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
         // Drain both queues on host -> P2P transitions to avoid Level Zero v2 cross-engine
         // (BCS memcpy barrier vs CCS kernel barrier) deadlocks on mixed prefill graphs.
         const bool from_host = (comm_ctx->last_path == 2);
-        if (from_host) {
+        const bool want_dp   = !from_host && comm_ctx->p2p_mode >= 2 && g_ggml_sycl_enable_esimd &&
+                               tensors[0]->type == GGML_TYPE_F32 && nelem > 8192 && (nelem % 128 == 0);
+        const int  next_path = want_dp ? 3 : 1;
+        const bool drained   = (comm_ctx->last_path != 0 && comm_ctx->last_path != next_path);
+        if (drained) {
             q0->wait();
             q1->wait();
             comm_ctx->prev_h2d_valid[0] = false;
@@ -16667,8 +16671,7 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
 
         // Hybrid ESIMD 512B dual-push ping-pong for larger F32 tensors (> 8192 elems = > 32 KiB):
         // full-duplex posted PCIe writes eliminate non-posted PCIe read RTT stalls.
-        if (!from_host && comm_ctx->p2p_mode >= 2 && g_ggml_sycl_enable_esimd &&
-            tensors[0]->type == GGML_TYPE_F32 && nelem > 8192 && (nelem % 128 == 0)) {
+        if (want_dp) {
             float * out0 = (float *) tensors[0]->data;
             float * out1 = (float *) tensors[1]->data;
             if (((uintptr_t) out0 & 63) == 0 && ((uintptr_t) out1 & 63) == 0) {
@@ -16688,13 +16691,13 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
                         out0, out1, comm_ctx->p2p_scratch[sl][0], comm_ctx->p2p_scratch[sl][1],
                         (size_t) nelem, q0, q1)) {
                     comm_ctx->p2p_slot = sl ^ 1;
-                    comm_ctx->last_path = 1;
+                    comm_ctx->last_path = 3;
                     return true;
                 }
             }
         }
 
-        if (!from_host) {
+        if (!drained) {
             sycl::event e1_ready = q1->ext_oneapi_submit_barrier();
             q0->ext_oneapi_submit_barrier({e1_ready});
         }
@@ -16765,7 +16768,7 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
             }
         }
 
-        if (from_host) {
+        if (drained) {
             e_done.wait();
         } else {
             q1->ext_oneapi_submit_barrier({e_done});
@@ -16774,7 +16777,7 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
         return true;
     }
 
-    if (comm_ctx->last_path == 1) {
+    if (comm_ctx->last_path == 1 || comm_ctx->last_path == 3) {
         q0->wait();
         q1->wait();
     }
@@ -16920,6 +16923,120 @@ bool ggml_backend_sycl_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tens
 catch (const sycl::exception &) { return false; }
 catch (...)                     { return false; }
 
+
+struct ggml_backend_sycl_comm_fused_ar_desc {
+    int                  mode;
+    float                post_eps;
+    float                pre_eps;
+    struct ggml_tensor * ar_in[2];
+    struct ggml_tensor * post_w[2];
+    struct ggml_tensor * residual[2];
+    struct ggml_tensor * res_out[2];
+    struct ggml_tensor * pre_w[2];
+    struct ggml_tensor * norm_out[2];
+};
+
+static bool ggml_backend_sycl_comm_allreduce_fused(void * comm_ctx_v, const void * desc_v) try {
+    static const int fused_ar_en = ggml_sycl_get_env("GGML_SYCL_FUSED_AR", 1);
+    if (!fused_ar_en || comm_ctx_v == nullptr || desc_v == nullptr || !g_ggml_sycl_enable_esimd) {
+        return false;
+    }
+    auto * comm_ctx = static_cast<ggml_backend_sycl_comm_context *>(comm_ctx_v);
+    const auto * d  = static_cast<const ggml_backend_sycl_comm_fused_ar_desc *>(desc_v);
+    if (comm_ctx->backends.size() != 2 || !comm_ctx->p2p_enabled || comm_ctx->p2p_mode < 1) {
+        return false;
+    }
+    if (d->mode != 1 && d->mode != 2) {
+        return false;
+    }
+    ggml_tensor * a0 = d->ar_in[0];
+    ggml_tensor * a1 = d->ar_in[1];
+    if (!a0 || !a1 || a0->type != GGML_TYPE_F32 || a1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if ((a0->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (a1->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+    const int64_t ncols = a0->ne[0];
+    const int64_t nelem = ggml_nelements(a0);
+    const int64_t fused_max_nelem = std::max<int64_t>(comm_ctx->p2p_max_nelem, 131072);
+    if (ncols <= 0 || (ncols % 128) != 0 || ncols > 8192 || nelem <= 0 ||
+        nelem > fused_max_nelem || nelem != ggml_nelements(a1) || a1->ne[0] != ncols) {
+        return false;
+    }
+    const size_t nrows = (size_t) (nelem / ncols);
+    if (!d->post_w[0] || !d->post_w[1] || !d->norm_out[0] || !d->norm_out[1]) {
+        return false;
+    }
+    if (d->mode == 1 && (!d->residual[0] || !d->residual[1] || !d->res_out[0] || !d->res_out[1] || !d->pre_w[0] || !d->pre_w[1])) {
+        return false;
+    }
+
+    auto * ctx0 = (ggml_backend_sycl_context *) comm_ctx->backends[0]->context;
+    auto * ctx1 = (ggml_backend_sycl_context *) comm_ctx->backends[1]->context;
+    queue_ptr q0 = ctx0->stream();
+    queue_ptr q1 = ctx1->stream();
+
+    const bool use_dualpush = (comm_ctx->p2p_mode >= 2 && nelem > 8192);
+    const int  next_path    = use_dualpush ? 3 : 1;
+    bool drained            = (comm_ctx->last_path != 0 && comm_ctx->last_path != next_path);
+    if (drained) {
+        q0->wait();
+        q1->wait();
+        comm_ctx->prev_h2d_valid[0] = false;
+        comm_ctx->prev_h2d_valid[1] = false;
+        comm_ctx->p2p_slot = 0;
+    }
+
+    if (use_dualpush && comm_ctx->p2p_scratch_nelem < (size_t) nelem) {
+        if (!drained) {
+            q0->wait();
+            q1->wait();
+            drained = true;
+        }
+        comm_ctx->free_p2p();
+        const size_t alloc_n = std::max<size_t>((size_t) nelem, (size_t) comm_ctx->p2p_max_nelem);
+        for (int s = 0; s < 2; ++s) {
+            comm_ctx->p2p_scratch[s][0] = sycl::malloc_device<float>(alloc_n, q0->get_device(), q0->get_context());
+            comm_ctx->p2p_scratch[s][1] = sycl::malloc_device<float>(alloc_n, q1->get_device(), q1->get_context());
+        }
+        comm_ctx->p2p_scratch_nelem = alloc_n;
+    }
+
+    const int sl = comm_ctx->p2p_slot;
+    float * sc0 = use_dualpush ? comm_ctx->p2p_scratch[sl][0] : nullptr;
+    float * sc1 = use_dualpush ? comm_ctx->p2p_scratch[sl][1] : nullptr;
+
+    bool ok = false;
+    if (d->mode == 1) {
+        ok = ggml_sycl_p2p_allreduce_f32_fused_5op_dualpush_esimd(
+            (float *) a0->data, (float *) a1->data, sc0, sc1,
+            (const float *) d->post_w[0]->data, (const float *) d->post_w[1]->data,
+            (const float *) d->residual[0]->data, (const float *) d->residual[1]->data,
+            (float *) d->res_out[0]->data, (float *) d->res_out[1]->data,
+            (const float *) d->pre_w[0]->data, (const float *) d->pre_w[1]->data,
+            (float *) d->norm_out[0]->data, (float *) d->norm_out[1]->data,
+            (size_t) ncols, nrows, d->post_eps, d->pre_eps, use_dualpush, !drained, q0, q1);
+    } else {
+        ok = ggml_sycl_p2p_allreduce_f32_fused_2op_esimd(
+            (float *) a0->data, (float *) a1->data, sc0, sc1,
+            (const float *) d->post_w[0]->data, (const float *) d->post_w[1]->data,
+            (float *) d->norm_out[0]->data, (float *) d->norm_out[1]->data,
+            (size_t) ncols, nrows, d->post_eps, use_dualpush, !drained, q0, q1);
+    }
+    if (ok) {
+        if (use_dualpush) {
+            comm_ctx->p2p_slot = sl ^ 1;
+        }
+        comm_ctx->last_path = next_path;
+        ctx0->q8_1_cache.invalidate();
+        ctx1->q8_1_cache.invalidate();
+    }
+    return ok;
+}
+catch (const sycl::exception &) { return false; }
+catch (...)                     { return false; }
+
 static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, const char *name) {
     GGML_UNUSED(reg);
 
@@ -16936,6 +17053,9 @@ static void *ggml_backend_sycl_reg_get_proc_address(ggml_backend_reg_t reg, cons
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
         return (void *)ggml_backend_sycl_comm_allreduce_tensor;
+    }
+    if (strcmp(name, "ggml_backend_comm_allreduce_fused") == 0) {
+        return (void *)ggml_backend_sycl_comm_allreduce_fused;
     }
 
     // SYCL doesn't support registering host memory, left here for reference

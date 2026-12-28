@@ -176,4 +176,23 @@ bool ggml_sycl_p2p_allreduce_f32_dualpush_esimd(
     float * out0, float * out1, float * scratch0, float * scratch1, size_t nelem,
     dpct::queue_ptr q0, dpct::queue_ptr q1);
 
+// Fused P2P AllReduce + Post-RMSNorm*W + Residual Add + Pre-RMSNorm*W (Mode 1, 5 ops)
+bool ggml_sycl_p2p_allreduce_f32_fused_5op_dualpush_esimd(
+    float * out0, float * out1, float * scratch0, float * scratch1,
+    const float * post_w0, const float * post_w1,
+    const float * res_in0, const float * res_in1,
+    float * res_out0, float * res_out1,
+    const float * pre_w0, const float * pre_w1,
+    float * norm_out0, float * norm_out1,
+    size_t ncols, size_t nrows, float post_eps, float pre_eps,
+    bool use_dualpush, bool need_q1_barrier, dpct::queue_ptr q0, dpct::queue_ptr q1);
+
+// Fused P2P AllReduce + RMSNorm*W (Mode 2, 2 ops; unidir for small nelem, dualpush for large)
+bool ggml_sycl_p2p_allreduce_f32_fused_2op_esimd(
+    float * out0, float * out1, float * scratch0, float * scratch1,
+    const float * post_w0, const float * post_w1,
+    float * norm_out0, float * norm_out1,
+    size_t ncols, size_t nrows, float post_eps,
+    bool use_dualpush, bool need_q1_barrier, dpct::queue_ptr q0, dpct::queue_ptr q1);
+
 #endif // GGML_SYCL_DMMV_HPP

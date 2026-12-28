@@ -2523,10 +2523,33 @@ struct ggml_backend_meta_context {
         META_SYNC_SELECT_AXIS0,   // batched ARGMAX / TOP_K on AXIS_0
         META_SYNC_GET_ROWS_AXIS1, // GET_ROWS on AXIS_1 with MIRRORED indices (excluded from GPU cgraph)
     };
+    struct fused_ar_desc {
+        int                  mode;
+        float                post_eps;
+        float                pre_eps;
+        struct ggml_tensor * ar_in[2];
+        struct ggml_tensor * post_w[2];
+        struct ggml_tensor * residual[2];
+        struct ggml_tensor * res_out[2];
+        struct ggml_tensor * pre_w[2];
+        struct ggml_tensor * norm_out[2];
+    };
+    struct fused_ar_plan {
+        int           mode       = 0;
+        int           skip_nodes = 0;
+        float         post_eps   = 0.0f;
+        float         pre_eps    = 0.0f;
+        ggml_tensor * post_w[2]   = { nullptr, nullptr };
+        ggml_tensor * residual[2] = { nullptr, nullptr };
+        ggml_tensor * res_out[2]  = { nullptr, nullptr };
+        ggml_tensor * pre_w[2]    = { nullptr, nullptr };
+        ggml_tensor * norm_out[2] = { nullptr, nullptr };
+    };
     struct subgraph_sync {
         meta_sync_kind   kind         = META_SYNC_NONE;
         bool             exclude_last = false;
         std::vector<int> node_idxs; // indices in cgraph->nodes for SELECT_AXIS0 / GET_ROWS_AXIS1
+        fused_ar_plan    fused_ar;
     };
     std::vector<subgraph_sync> subgraph_syncs;
 
@@ -2579,8 +2602,10 @@ struct ggml_backend_meta_context {
     std::vector<ggml_cgraph *> select_cgraphs_aux;
     size_t                     select_aux_cap = 0;
 
-    void *                               comm_ctx       = nullptr;
-    ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    void *                               comm_ctx             = nullptr;
+    ggml_backend_comm_allreduce_tensor_t comm_allreduce       = nullptr;
+    typedef bool (*ggml_backend_comm_allreduce_fused_t)(void * comm_ctx, const void * desc);
+    ggml_backend_comm_allreduce_fused_t  comm_allreduce_fused = nullptr;
 
     struct submit_worker {
         ggml_backend_t            backend       = nullptr;
@@ -2698,6 +2723,9 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            comm_allreduce_fused = (ggml_backend_comm_allreduce_fused_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_fused");
         }
 
         const char * mpc_env = getenv("GGML_META_PLAN_CACHE");
@@ -3501,6 +3529,195 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 cgraph_ij->uid = ggml_graph_next_uid();
             }
         }
+
+        // Precompute fused P2P AllReduce + Post-Norm [+ Res + Pre-Norm] plans for N=2 subgraphs.
+        if (n_backends == 2 && backend_ctx->comm_allreduce_fused != nullptr) {
+            auto rng_overlap = [](const ggml_tensor * a, const ggml_tensor * b) -> bool {
+                if (!a || !b || !a->data || !b->data) return false;
+                const char * ab = (const char *) a->data;
+                const char * bb = (const char *) b->data;
+                return ab < bb + ggml_nbytes(b) && bb < ab + ggml_nbytes(a);
+            };
+            auto is_f32_contig = [](const ggml_tensor * t) -> bool {
+                return t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->data != nullptr;
+            };
+            auto node_uc = [](const ggml_cgraph * cg, int idx) -> int {
+                const size_t hp = ggml_hash_find(&cg->visited_hash_set, cg->nodes[idx]);
+                return hp != GGML_HASHSET_FULL ? cg->use_counts[hp] : 999;
+            };
+
+            auto & bc0 = backend_ctx->backend_configs[0];
+            auto & bc1 = backend_ctx->backend_configs[1];
+            int _far_m1 = 0, _far_m2 = 0, _far_tot = 0;
+            for (size_t i_g = 0; i_g + 1 < n_subgraphs; ++i_g) {
+                auto & si = backend_ctx->subgraph_syncs[i_g];
+                si.fused_ar = {};
+                if (si.kind != ggml_backend_meta_context::META_SYNC_ALLREDUCE) {
+                    continue;
+                }
+                _far_tot++;
+                ggml_cgraph * cg0 = bc0.cgraphs[i_g].cgraph_main;
+                ggml_cgraph * cg1 = bc1.cgraphs[i_g].cgraph_main;
+                ggml_cgraph * nx0 = bc0.cgraphs[i_g + 1].cgraph_main;
+                ggml_cgraph * nx1 = bc1.cgraphs[i_g + 1].cgraph_main;
+                if (cg0->n_nodes < 1 || cg1->n_nodes < 1 || nx0->n_nodes < 2 || nx0->n_nodes != nx1->n_nodes) {
+                    continue;
+                }
+                ggml_tensor * ar0 = cg0->nodes[cg0->n_nodes - 1];
+                ggml_tensor * ar1 = cg1->nodes[cg1->n_nodes - 1];
+                if (!is_f32_contig(ar0) || !is_f32_contig(ar1)) {
+                    continue;
+                }
+                const int64_t ncols = ar0->ne[0];
+                const int64_t nelem = ggml_nelements(ar0);
+                if (ncols <= 0 || (ncols % 128) != 0 || ncols > 8192 || nelem <= 0 ||
+                    ar1->ne[0] != ncols || ggml_nelements(ar1) != nelem) {
+                    continue;
+                }
+                if ((ar0->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (ar1->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    (ar0->flags & GGML_TENSOR_FLAG_OUTPUT) != 0  || (ar1->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                    node_uc(cg0, cg0->n_nodes - 1) != 1 || node_uc(cg1, cg1->n_nodes - 1) != 1) {
+                    continue;
+                }
+
+                int k0 = 0;
+                ggml_tensor * ref0 = ar0;
+                ggml_tensor * ref1 = ar1;
+                if (nx0->nodes[0]->op == GGML_OP_RESHAPE && nx1->nodes[0]->op == GGML_OP_RESHAPE &&
+                    nx0->nodes[0]->src[0] == ar0 && nx1->nodes[0]->src[0] == ar1 &&
+                    nx0->nodes[0]->ne[0] == ncols && nx1->nodes[0]->ne[0] == ncols &&
+                    (nx0->nodes[0]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    (nx1->nodes[0]->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    node_uc(nx0, 0) == 1 && node_uc(nx1, 0) == 1) {
+                    ref0 = nx0->nodes[0];
+                    ref1 = nx1->nodes[0];
+                    k0   = 1;
+                }
+                if (k0 + 2 > nx0->n_nodes) {
+                    continue;
+                }
+
+                ggml_tensor * r0 = nx0->nodes[k0];
+                ggml_tensor * r1 = nx1->nodes[k0];
+                if (r0->op != GGML_OP_RMS_NORM || r1->op != GGML_OP_RMS_NORM ||
+                    r0->src[0] != ref0 || r1->src[0] != ref1 ||
+                    !is_f32_contig(r0) || !is_f32_contig(r1) ||
+                    r0->ne[0] != ncols || r1->ne[0] != ncols ||
+                    ggml_nelements(r0) != nelem || ggml_nelements(r1) != nelem ||
+                    (r0->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (r1->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                    (r0->flags & GGML_TENSOR_FLAG_OUTPUT) != 0  || (r1->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+                    node_uc(nx0, k0) != 1 || node_uc(nx1, k0) != 1) {
+                    continue;
+                }
+                float post_eps0 = 0.0f, post_eps1 = 0.0f;
+                memcpy(&post_eps0, r0->op_params, sizeof(float));
+                memcpy(&post_eps1, r1->op_params, sizeof(float));
+                if (post_eps0 != post_eps1) {
+                    continue;
+                }
+
+                ggml_tensor * m0 = nx0->nodes[k0 + 1];
+                ggml_tensor * m1 = nx1->nodes[k0 + 1];
+                if (m0->op != GGML_OP_MUL || m1->op != GGML_OP_MUL ||
+                    !is_f32_contig(m0) || !is_f32_contig(m1) ||
+                    m0->ne[0] != ncols || m1->ne[0] != ncols ||
+                    ggml_nelements(m0) != nelem || ggml_nelements(m1) != nelem ||
+                    (m0->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (m1->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    continue;
+                }
+                ggml_tensor * pw0 = (m0->src[0] == r0) ? m0->src[1] : (m0->src[1] == r0 ? m0->src[0] : nullptr);
+                ggml_tensor * pw1 = (m1->src[0] == r1) ? m1->src[1] : (m1->src[1] == r1 ? m1->src[0] : nullptr);
+                if (!is_f32_contig(pw0) || !is_f32_contig(pw1) ||
+                    pw0->ne[0] != ncols || ggml_nelements(pw0) != ncols ||
+                    pw1->ne[0] != ncols || ggml_nelements(pw1) != ncols ||
+                    pw0 == ref0 || pw1 == ref1) {
+                    continue;
+                }
+
+                bool matched_m1 = false;
+                if (k0 + 5 <= nx0->n_nodes &&
+                    (m0->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && (m1->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    node_uc(nx0, k0 + 1) == 1 && node_uc(nx1, k0 + 1) == 1) {
+                    ggml_tensor * a0 = nx0->nodes[k0 + 2];
+                    ggml_tensor * a1 = nx1->nodes[k0 + 2];
+                    ggml_tensor * r2_0 = nx0->nodes[k0 + 3];
+                    ggml_tensor * r2_1 = nx1->nodes[k0 + 3];
+                    ggml_tensor * m2_0 = nx0->nodes[k0 + 4];
+                    ggml_tensor * m2_1 = nx1->nodes[k0 + 4];
+                    if (a0->op == GGML_OP_ADD && a1->op == GGML_OP_ADD &&
+                        r2_0->op == GGML_OP_RMS_NORM && r2_1->op == GGML_OP_RMS_NORM &&
+                        m2_0->op == GGML_OP_MUL && m2_1->op == GGML_OP_MUL &&
+                        is_f32_contig(a0) && is_f32_contig(a1) &&
+                        is_f32_contig(r2_0) && is_f32_contig(r2_1) &&
+                        is_f32_contig(m2_0) && is_f32_contig(m2_1) &&
+                        a0->ne[0] == ncols && ggml_nelements(a0) == nelem &&
+                        a1->ne[0] == ncols && ggml_nelements(a1) == nelem &&
+                        r2_0->ne[0] == ncols && ggml_nelements(r2_0) == nelem &&
+                        r2_1->ne[0] == ncols && ggml_nelements(r2_1) == nelem &&
+                        m2_0->ne[0] == ncols && ggml_nelements(m2_0) == nelem &&
+                        m2_1->ne[0] == ncols && ggml_nelements(m2_1) == nelem &&
+                        (a0->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && (a1->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                        (r2_0->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && (r2_1->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                        (m2_0->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && (m2_1->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                        (r2_0->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 && (r2_1->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                        node_uc(nx0, k0 + 3) == 1 && node_uc(nx1, k0 + 3) == 1 &&
+                        r2_0->src[0] == a0 && r2_1->src[0] == a1) {
+                        ggml_tensor * ri0 = (a0->src[0] == m0) ? a0->src[1] : (a0->src[1] == m0 ? a0->src[0] : nullptr);
+                        ggml_tensor * ri1 = (a1->src[0] == m1) ? a1->src[1] : (a1->src[1] == m1 ? a1->src[0] : nullptr);
+                        ggml_tensor * nw0 = (m2_0->src[0] == r2_0) ? m2_0->src[1] : (m2_0->src[1] == r2_0 ? m2_0->src[0] : nullptr);
+                        ggml_tensor * nw1 = (m2_1->src[0] == r2_1) ? m2_1->src[1] : (m2_1->src[1] == r2_1 ? m2_1->src[0] : nullptr);
+                        float pre_eps0 = 0.0f, pre_eps1 = 0.0f;
+                        memcpy(&pre_eps0, r2_0->op_params, sizeof(float));
+                        memcpy(&pre_eps1, r2_1->op_params, sizeof(float));
+                        if (is_f32_contig(ri0) && is_f32_contig(ri1) &&
+                            ri0->ne[0] == ncols && ggml_nelements(ri0) == nelem &&
+                            ri1->ne[0] == ncols && ggml_nelements(ri1) == nelem &&
+                            is_f32_contig(nw0) && is_f32_contig(nw1) &&
+                            nw0->ne[0] == ncols && ggml_nelements(nw0) == ncols &&
+                            nw1->ne[0] == ncols && ggml_nelements(nw1) == ncols &&
+                            pre_eps0 == pre_eps1 &&
+                            (a0->data == ar0->data || !rng_overlap(a0, ar0)) &&
+                            (a0->data == ri0->data || !rng_overlap(a0, ri0)) &&
+                            (a1->data == ar1->data || !rng_overlap(a1, ar1)) &&
+                            (a1->data == ri1->data || !rng_overlap(a1, ri1)) &&
+                            (m2_0->data == ar0->data || !rng_overlap(m2_0, ar0)) &&
+                            (m2_0->data == ri0->data || !rng_overlap(m2_0, ri0)) &&
+                            (m2_1->data == ar1->data || !rng_overlap(m2_1, ar1)) &&
+                            (m2_1->data == ri1->data || !rng_overlap(m2_1, ri1)) &&
+                            !rng_overlap(a0, pw0) && !rng_overlap(a0, nw0) &&
+                            !rng_overlap(a1, pw1) && !rng_overlap(a1, nw1) &&
+                            !rng_overlap(m2_0, a0) && !rng_overlap(m2_0, pw0) && !rng_overlap(m2_0, nw0) &&
+                            !rng_overlap(m2_1, a1) && !rng_overlap(m2_1, pw1) && !rng_overlap(m2_1, nw1)) {
+                            si.fused_ar.mode        = 1;
+                            si.fused_ar.skip_nodes  = k0 + 5;
+                            si.fused_ar.post_eps    = post_eps0;
+                            si.fused_ar.pre_eps     = pre_eps0;
+                            si.fused_ar.post_w[0]   = pw0;   si.fused_ar.post_w[1]   = pw1;
+                            si.fused_ar.residual[0] = ri0;   si.fused_ar.residual[1] = ri1;
+                            si.fused_ar.res_out[0]  = a0;    si.fused_ar.res_out[1]  = a1;
+                            si.fused_ar.pre_w[0]    = nw0;   si.fused_ar.pre_w[1]    = nw1;
+                            si.fused_ar.norm_out[0] = m2_0;  si.fused_ar.norm_out[1] = m2_1;
+                            matched_m1 = true; _far_m1++;
+                        }
+                    }
+                }
+
+                if (!matched_m1 &&
+                    (m0->data == ar0->data || !rng_overlap(m0, ar0)) &&
+                    (m1->data == ar1->data || !rng_overlap(m1, ar1)) &&
+                    !rng_overlap(m0, pw0) && !rng_overlap(m1, pw1)) {
+                    si.fused_ar.mode        = 2;
+                    si.fused_ar.skip_nodes  = k0 + 2;
+                    si.fused_ar.post_eps    = post_eps0;
+                    si.fused_ar.post_w[0]   = pw0; si.fused_ar.post_w[1]   = pw1;
+                    si.fused_ar.norm_out[0] = m0;  si.fused_ar.norm_out[1] = m1; _far_m2++;
+                }
+            }
+            static const int far_dbg = getenv("GGML_SYCL_FUSED_AR_DEBUG") ? atoi(getenv("GGML_SYCL_FUSED_AR_DEBUG")) : 0;
+            if (far_dbg && _far_tot > 0) {
+                fprintf(stderr, "[META_FAR] total_ar=%d mode1=%d mode2=%d\n", _far_tot, _far_m1, _far_m2);
+            }
+        }
     }
 
     size_t iga = 0; // i graph aux
@@ -3660,32 +3877,56 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         backend_ctx->select_fb_bufs.clear();
     }
 
+    int next_fused_skip = 0;
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
+        const int cur_skip = next_fused_skip;
+        next_fused_skip = 0;
         const bool has_nodes = backend_ctx->backend_configs[0].cgraphs[i].cgraph_main->n_nodes > 0;
         if (has_nodes) {
+            int32_t saved_flags[2][8] = {};
+            if (cur_skip > 0 && n_backends == 2) {
+                GGML_ASSERT(cur_skip <= 8);
+                for (size_t j = 0; j < 2; ++j) {
+                    ggml_cgraph * cg = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+                    for (int k = 0; k < cur_skip; ++k) {
+                        saved_flags[j][k] = cg->nodes[k]->flags;
+                        cg->nodes[k]->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+                    }
+                }
+            }
+            ggml_status sub_status = GGML_STATUS_SUCCESS;
             if (backend_ctx->parallel_submit && n_backends > 1) {
                 for (size_t j = 1; j < n_backends; j++) {
                     backend_ctx->submit_workers[j - 1]->dispatch(backend_ctx->backend_configs[j].cgraphs[i].cgraph_main);
                 }
-                ggml_status status_err = ggml_backend_graph_compute_async(
+                sub_status = ggml_backend_graph_compute_async(
                     backend_ctx->backend_configs[0].backend, backend_ctx->backend_configs[0].cgraphs[i].cgraph_main);
                 for (size_t j = 1; j < n_backends; j++) {
                     const ggml_status sj = backend_ctx->submit_workers[j - 1]->wait();
-                    if (status_err == GGML_STATUS_SUCCESS && sj != GGML_STATUS_SUCCESS) {
-                        status_err = sj;
+                    if (sub_status == GGML_STATUS_SUCCESS && sj != GGML_STATUS_SUCCESS) {
+                        sub_status = sj;
                     }
-                }
-                if (status_err != GGML_STATUS_SUCCESS) {
-                    return status_err;
                 }
             } else {
                 for (size_t j = 0; j < n_backends; j++) {
                     auto & bcj = backend_ctx->backend_configs[j];
                     const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
                     if (status != GGML_STATUS_SUCCESS) {
-                        return status;
+                        sub_status = status;
+                        break;
                     }
                 }
+            }
+            if (cur_skip > 0 && n_backends == 2) {
+                for (size_t j = 0; j < 2; ++j) {
+                    ggml_cgraph * cg = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+                    for (int k = 0; k < cur_skip; ++k) {
+                        cg->nodes[k]->flags = saved_flags[j][k];
+                    }
+                }
+            }
+            if (sub_status != GGML_STATUS_SUCCESS) {
+                return sub_status;
             }
         }
 
@@ -3693,14 +3934,36 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         if (n_backends > 1 && sync_info.kind == ggml_backend_meta_context::META_SYNC_ALLREDUCE) {
             bool backend_allreduce_success = false;
             if (backend_ctx->comm_ctx) {
-                std::vector<ggml_tensor *> nodes;
-                nodes.reserve(n_backends);
-                for (size_t j = 0; j < n_backends; j++) {
-                    auto & bcj = backend_ctx->backend_configs[j];
-                    ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
-                    nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
+                if (n_backends == 2 && backend_ctx->comm_allreduce_fused != nullptr && sync_info.fused_ar.mode != 0) {
+                    const auto & fa = sync_info.fused_ar;
+                    ggml_cgraph * cg0 = backend_ctx->backend_configs[0].cgraphs[i].cgraph_main;
+                    ggml_cgraph * cg1 = backend_ctx->backend_configs[1].cgraphs[i].cgraph_main;
+                    ggml_backend_meta_context::fused_ar_desc desc = {};
+                    desc.mode        = fa.mode;
+                    desc.post_eps    = fa.post_eps;
+                    desc.pre_eps     = fa.pre_eps;
+                    desc.ar_in[0]    = cg0->nodes[cg0->n_nodes - 1];
+                    desc.ar_in[1]    = cg1->nodes[cg1->n_nodes - 1];
+                    desc.post_w[0]   = fa.post_w[0];   desc.post_w[1]   = fa.post_w[1];
+                    desc.residual[0] = fa.residual[0]; desc.residual[1] = fa.residual[1];
+                    desc.res_out[0]  = fa.res_out[0];  desc.res_out[1]  = fa.res_out[1];
+                    desc.pre_w[0]    = fa.pre_w[0];    desc.pre_w[1]    = fa.pre_w[1];
+                    desc.norm_out[0] = fa.norm_out[0]; desc.norm_out[1] = fa.norm_out[1];
+                    if (backend_ctx->comm_allreduce_fused(backend_ctx->comm_ctx, &desc)) {
+                        backend_allreduce_success = true;
+                        next_fused_skip = fa.skip_nodes;
+                    }
                 }
-                backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
+                if (!backend_allreduce_success) {
+                    std::vector<ggml_tensor *> nodes;
+                    nodes.reserve(n_backends);
+                    for (size_t j = 0; j < n_backends; j++) {
+                        auto & bcj = backend_ctx->backend_configs[j];
+                        ggml_cgraph * cgraph_ij = bcj.cgraphs[i].cgraph_main;
+                        nodes.push_back(cgraph_ij->nodes[cgraph_ij->n_nodes-1]);
+                    }
+                    backend_allreduce_success = backend_ctx->comm_allreduce(backend_ctx->comm_ctx, nodes.data());
+                }
             }
 
             if (!backend_allreduce_success) {
