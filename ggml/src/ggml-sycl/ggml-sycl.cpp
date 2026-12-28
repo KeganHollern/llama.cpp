@@ -15902,7 +15902,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                  op->src[1]->type == GGML_TYPE_Q4_1 || op->src[1]->type == GGML_TYPE_Q4_0 ||
                  op->src[1]->type == GGML_TYPE_IQ4_NL) &&
                 op->src[2]->type == GGML_TYPE_F32 &&
-                op->src[3]->type == GGML_TYPE_F16 &&
+                (op->src[3]->type == GGML_TYPE_F16 || op->src[3]->type == GGML_TYPE_I32) &&
                 op->type == GGML_TYPE_F32 &&
                 op->src[0]->ne[0] == WARP_SIZE * 8;
         case GGML_OP_TOP_K_MASK:

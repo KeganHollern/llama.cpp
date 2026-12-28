@@ -92,23 +92,21 @@ public:
     // position on, or all of it for an edit at or before the first position, see mem_idx_stale.
     struct kpool_layout;
 
+    static constexpr llama_pos POS_CLEAN = std::numeric_limits<llama_pos>::max();
+
     const kpool_layout & kpool_layout_update(llama_seq_id tree_seq = -1, llama_pos tree_pos0 = POS_CLEAN);
     const kpool_layout & kpool_layout_get() const;
 
-    // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
-    // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
-    using stale_pos_t = std::array<llama_pos, LLAMA_MAX_SEQ>;
+    // The graph of the last layout update has stored the keys of its new pools.
+    void kpool_layout_done();
 
-    static constexpr llama_pos POS_CLEAN = std::numeric_limits<llama_pos>::max();
+    // The pooled keys of a layer, [indexer_head_size, kpool_n_slots(), n_stream].
+    ggml_tensor * get_kpool_keys(int32_t il) const;
 
-    static stale_pos_t stale_pos_clean() {
-        stale_pos_t res;
-        res.fill(POS_CLEAN);
-        return res;
-    }
+    // Slots of a stream, always more than it has pools.
+    uint32_t kpool_n_slots() const;
 
-    const stale_pos_t & mem_idx_stale_get() const { return mem_idx_stale; }
-    void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
+    uint32_t kpool_n_max() const;
 
 private:
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
@@ -124,30 +122,35 @@ private:
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
 
+    std::map<uint32_t, ggml_tensor *> kpool_keys; // by layer
+    llama_memory_bufs                 kpool_keys_bufs;
+
+    void kpool_keys_init();
+
+    std::array<llama_pos, LLAMA_MAX_SEQ> mem_idx_stale;
+
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
 
     // the position an edit at p0 stales the sequence from
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
-
-    stale_pos_t mem_idx_stale = stale_pos_clean();
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
 public:
     class kpool_access {
     public:
-        ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
-        ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
-        ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        ggml_tensor * gather_rows(ggml_tensor * cells) const;
+        ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * slots) const;
+        ggml_tensor * get_pooled(int64_t n_pool, ggml_tensor * slots) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * keys);
 
         ggml_context * ctx;
-        ggml_tensor  * key_gate;
+        ggml_tensor  * rows;
         ggml_tensor  * pooled;
     };
 
@@ -172,7 +175,6 @@ public:
                     slot_info_vec_t   sinfos_idx,
           std::vector<llama_ubatch>   ubatches);
 
-    ~llama_memory_hybrid_idx_context(); // Defined out of line because kpool_state is incomplete here.
 
     //
     // llama_memory_context_i
@@ -195,11 +197,10 @@ public:
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     void set_input_kpool_prefix_mask(ggml_tensor * mask, const llama_ubatch * ubatch) const;
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
-    kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
-    // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
-    // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
-    void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
-                         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+    bool     get_kpool_direct() const;
+    kpool_access get_kpool_access(ggml_context * ctx, int32_t il) const;
+    void set_input_kpool(ggml_tensor * pool_slots, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+                         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_slots,
                          const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
 
 private:
@@ -219,21 +220,19 @@ private:
     // mirrors the base class's ubatch cursor, which is private there
     size_t i_cur = 0;
 
-    // Which pools of the layout this ubatch must re-pool. The layout itself belongs to the memory.
-    struct kpool_state;
-    kpool_state kpool_build_sizes() const;
-    void kpool_build_state(const llama_ubatch & ubatch);
+    struct kpool_state {
+        uint32_t n_pool = 0;
+        uint32_t n_new  = 1;
+        bool     direct = false;
+    };
+    kpool_state kpool_build_state(const llama_ubatch & ubatch) const;
     const kpool_state & kpool_cur() const;
 
-    // unique_ptr because kpool_state is incomplete here.
-    std::unique_ptr<kpool_state> kpool_st;
+    kpool_state kpool_st;
 
     // The ubatch kpool_st was built for, guards against reads before apply.
     size_t i_kpool = SIZE_MAX;
 
     // Whether this context tracks k-pool states.
     bool kpool_track() const;
-
-    // Positions each sequence must re-pool from, cleared only after the first ubatch succeeds
-    llama_memory_hybrid_idx::stale_pos_t mem_idx_stale_batch = llama_memory_hybrid_idx::stale_pos_clean();
 };

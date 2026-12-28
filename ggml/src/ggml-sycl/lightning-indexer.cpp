@@ -19,6 +19,14 @@ static inline bool li_is_dead_mask(const float v) {
     return bits == 0xFF800000u || (bits & 0x7FFFFFFFu) > 0x7F800000u;
 }
 
+static inline float li_read_mask(const char * __restrict__ m_row, int64_t i_kv, bool m_is_range) {
+    if (m_is_range) {
+        const int32_t * rng = (const int32_t *) m_row;
+        return (rng[0] <= i_kv && i_kv < rng[1]) ? 0.0f : -INFINITY;
+    }
+    return static_cast<float>(((const sycl::half *) m_row)[i_kv]);
+}
+
 template <ggml_type K_TYPE>
 static inline void li_load_k_row(const char * __restrict__ k_base,
                                  const int64_t lane,
@@ -168,6 +176,7 @@ static void lightning_indexer_f32_sycl_impl(
         int64_t nbm1, int64_t nbm3,
         int64_t nb1, int64_t nb3,
         ggml_type k_type_runtime,
+        bool m_is_range,
         queue_ptr stream) {
 
     constexpr int64_t LANES          = WARP_SIZE;
@@ -197,8 +206,8 @@ static void lightning_indexer_f32_sycl_impl(
                 const int64_t i_batch  = i_bs / n_stream;
                 const int64_t i_stream = i_bs % n_stream;
 
-                const sycl::half * m_base = (const sycl::half *) (m + i_batch * nbm1 + (i_stream % nem3) * nbm3);
-                const float        m_val  = static_cast<float>(m_base[i_kv]);
+                const char * m_base = m + i_batch * nbm1 + (i_stream % nem3) * nbm3;
+                const float  m_val  = li_read_mask(m_base, i_kv, m_is_range);
 
                 if (li_is_dead_mask(m_val)) {
                     if (lane == 0) {
@@ -251,6 +260,7 @@ static void lightning_indexer_f32_sycl_tiled(
         int64_t nbm1, int64_t nbm3,
         int64_t nb1, int64_t nb3,
         ggml_type k_type_runtime,
+        bool m_is_range,
         queue_ptr stream) {
 
     constexpr int64_t LANES          = WARP_SIZE;
@@ -292,8 +302,8 @@ static void lightning_indexer_f32_sycl_tiled(
                 for (int t = 0; t < BT; ++t) {
                     const int64_t ib = b0 + t;
                     if (ib < n_batch) {
-                        const sycl::half * m_row = (const sycl::half *) (m_stream + ib * nbm1);
-                        const float mv = static_cast<float>(m_row[i_kv]);
+                        const char * m_row = m_stream + ib * nbm1;
+                        const float mv = li_read_mask(m_row, i_kv, m_is_range);
                         m_val[t] = mv;
                         live[t]  = !li_is_dead_mask(mv);
                         any_live = any_live || live[t];
@@ -431,6 +441,7 @@ static bool lightning_indexer_vec_sycl(
         size_t nbw1, size_t nbw3,
         size_t nbm1, size_t nbm3,
         size_t nb1, size_t nb3,
+        bool m_is_range,
         queue_ptr stream) {
 
     const int n_kv_groups = (n_kv + LI_VEC_KEYS_PER_WG - 1) / LI_VEC_KEYS_PER_WG;
@@ -457,10 +468,10 @@ static bool lightning_indexer_vec_sycl(
                 const int  i_batch  = item.get_group(1);
                 const int  kv0      = item.get_group(2) * LI_VEC_KEYS_PER_WG + sg.get_group_linear_id() * LI_VEC_KEYS;
 
-                const sycl::half * m_row = (const sycl::half *) (m_b + (size_t) i_batch * nbm1 + (size_t) (i_stream % nem3) * nbm3);
+                const char * m_row   = m_b + (size_t) i_batch * nbm1 + (size_t) (i_stream % nem3) * nbm3;
                 const int  i_kv_out  = kv0 + lane / 2;
                 const bool out_valid = (lane % 2 == 0) && (i_kv_out < n_kv);
-                const float m_val    = out_valid ? static_cast<float>(m_row[i_kv_out]) : -INFINITY;
+                const float m_val    = out_valid ? li_read_mask(m_row, i_kv_out, m_is_range) : -INFINITY;
                 const bool my_dead   = !out_valid || li_is_dead_mask(m_val);
                 if (sycl::all_of_group(sg, my_dead)) {
                     if (out_valid) {
@@ -554,6 +565,7 @@ static void lightning_indexer_xmx_sycl(
         size_t nbw1, size_t nbw3,
         size_t nbm1, size_t nbm3,
         size_t nb1, size_t nb3,
+        bool m_is_range,
         queue_ptr stream) {
 
     namespace mx = ggml_sycl_xmx::matrix;
@@ -689,9 +701,9 @@ static void lightning_indexer_xmx_sycl(
                                 for (int t = 0; t < S::TOK; ++t) {
                                     if (t < n_t) {
                                         const size_t i_batch = t0 + t;
-                                        const sycl::half * m_row = (const sycl::half *) (m + i_batch * nbm1 + (size_t) (i_stream % nem3) * nbm3);
+                                        const char * m_row = m + i_batch * nbm1 + (size_t) (i_stream % nem3) * nbm3;
                                         const size_t dst_idx = i_kv + i_batch * (nb1 / sizeof(float)) + (size_t) i_stream * (nb3 / sizeof(float));
-                                        ((float *) dst)[dst_idx] = score[t][c] + static_cast<float>(m_row[i_kv]);
+                                        ((float *) dst)[dst_idx] = score[t][c] + li_read_mask(m_row, i_kv, m_is_range);
                                     }
                                 }
                             }
@@ -751,7 +763,7 @@ static bool lightning_indexer_upstream_xmx_sycl(ggml_backend_sycl_context & ctx,
             (const char *) q->data, (const char *) k->data, (const char *) w->data, (const char *) m->data, (char *) dst->data,
             n_head, n_batch, n_stream, n_kv, nem3,
             q->nb[1], q->nb[2], q->nb[3], k->nb[2], k->nb[3], w->nb[1], w->nb[3], m->nb[1], m->nb[3], dst->nb[1], dst->nb[3],
-            ctx.stream());
+            m->type == GGML_TYPE_I32, ctx.stream());
         launched = true;
     });
     return launched;
@@ -825,6 +837,7 @@ static void lightning_indexer_xmx_esimd_bt8(
         int64_t nbm1, int64_t nbm3,
         int64_t nb1, int64_t nb3,
         bool m_aligned4,
+        bool m_is_range,
         queue_ptr stream) {
     using namespace sycl::ext::intel::esimd;
     namespace xmx = ggml_sycl_xmx::esimd;
@@ -869,20 +882,29 @@ static void lightning_indexer_xmx_esimd_bt8(
                 for (int qq = 0; qq < 8; ++qq) {
                     const int64_t ib = b0 + qq;
                     if (ib < n_batch) {
-                        const half * m_row = (const half *) (m_stream + ib * nbm1);
-                        simd<half, 16> mh;
-                        if (full_kv && m_aligned4) {
-                            simd<uint32_t, 8> mu = block_load<uint32_t, 8>((const uint32_t *) (m_row + kv_base));
-                            mh = mu.template bit_cast_view<half>();
+                        simd<float, 16> mf = -INFINITY;
+                        if (m_is_range) {
+                            const int32_t * rng = (const int32_t *) (m_stream + ib * nbm1);
+                            const int32_t r0 = rng[0];
+                            const int32_t r1 = rng[1];
+                            simd<int32_t, 16> kvi((int32_t) kv_base, 1);
+                            mf.merge(0.0f, (kvi >= r0) & (kvi < r1) & (kvi < (int32_t) n_kv));
                         } else {
-                            mh = half(-INFINITY);
-                            for (int r = 0; r < 16; ++r) {
-                                if (kv_base + r < n_kv) {
-                                    mh[r] = m_row[kv_base + r];
+                            const half * m_row = (const half *) (m_stream + ib * nbm1);
+                            simd<half, 16> mh;
+                            if (full_kv && m_aligned4) {
+                                simd<uint32_t, 8> mu = block_load<uint32_t, 8>((const uint32_t *) (m_row + kv_base));
+                                mh = mu.template bit_cast_view<half>();
+                            } else {
+                                mh = half(-INFINITY);
+                                for (int r = 0; r < 16; ++r) {
+                                    if (kv_base + r < n_kv) {
+                                        mh[r] = m_row[kv_base + r];
+                                    }
                                 }
                             }
+                            mf = convert<float>(mh);
                         }
-                        simd<float, 16> mf = convert<float>(mh);
                         m_f32.template select<16, 1>(qq * 16) = mf;
                         simd<uint32_t, 16> bits = mf.template bit_cast_view<uint32_t>();
                         simd_mask<16> dead = (bits == 0xFF800000u) | ((bits & 0x7FFFFFFFu) > 0x7F800000u);
@@ -1030,6 +1052,7 @@ static void lightning_indexer_xmx_esimd(
         int64_t nbm1, int64_t nbm3,
         int64_t nb1, int64_t nb3,
         bool m_aligned4,
+        bool m_is_range,
         queue_ptr stream) {
     using namespace sycl::ext::intel::esimd;
     namespace xmx = ggml_sycl_xmx::esimd;
@@ -1076,20 +1099,29 @@ static void lightning_indexer_xmx_esimd(
                 for (int qq = 0; qq < 8; ++qq) {
                     const int64_t ib = b0 + (int64_t) iq * 8 + qq;
                     if (ib < n_batch) {
-                        const half * m_row = (const half *) (m_stream + ib * nbm1);
-                        simd<half, 16> mh;
-                        if (full_kv && m_aligned4) {
-                            simd<uint32_t, 8> mu = block_load<uint32_t, 8>((const uint32_t *) (m_row + kv_base));
-                            mh = mu.template bit_cast_view<half>();
+                        simd<float, 16> mf = -INFINITY;
+                        if (m_is_range) {
+                            const int32_t * rng = (const int32_t *) (m_stream + ib * nbm1);
+                            const int32_t r0 = rng[0];
+                            const int32_t r1 = rng[1];
+                            simd<int32_t, 16> kvi((int32_t) kv_base, 1);
+                            mf.merge(0.0f, (kvi >= r0) & (kvi < r1) & (kvi < (int32_t) n_kv));
                         } else {
-                            mh = half(-INFINITY);
-                            for (int r = 0; r < 16; ++r) {
-                                if (kv_base + r < n_kv) {
-                                    mh[r] = m_row[kv_base + r];
+                            const half * m_row = (const half *) (m_stream + ib * nbm1);
+                            simd<half, 16> mh;
+                            if (full_kv && m_aligned4) {
+                                simd<uint32_t, 8> mu = block_load<uint32_t, 8>((const uint32_t *) (m_row + kv_base));
+                                mh = mu.template bit_cast_view<half>();
+                            } else {
+                                mh = half(-INFINITY);
+                                for (int r = 0; r < 16; ++r) {
+                                    if (kv_base + r < n_kv) {
+                                        mh[r] = m_row[kv_base + r];
+                                    }
                                 }
                             }
+                            mf = convert<float>(mh);
                         }
-                        simd<float, 16> mf = convert<float>(mh);
                         m_f32.template select<16, 1>(qq * 16) = mf;
                         simd<uint32_t, 16> bits = mf.template bit_cast_view<uint32_t>();
                         simd_mask<16> dead = (bits == 0xFF800000u) | ((bits & 0x7FFFFFFFu) > 0x7F800000u);
@@ -1238,7 +1270,7 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
     GGML_ASSERT(dst->type == GGML_TYPE_F32);
     GGML_ASSERT(  q->type == GGML_TYPE_F32);
     GGML_ASSERT(use_const_w || w->type == GGML_TYPE_F32);
-    GGML_ASSERT(  m->type == GGML_TYPE_F16);
+    GGML_ASSERT(  m->type == GGML_TYPE_F16 || m->type == GGML_TYPE_I32);
     GGML_ASSERT(k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_BF16 ||
                 k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q5_1 || k->type == GGML_TYPE_Q5_0 ||
                 k->type == GGML_TYPE_Q4_1 || k->type == GGML_TYPE_Q4_0 || k->type == GGML_TYPE_IQ4_NL);
@@ -1262,6 +1294,7 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
     const int64_t n_batch  = neq2;
     const int64_t n_stream = neq3;
     const int64_t n_kv     = k_override ? k_rows->ne[0] : dst->src[1]->ne[2];
+    const bool    m_is_range = (m->type == GGML_TYPE_I32);
     const size_t  nbk2     = k_override ? k_override->nb[1] : dst->src[1]->nb[2];
     const size_t  nbk3     = k_override ? 0 : dst->src[1]->nb[3];
 
@@ -1329,14 +1362,14 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
                         lightning_indexer_xmx_esimd<KT, CW>(
                             (const char *) q->data, (const char *) k->data, krp, wp, (const char *) m->data, (float *) dst->data,
                             cw, n_head, n_batch, n_stream, n_kv, nem3,
-                            nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, m_aligned4, ctx.stream());
+                            nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, m_aligned4, m_is_range, ctx.stream());
                         return;
                     }
                     if (n_batch >= li_xmx_bt8_min) {
                         lightning_indexer_xmx_esimd_bt8<KT, CW>(
                             (const char *) q->data, (const char *) k->data, krp, wp, (const char *) m->data, (float *) dst->data,
                             cw, n_head, n_batch, n_stream, n_kv, nem3,
-                            nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, m_aligned4, ctx.stream());
+                            nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, m_aligned4, m_is_range, ctx.stream());
                         return;
                     }
                 }
@@ -1350,7 +1383,7 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
                     if (lightning_indexer_vec_sycl<KT, CW>(
                             (const char *) q->data, (const char *) k->data, krp, wp, (const char *) m->data, (char *) dst->data,
                             cw, (int) n_head, (int) n_batch, (int) n_stream, (int) n_kv, (int) nem3,
-                            nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, ctx.stream())) {
+                            nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, m_is_range, ctx.stream())) {
                         return;
                     }
                 }
@@ -1360,17 +1393,17 @@ void ggml_sycl_op_lightning_indexer(ggml_backend_sycl_context & ctx, ggml_tensor
                 lightning_indexer_f32_sycl_tiled<KT, CW, 8>(
                     (const char *) q->data, (const char *) k->data, krp, wp, (const char *) m->data, (float *) dst->data,
                     cw, n_embd, n_head, n_batch, n_stream, n_kv, nem3,
-                    nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, k->type, ctx.stream());
+                    nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, k->type, m_is_range, ctx.stream());
             } else if (li_multibatch && n_batch >= 2) {
                 lightning_indexer_f32_sycl_tiled<KT, CW, 4>(
                     (const char *) q->data, (const char *) k->data, krp, wp, (const char *) m->data, (float *) dst->data,
                     cw, n_embd, n_head, n_batch, n_stream, n_kv, nem3,
-                    nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, k->type, ctx.stream());
+                    nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, k->type, m_is_range, ctx.stream());
             } else {
                 lightning_indexer_f32_sycl_impl<KT, CW>(
                     (const char *) q->data, (const char *) k->data, krp, wp, (const char *) m->data, (float *) dst->data,
                     cw, n_embd, n_head, n_batch, n_stream, n_kv, nem3,
-                    nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, k->type, ctx.stream());
+                    nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nb1, nb3, k->type, m_is_range, ctx.stream());
             }
         };
         if (use_const_w) {

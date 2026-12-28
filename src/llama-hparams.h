@@ -360,8 +360,8 @@ struct llama_hparams {
     uint32_t indexer_top_k     = 0;
     uint32_t indexer_kpool     = 0; // k-pool size
     bool     indexer_kpool_select_tail = true;
-    // head-size slots per cached indexer row, the last one holds the pooled key
-    uint32_t indexer_kpool_row = 3;
+    // head-size parts of the cached indexer row of a token (key | gate), the pooled keys are not cached per token
+    uint32_t indexer_kpool_row = 2;
     // pools are consecutive cells in sequence order, not runs of consecutive positions
     bool     indexer_kpool_by_order = false;
     // MSA

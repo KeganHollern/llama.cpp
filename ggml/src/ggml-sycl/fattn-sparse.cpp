@@ -414,9 +414,11 @@ static void qsa_build_kv_rows(sycl::queue * stream,
                             (!mask_f16 || !qsa_is_dead_score(static_cast<float>(
                                 mask_f16[p + i1 * sm1 + (i2 % mask_ne2) * sm2 + (i3 % mask_ne3) * sm3])))) {
                             if (!blocks) {
-                                if (p < n_kv) {
-                                    vals[0] = p;
-                                    my_n = 1;
+                                for (int64_t k = 0; k < n_blk; ++k) {
+                                    const int32_t c = (int32_t) (p * n_blk + k);
+                                    if (c >= 0 && c < n_kv) {
+                                        vals[my_n++] = c;
+                                    }
                                 }
                             } else {
                                 for (int64_t k = 0; k < n_blk; ++k) {
@@ -863,9 +865,11 @@ static void qsa_build_kv_rows_grouped(sycl::queue * stream,
                                 if ((pm & lower_mask) == 0u) {
                                     my_mask = (uint8_t) pm;
                                     if (!blocks) {
-                                        if (p < n_kv) {
-                                            vals[0] = p;
-                                            my_n    = 1;
+                                        for (int64_t k = 0; k < n_blk; ++k) {
+                                            const int32_t c = (int32_t) (p * n_blk + k);
+                                            if (c >= 0 && c < n_kv) {
+                                                vals[my_n++] = c;
+                                            }
                                         }
                                     } else {
                                         for (int64_t k = 0; k < n_blk; ++k) {
@@ -1025,8 +1029,13 @@ bool ggml_sycl_flash_attn_ext_qsa_rows_direct_supported(int device, const ggml_t
         return false;
     }
 
+    const int32_t n_blk_r = blocks ? (int32_t) blocks->ne[0] : std::max(1, ggml_get_op_params_i32(tkr_rows, GGML_INTERNAL_OP_PARAMS + 2));
+    const int32_t n_blk_m = blocks ? (int32_t) blocks->ne[0] : std::max(1, ggml_get_op_params_i32(tkr_mask, GGML_INTERNAL_OP_PARAMS + 2));
+    if (n_blk_r != n_blk_m) {
+        return false;
+    }
     const int64_t n_top   = top_k->ne[0];
-    const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
+    const int64_t n_blk   = n_blk_r;
     const int64_t n_extra = extra ? extra->ne[0] : 0;
     if (n_blk < 1 || n_blk > 8 || n_extra < 0 || n_extra > 24) {
         return false;
@@ -1070,7 +1079,7 @@ bool ggml_sycl_flash_attn_ext_qsa_rows_direct(ggml_backend_sycl_context & ctx, g
     const int64_t n_q_slots = Q->ne[1] * Q->ne[3];
     const int64_t nt        = top_k->ne[1];
     const int64_t n_top     = top_k->ne[0];
-    const int64_t n_blk     = blocks ? blocks->ne[0] : 1;
+    const int64_t n_blk     = blocks ? blocks->ne[0] : std::max(1, ggml_get_op_params_i32(tkr_rows, GGML_INTERNAL_OP_PARAMS + 2));
     const int64_t n_pick    = blocks ? blocks->ne[1] : (score ? score->ne[0] : n_kv);
     const int64_t n_extra   = extra ? extra->ne[0] : 0;
     const int64_t n_sel     = n_top * n_blk + n_extra;

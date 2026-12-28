@@ -184,6 +184,12 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_kpool_direct_probe = {
+    /*.op               =*/ LLM_FUSED_OP_KPOOL_DIRECT,
+    /*.name             =*/ "in-place k-pool selection",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
 static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
     /*.op               =*/ LLM_FUSED_OP_CONV_2D_DW,
     /*.name             =*/ "direct depthwise conv",
@@ -395,6 +401,10 @@ llama_context::llama_context(
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
+    // QSA direct selection activates dynamically for any single-sequence contiguous ubatch (even under --parallel N --kv-unified)
+    cparams.fused_kpool_direct = false;
+    cparams.auto_fkpd          = hparams.indexer_kpool_by_order && (cparams.n_seq_max == 1 || cparams.kv_unified);
 
     // only the PLE conv uses it, skip the probe for the other models
     cparams.fused_conv_2d_dw = true;
@@ -836,6 +846,12 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    if (cparams.auto_fkpd) {
+        cparams.fused_kpool_direct = cparams.fused_kv_rows && cparams.fused_top_k_mask;
+        resolve(llm_fused_op_kpool_direct_probe, cparams.fused_kpool_direct);
+        cparams.auto_fkpd = false;
     }
 
     if (cparams.auto_fcdw) {

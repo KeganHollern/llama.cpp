@@ -4522,11 +4522,11 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         }
         const float conf = (float) agree / (float) valid_occ;
 
-        if (best_match_len < 10 && !(valid_occ >= 2 && conf >= 0.75f)) {
+        if (best_match_len < 12 && !(best_match_len >= 8 && valid_occ >= 3 && conf >= 0.90f)) {
             return;
         }
 
-        const int32_t max_sfx = std::min<int32_t>(lim, best_match_len >= 14 ? 24 : 16);
+        const int32_t max_sfx = std::min<int32_t>(lim, best_match_len >= 16 ? 16 : 10);
         const uint32_t avail  = sfx_head > best_next_pos ? sfx_head - best_next_pos : 0;
         const int32_t n_emit  = std::min<int32_t>(max_sfx, (int32_t) avail);
         if (n_emit < 4) return;

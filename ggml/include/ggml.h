@@ -2538,7 +2538,8 @@ extern "C" {
     // k:       [n_embd_idx, 1,          n_kv,    ne3 ]
     // weights: [n_head_idx, n_batch,    1,       ne3 ] !! prescaled !!
     // mask:    [n_kv,       n_batch,    1,       ne33] !! f16 !!
-    // res:     [n_kv,       n_batch,    1,       ne3 ]
+    //       or [2,          n_batch,    1,       ne33] !! i32 !! the keys [first, end) that each row of the batch sees
+    // res:     [n_kv,       n_batch,    1,       ne3 ] -inf for the masked keys
     //
     // broadcast:
     //   ne3 % ne33 == 0

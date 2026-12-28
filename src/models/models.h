@@ -1754,9 +1754,13 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         ggml_tensor * build_mqa_step(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t t0, int64_t nt, int64_t n_fut_zero);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il);
-        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, ggml_tensor ** sel_rows = nullptr);
         ggml_tensor * build_indexer_mask_step(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, int64_t t0, int64_t nt, int64_t n_fut_zero, ggml_tensor * k_idxs_s, ggml_tensor * raw_mask_s);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+
+        ggml_tensor * idx_mask_src   = nullptr;
+        int64_t       idx_mask_chunk = 0;
+        std::vector<ggml_tensor *> idx_mask_chunks;
     };
 };
 
@@ -3296,6 +3300,11 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         // build_rs writes the state tensor in place, so one gather per cache tensor is reused
         std::map<ggml_tensor *, ggml_tensor *> rs_rows;
+        ggml_tensor *                          qsa_idx_weights = nullptr;
+
+        // the selection of all visible blocks and its row lists, the same ones for every QSA layer
+        ggml_tensor * qsa_all_sel  = nullptr;
+        ggml_tensor * qsa_all_rows = nullptr;
 
         // one conv history per cache tensor: delta-net and PLE each have their own
         ggml_tensor * build_conv_state_at(
