@@ -17,6 +17,10 @@
 #include <cfloat>
 #include <cmath>
 
+#ifdef small
+#undef small
+#endif
+
 namespace ggml_sycl_tiles {
 
 static constexpr int     MAX_CHUNK         = 8;   // pairs

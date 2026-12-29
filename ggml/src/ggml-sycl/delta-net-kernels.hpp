@@ -17,6 +17,13 @@
 
 #include "dense-kernels.hpp"
 
+#ifdef OUT
+#undef OUT
+#endif
+#ifdef IN
+#undef IN
+#endif
+
 namespace ggml_sycl_delta_net {
 
 using namespace ggml_sycl_xe2;
