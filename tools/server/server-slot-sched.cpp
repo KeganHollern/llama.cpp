@@ -340,7 +340,7 @@ void server_prompt_cache::init_disk(const server_prompt_disk_config & cfg) {
             continue;
         }
 
-        FILE * fp = std::fopen(p.c_str(), "rb");
+        FILE * fp = std::fopen(p.string().c_str(), "rb");
         if (!fp) {
             continue;
         }

@@ -184,8 +184,8 @@ template <int N> static ESIMD_INLINE simd<float, N> sigmoid(simd<float, N> x) {
 
 // log(1 + exp(x))
 template <int N> static ESIMD_INLINE simd<float, N> softplus(simd<float, N> x) {
-    simd<float, N> small = log2(simd<float, N>(1.0f + exp2(simd<float, N>(abs<float>(x) * -LOG2_E)))) * LN_2;
-    return small + max<float>(x, simd<float, N>(0.0f));
+    simd<float, N> small_part = log2(simd<float, N>(1.0f + exp2(simd<float, N>(abs<float>(x) * -LOG2_E)))) * LN_2;
+    return small_part + max<float>(x, simd<float, N>(0.0f));
 }
 
 // The Hadamard transform of each block of `size` values, a power of 2. Every step takes the lowest bit of the index and puts it on top, so after all bits the values are in their order again.
@@ -217,7 +217,13 @@ template <int GRF, int DIMS, typename F> struct esimd_kernel {
     void operator()(sycl::nd_item<DIMS> it) const SYCL_ESIMD_KERNEL { body(it); }
 
     auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+#if defined(SYCL_EXT_INTEL_MAXIMUM_REGISTERS)
         return sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::maximum_registers<GRF> };
+#elif defined(SYCL_EXT_INTEL_GRF_SIZE)
+        return sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<GRF> };
+#else
+        return sycl::ext::oneapi::experimental::properties{};
+#endif
     }
 };
 

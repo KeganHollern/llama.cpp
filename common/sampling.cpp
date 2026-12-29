@@ -15,6 +15,9 @@
 #include <cstring>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#ifdef _WIN32
+#include <intrin.h>
+#endif
 #endif
 #include <cstring>
 #include <random>
@@ -1035,7 +1038,23 @@ static bool fast_top_k_f32_scalar(const float * logits, int n_vocab, int k, std:
 
 static bool fast_top_k_f32(const float * logits, int n_vocab, int k, std::vector<llama_token_data> & out) {
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#ifdef _WIN32
+    static const bool has_avx2 = []() {
+        int info[4] = { 0, 0, 0, 0 };
+        __cpuid(info, 0);
+        if (info[0] < 7) return false;
+        __cpuid(info, 1);
+        const bool osxsave = (info[2] & (1 << 27)) != 0;
+        const bool avx     = (info[2] & (1 << 28)) != 0;
+        if (!osxsave || !avx) return false;
+        const unsigned long long xcr0 = _xgetbv(0);
+        if ((xcr0 & 0x6) != 0x6) return false;
+        __cpuidex(info, 7, 0);
+        return (info[1] & (1 << 5)) != 0;
+    }();
+#else
     static const bool has_avx2 = __builtin_cpu_supports("avx2");
+#endif
     if (has_avx2) {
         return fast_top_k_f32_avx2(logits, n_vocab, k, out);
     }

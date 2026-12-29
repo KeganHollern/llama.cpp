@@ -533,6 +533,10 @@ struct ggml_backend_meta_simple_tensor_container {
         }
     }
     ggml_backend_meta_simple_tensor_container() {}
+    ggml_backend_meta_simple_tensor_container(const ggml_backend_meta_simple_tensor_container &) = delete;
+    ggml_backend_meta_simple_tensor_container & operator=(const ggml_backend_meta_simple_tensor_container &) = delete;
+    ggml_backend_meta_simple_tensor_container(ggml_backend_meta_simple_tensor_container &&) noexcept = default;
+    ggml_backend_meta_simple_tensor_container & operator=(ggml_backend_meta_simple_tensor_container &&) noexcept = default;
 };
 
 struct ggml_backend_meta_buffer_context {
