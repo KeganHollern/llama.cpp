@@ -174,8 +174,9 @@ void set_rope(ggml_backend_sycl_context & ctx, const ggml_tensor * rope, head_st
         for (int i = 0; i < s.n_pairs; ++i) {
             t.set(i, scale * std::pow(base, -(double) i / s.n_pairs), axis_of(i, mode, p + 11));
         }
-        table = sycl::malloc_device(sizeof(t), *ctx.stream());
-        ctx.stream()->memcpy(table, &t, sizeof(t)).wait();
+        rope_table * dst_t = static_cast<rope_table *>(sycl::malloc_device(sizeof(t), *ctx.stream()));
+        ctx.stream()->single_task([=]() { *dst_t = t; });
+        table = dst_t;
     }
     s.rope = static_cast<const rope_table *>(table);
 }
