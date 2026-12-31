@@ -85,6 +85,7 @@ extern int g_ggml_sycl_k8_block_select;
 extern int g_ggml_sycl_k8_heads;
 extern int g_ggml_sycl_k8_hc;
 extern int g_ggml_sycl_k8_delta_net;
+extern int g_ggml_sycl_dflash_fuse;
 extern std::atomic<uint64_t> g_ggml_sycl_layout_changes;
 extern int g_ggml_sycl_mmvq_wide;
 extern int g_ggml_sycl_enable_xmx_esimd;

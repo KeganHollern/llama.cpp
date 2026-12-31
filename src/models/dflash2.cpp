@@ -55,7 +55,8 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
         ggml_tensor * hidden,
         ggml_tensor * dynamic,
         ggml_tensor * base,
-        int side) {
+        int side,
+        int il) {
     const auto & hparams = g.hparams;
     const int64_t hidden_size = hidden->ne[0];
     const int64_t n_tokens    = hidden->ne[1];
@@ -76,6 +77,17 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
     }
+
+    if (g.cparams.fused_dflash2_conv) {
+        ggml_tensor * args[] = { hidden, dynamic, base };
+        ggml_tensor * res = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1, args, 3,
+                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_conv"));
+        const int32_t params[4] = { (int32_t) block_size, (int32_t) kernel_size, (int32_t) group_size, (int32_t) side };
+        memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        g.res->add_fused_node({LLM_FUSED_OP_DFLASH2_CONV, res, il});
+        return res;
+    }
+
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
     ggml_tensor * coeff_all = ggml_view_4d(ctx0, coeffs, 1, n_groups, kernel_size, n_tokens,
@@ -151,6 +163,20 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     ggml_tensor * unary_local = ggml_cont(ctx0, ggml_reshape_2d(ctx0, unary_raw, top_k, n_rows));
     ggml_build_forward_expand(g.gf, cand_local);
     ggml_build_forward_expand(g.gf, unary_local);
+
+    const bool has_softcap = hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f;
+    if (g.cparams.fused_dflash2_selector && !has_softcap) {
+        ggml_tensor * args[] = { tokens, cand_local, unary_local, gate, model.dflash_selector_prev, model.dflash_selector_next };
+        ggml_tensor * packed = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, block_size * n_blocks, 1, 1, args, 6,
+                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_selector"));
+        packed->op_params[GGML_INTERNAL_OP_PARAMS + 0] = (int32_t) tokens_per_block;
+        packed->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) pos_off;
+        res->add_fused_node({LLM_FUSED_OP_DFLASH2_SELECTOR, packed, (int) g.n_layer - 1});
+        g.cb(packed, "dflash2_lattice", -1);
+        res->t_h_nextn = packed;
+        ggml_build_forward_expand(g.gf, packed);
+        return;
+    }
 
     // Everything below indexes [.., pos_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.

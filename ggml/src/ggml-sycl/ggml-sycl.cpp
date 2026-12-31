@@ -103,6 +103,7 @@
 #include "ggml-sycl/heads.hpp"
 #include "ggml-sycl/hyper-connection.hpp"
 #include "ggml-sycl/delta-net.hpp"
+#include "ggml-sycl/dflash.hpp"
 #include "ggml-sycl/moe-tiles.hpp"
 #include "ggml-sycl/dense.hpp" 
 
@@ -130,6 +131,7 @@ int g_ggml_sycl_k8_block_select = 1;
 int g_ggml_sycl_k8_heads = 1;
 int g_ggml_sycl_k8_hc = 1;
 int g_ggml_sycl_k8_delta_net = 1;
+int g_ggml_sycl_dflash_fuse = 1;
 std::atomic<uint64_t> g_ggml_sycl_layout_changes{ 0 };
 int g_ggml_sycl_lightning_indexer = 1;
 int g_ggml_sycl_lightning_indexer_xmx_types = GGML_SYCL_LIGHTNING_INDEXER_XMX_TYPES_DEFAULT;
@@ -501,6 +503,7 @@ static void ggml_check_sycl() try {
         g_ggml_sycl_k8_heads = ggml_sycl_get_env("GGML_SYCL_K8_HEADS", 1);
         g_ggml_sycl_k8_hc = ggml_sycl_get_env("GGML_SYCL_K8_HC", 1);
         g_ggml_sycl_k8_delta_net = ggml_sycl_get_env("GGML_SYCL_K8_DELTA_NET", 1);
+        g_ggml_sycl_dflash_fuse  = ggml_sycl_get_env("GGML_SYCL_DFLASH_FUSE", 1);
         g_ggml_sycl_fuse_conv_window = ggml_sycl_get_env("GGML_SYCL_FUSE_CONV_WINDOW", 1);
         g_ggml_sycl_enable_esimd = ggml_sycl_get_env("GGML_SYCL_ENABLE_ESIMD", 1);
         g_ggml_sycl_mmid_esimd = ggml_sycl_get_env("GGML_SYCL_MMID_ESIMD", 1);
@@ -8295,6 +8298,10 @@ static bool ggml_sycl_compute_forward(ggml_backend_sycl_context & ctx, struct gg
                 const char * id = ggml_internal_op_id(dst);
                 if (id != nullptr && std::strcmp(id, "ggml_internal_top_k_rows") == 0) {
                     ggml_sycl_op_top_k_rows(ctx, dst);
+                } else if (id != nullptr && std::strcmp(id, "ggml_internal_dflash2_conv") == 0) {
+                    ggml_sycl_op_dflash2_conv(ctx, dst);
+                } else if (id != nullptr && std::strcmp(id, "ggml_internal_dflash2_selector") == 0) {
+                    ggml_sycl_op_dflash2_selector(ctx, dst);
                 } else {
                     return false;
                 }
@@ -13548,13 +13555,28 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     auto & conv_replay_at_conv     = plan.conv_replay_at_conv;
 
     if (!prescan_hit) {
+    // Convert tiled weights before node 0 submits any kernel so Meta TP=2 never waits mid-graph after AllReduce.
+    if (!g_ggml_sycl_recording_graph) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_sycl_is_view_or_noop(node)) {
+                continue;
+            }
+            ggml_sycl_prepare_hyper_connection(*sycl_ctx, cgraph, i);
+            ggml_sycl_prepare_dflash(*sycl_ctx, cgraph, i);
+            if (node->op == GGML_OP_MUL_MAT_ID) {
+                ggml_sycl_prepare_moe_tiles(*sycl_ctx, cgraph, i);
+            }
+        }
+    }
     // Reserve nodes owned by k8 Xe2 fusions so legacy prescan skips do not clobber them.
     std::vector<uint8_t> k8_owned((size_t) cgraph->n_nodes, 0);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         if (ggml_sycl_is_idle(cgraph->nodes[i])) {
             continue;
         }
-        int nk = ggml_sycl_match_delta_net(*sycl_ctx, cgraph, i);
+        int nk = ggml_sycl_match_dflash(*sycl_ctx, cgraph, i);
+        if (nk == 0) nk = ggml_sycl_match_delta_net(*sycl_ctx, cgraph, i);
         if (nk == 0) nk = ggml_sycl_match_hyper_connection(*sycl_ctx, cgraph, i);
         if (nk == 0) nk = ggml_sycl_match_moe_tiles(*sycl_ctx, cgraph, i);
         if (nk == 0) nk = ggml_sycl_match_heads(*sycl_ctx, cgraph, i);
@@ -14441,7 +14463,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             static k8_stats_t k8_st;
             if (k8_dbg) k8_st.dbg = 1;
             int n_k8 = 0;
-            if (n_k8 == 0 && (n_k8 = ggml_sycl_try_fuse_delta_net(*sycl_ctx, cgraph, i)) > 0) {
+            if (n_k8 == 0 && (n_k8 = ggml_sycl_try_fuse_dflash(*sycl_ctx, cgraph, i)) > 0) {
+                if (k8_dbg) k8_st.hd.fetch_add(1, std::memory_order_relaxed);
+            } else if (n_k8 == 0 && (n_k8 = ggml_sycl_try_fuse_delta_net(*sycl_ctx, cgraph, i)) > 0) {
                 if (k8_dbg) k8_st.dn.fetch_add(1, std::memory_order_relaxed);
             } else if (n_k8 == 0 && (n_k8 = ggml_sycl_try_fuse_hyper_connection(*sycl_ctx, cgraph, i)) > 0) {
                 if (k8_dbg) k8_st.hc.fetch_add(1, std::memory_order_relaxed);
@@ -15310,6 +15334,7 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
         }
 
         ggml_sycl_prepare_hyper_connection(*ctx, cgraph, i);
+        ggml_sycl_prepare_dflash(*ctx, cgraph, i);
         // Reorder expert weights before recording, so the reorder state that
         // ggml_sycl_mul_mat_id_needs_sync() sees is the one the recorded graph runs with.
         if (node_op == GGML_OP_MUL_MAT_ID) {
@@ -15542,7 +15567,8 @@ static void ggml_backend_sycl_graph_optimize(ggml_backend_t backend, ggml_cgraph
             ggml_sycl_gather_mul_mats(k8_ctx, cgraph, i) });
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (const int n = std::max({ ggml_sycl_match_heads(k8_ctx, cgraph, i),
+        if (const int n = std::max({ ggml_sycl_match_dflash(k8_ctx, cgraph, i),
+                                     ggml_sycl_match_heads(k8_ctx, cgraph, i),
                                      ggml_sycl_match_flash_attn_ext_few(k8_ctx, cgraph, i),
                                      cgraph->nodes[i]->op == GGML_OP_LIGHTNING_INDEXER ? ggml_sycl_match_block_select(k8_ctx, cgraph, i) : 0 })) {
             add_k8_alloc_deps(i, i + n - 1);
@@ -16171,8 +16197,19 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
         case GGML_OP_CUSTOM:
             {
                 const char * id = ggml_internal_op_id(op);
-                return id != nullptr && std::strcmp(id, "ggml_internal_top_k_rows") == 0 &&
-                       ggml_sycl_internal_top_k_rows_supported(op);
+                if (id == nullptr) {
+                    return false;
+                }
+                if (std::strcmp(id, "ggml_internal_top_k_rows") == 0) {
+                    return ggml_sycl_internal_top_k_rows_supported(op);
+                }
+                if (std::strcmp(id, "ggml_internal_dflash2_conv") == 0) {
+                    return ggml_sycl_internal_dflash2_conv_supported(op);
+                }
+                if (std::strcmp(id, "ggml_internal_dflash2_selector") == 0) {
+                    return ggml_sycl_internal_dflash2_selector_supported(op, ((ggml_backend_sycl_device_context *) dev->context)->device);
+                }
+                return false;
             }
         case GGML_OP_CPY:
             {

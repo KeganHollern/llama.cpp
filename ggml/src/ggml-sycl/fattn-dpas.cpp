@@ -30,6 +30,17 @@ static bool fattn_dpas_support_arch(gpu_arch arch) {
 static bool fattn_dpas_head_ok(int64_t d) {
     return d == 64 || d == 96 || d == 128 || d == 256 || d == 512;
 }
+
+static bool fattn_dpas_f16_decode_ok(const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V, const ggml_tensor * kv_rows) {
+    const int64_t n_kv = kv_rows ? kv_rows->ne[0] : K->ne[1];
+    if (K->ne[0] != 128 || Q->ne[1] != 1 || n_kv % 16 != 0 || V->ne[1] != K->ne[1]) {
+        return false;
+    }
+    const int64_t G      = Q->ne[2] / K->ne[2];
+    const int64_t heads  = Q->ne[2] * Q->ne[3];
+    const int64_t min_kv = G % 4 != 0 || heads >= 128 ? 1024 : G % 16 == 0 ? 262144 / heads : 16384;
+    return G >= 4 && n_kv >= min_kv && K->ne[2] * Q->ne[3] * ((G + 15) / 16) >= 2;
+}
 #endif // GGML_SYCL_FA_DPAS_BUILD
 
 bool ggml_sycl_flash_attn_ext_dpas_supported(int device, const ggml_tensor * dst) {
@@ -1506,11 +1517,242 @@ static void fattn_dpas_f16_case(ggml_backend_sycl_context & ctx, ggml_tensor * d
     }
 }
 
+template <bool KR>
+static void fattn_dpas_f16_decode(const fa_dpas_params p, const int nkvh, const int ne03, dpct::queue_ptr stream) {
+    constexpr int D    = 128;
+    const int     ngrp = (p.G + 15) / 16;
+
+    stream->submit([&](sycl::handler & cgh) {
+        const sycl::nd_range<3> ndr({ (size_t) ne03, (size_t) nkvh * ngrp, (size_t) p.nsplit * 16 }, { 1, 1, 16 });
+        auto kern_raw = [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int  seq   = it.get_group(0);
+            const int  bg    = it.get_group(1);
+            const int  kvh   = bg / ngrp;
+            const int  grp   = bg % ngrp;
+            const int  lane  = it.get_local_id(2);
+            const int  hq    = grp * 16 + lane;
+            const bool live  = hq < p.G;
+            const int  head  = kvh * p.G + (live ? hq : 0);
+            const int  split = it.get_group(2);
+            const int  begin = split * p.chunk;
+            const int  end   = sycl::min(begin + p.chunk, p.ne11);
+            const int  kr    = p.nb11 / 2;
+            const int  vr    = p.nb21 / 2;
+
+            const float *      q    = (const float *) (p.Q + seq * p.nb03 + head * p.nb02);
+            const short *      kb   = (const short *) (p.K + seq * p.nb13 + kvh * p.nb12) + (int64_t) begin * kr;
+            const short *      vb   = (const short *) (p.V + seq * p.nb23 + kvh * p.nb22) + (int64_t) begin * vr;
+            const sycl::half * mrow = p.mask ? (const sycl::half *) (p.mask + (seq % p.ne33) * p.nb33) : nullptr;
+            [[maybe_unused]] const short *   kh   = (const short *) (p.K + kvh * p.nb12);
+            [[maybe_unused]] const short *   vh   = (const short *) (p.V + kvh * p.nb22);
+            [[maybe_unused]] const int32_t * rows = KR ? p.kv_rows + (int64_t) seq * p.ne11 : nullptr;
+
+            fa_dpas_int8 query[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sycl::half16 f;
+#pragma unroll
+                for (int d = 0; d < 16; ++d) {
+                    f[d] = live ? sycl::half(q[(j / 2) * 32 + 2 * d + j % 2]) : sycl::half(0.0f);
+                }
+                __builtin_memcpy(&query[j], &f, sizeof(f));
+            }
+
+            const bool     sink = p.sinks && split == 0;
+            float          mx   = sink ? p.sinks[head] : FA_DPAS_MINF;
+            float          sum  = sink ? 1.0f : 0.0f;
+            fa_dpas_float8 acc[D / 8] = {};
+
+            for (int i = begin; i < end; i += 16, kb += 16 * kr, vb += 16 * vr) {
+                const short * kp[16];
+                const short * vp;
+                [[maybe_unused]] bool jv[16];
+#pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    if constexpr (KR) {
+                        const int row = rows[i + r];
+                        jv[r] = row >= 0;
+                        kp[r] = kh + (int64_t) sycl::max(row, 0) * kr;
+                    } else {
+                        kp[r] = kb + r * kr;
+                    }
+                }
+                if constexpr (KR) {
+                    vp = vh + (int64_t) sycl::max(rows[i + lane], 0) * vr;
+                } else {
+                    vp = vb + lane * vr;
+                }
+
+                fa_dpas_float8 s[2] = {};
+#pragma unroll
+                for (int j = 0; j < 8; j += 2) {
+#pragma unroll
+                    for (int t = 0; t < 2; ++t) {
+                        fa_dpas_short8 even, odd;
+#pragma unroll
+                        for (int r = 0; r < 8; ++r) {
+                            uint32_t pair;
+                            __builtin_memcpy(&pair, kp[t * 8 + r] + j * 16 + 2 * lane, sizeof(pair));
+                            even[r] = (short) pair;
+                            odd[r]  = (short) (pair >> 16);
+                        }
+                        fa_dpas_f16(even, query[j], s[t]);
+                        fa_dpas_f16(odd, query[j + 1], s[t]);
+                    }
+                }
+
+                float next = mx;
+#pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    float x = s[r / 8][r % 8] * p.scale + (mrow ? (float) mrow[i + r] : 0.0f);
+                    if constexpr (KR) {
+                        x = jv[r] ? x : -INFINITY;
+                    }
+                    s[r / 8][r % 8] = x;
+                    next = sycl::fmax(next, x);
+                }
+                const float alpha = sycl::native::exp(mx - next);
+                mx = next;
+                sum *= alpha;
+                sycl::half16 probs;
+#pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    const float w = sycl::native::exp(s[r / 8][r % 8] - mx);
+                    sum += w;
+                    probs[r] = sycl::half(w);
+                }
+
+                fa_dpas_int8 b;
+                __builtin_memcpy(&b, &probs, sizeof(b));
+#pragma unroll
+                for (int d = 0; d < D / 8; ++d) {
+                    fa_dpas_short8 a;
+                    __builtin_memcpy(&a, vp + d * 8, sizeof(a));
+                    acc[d] *= alpha;
+                    fa_dpas_f16(a, b, acc[d]);
+                }
+            }
+
+            if (!live) {
+                return;
+            }
+            const int64_t jdu = (int64_t) seq * p.ne02 + head;
+            if (p.nsplit == 1) {
+                const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+#pragma unroll
+                for (int d = 0; d < D / 8; ++d) {
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        p.dst[jdu * D + d * 8 + m] = acc[d][m] * inv;
+                    }
+                }
+            } else {
+                p.meta[jdu * p.nsplit + split] = sycl::float2(mx, sum);
+#pragma unroll
+                for (int d = 0; d < D / 8; ++d) {
+                    __builtin_memcpy(p.parts + (jdu * p.nsplit + split) * D + d * 8, &acc[d], sizeof(acc[d]));
+                }
+            }
+        };
+
+        cgh.parallel_for(ndr, sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<256> }, kern_raw);
+    });
+}
+
+static void fattn_dpas_f16_decode_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    constexpr int D = 128;
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * mask    = dst->src[3];
+    const ggml_tensor * kv_rows = dst->src[5];
+
+    const int ne11 = kv_rows ? (int) kv_rows->ne[0] : (int) K->ne[1];
+    const int nkvh = (int) K->ne[2];
+    const int ne03 = (int) Q->ne[3];
+
+    fa_dpas_params p{};
+    p.Q       = (const char *) Q->data;
+    p.K       = (const char *) K->data;
+    p.V       = (const char *) V->data;
+    p.mask    = mask ? (const char *) mask->data : nullptr;
+    p.sinks   = dst->src[4] ? (const float *) dst->src[4]->data : nullptr;
+    p.kv_rows = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
+    p.dst     = (float *) dst->data;
+    memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
+    p.G     = (int) (Q->ne[2] / K->ne[2]);
+    p.nq    = 1;
+    p.nqc   = 1;
+    p.ne01  = 1;
+    p.ne02  = (int) Q->ne[2];
+    p.ne11  = ne11;
+    p.ne33  = mask ? (int) mask->ne[3] : 1;
+    p.nb01  = Q->nb[1];
+    p.nb02  = Q->nb[2];
+    p.nb03  = Q->nb[3];
+    p.nb11  = K->nb[1];
+    p.nb12  = K->nb[2];
+    p.nb13  = (K->ne[3] > 1) ? K->nb[3] : 0;
+    p.nb21  = V->nb[1];
+    p.nb22  = V->nb[2];
+    p.nb23  = (V->ne[3] > 1) ? V->nb[3] : 0;
+    p.nb31  = mask ? mask->nb[1] : 0;
+    p.nb33  = mask ? mask->nb[3] : 0;
+
+    const int xe_cores = std::max(1, ggml_sycl_info().devices[ctx.device].nsm * 2);
+    const int ngrp     = (p.G + 15) / 16;
+    const int base     = std::max(1, nkvh * ngrp * ne03);
+    const int target   = xe_cores * 4 * 8;
+    const int tiles    = ne11 / 16;
+    int nsplit         = tiles <= 2 ? 1 : std::max(1, std::min({ target / base, tiles, 256 }));
+    p.chunk            = ((tiles + nsplit - 1) / nsplit) * 16;
+    nsplit             = (ne11 + p.chunk - 1) / p.chunk;
+    p.nsplit           = nsplit;
+
+    ggml_sycl_pool_alloc<float>        parts(ctx.pool());
+    ggml_sycl_pool_alloc<sycl::float2> meta(ctx.pool());
+    if (nsplit > 1) {
+        const size_t nq_total = (size_t) ne03 * p.ne02;
+        parts.alloc(nq_total * nsplit * D);
+        meta.alloc(nq_total * nsplit);
+    }
+    p.parts = parts.get();
+    p.meta  = meta.get();
+
+    dpct::queue_ptr stream = ctx.stream();
+    if (kv_rows) {
+        fattn_dpas_f16_decode<true>(p, nkvh, ne03, stream);
+    } else {
+        fattn_dpas_f16_decode<false>(p, nkvh, ne03, stream);
+    }
+    if (nsplit > 1) {
+        float *        parts_p = parts.get();
+        sycl::float2 * meta_p  = meta.get();
+        float *        dst_p   = (float *) dst->data;
+        stream->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<uint8_t, 1> lm(sycl::range<1>(nsplit * sizeof(sycl::float2)), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<3>(sycl::range<3>(Q->ne[3], Q->ne[2], D), sycl::range<3>(1, 1, D)),
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] {
+                    flash_attn_combine_results<D>(parts_p, meta_p, dst_p, nsplit,
+                                                  lm.get_multi_ptr<sycl::access::decorated::no>().get());
+                });
+        });
+    }
+}
+
 template <bool BIAS> static void fattn_dpas_f16_dispatch(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
                                                             const ggml_sycl_fa_dpas_sparse_args * sp = nullptr) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
+    if constexpr (!BIAS) {
+        static const int fa_f16_dec = ggml_sycl_get_env("GGML_SYCL_FA_DPAS_F16_DEC", 1);
+        if (fa_f16_dec && !sp && fattn_dpas_f16_decode_ok(Q, K, V, dst->src[5])) {
+            fattn_dpas_f16_decode_case(ctx, dst);
+            return;
+        }
+    }
 
     const int  D      = K->ne[0];
     const int  G      = Q->ne[2] / K->ne[2];

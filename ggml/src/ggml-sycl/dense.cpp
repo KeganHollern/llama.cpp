@@ -40,8 +40,18 @@ template <typename F> static void with_matrix_type(ggml_type type, const F & f) 
 }
 
 bool ggml_sycl_can_mul_mat_dense(const ggml_backend_sycl_context & ctx, const ggml_tensor * dst) {
+    if (dst->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * x = dst->src[1];
+    if (w->type == GGML_TYPE_Q8_0) {
+        static const int q8_max_t = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_MAX_T", 8);
+        static const int q8_max_k = ggml_sycl_get_env("GGML_SYCL_DENSE_Q8_MAX_K", 2048);
+        if (x->ne[1] > q8_max_t || w->ne[0] > q8_max_k) {
+            return false;
+        }
+    }
     return g_ggml_sycl_dense_fp32 && g_ggml_sycl_enable_esimd && ggml_sycl_xmx_enabled(ctx.device) && dst->op == GGML_OP_MUL_MAT &&
            (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) &&
            x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && x->ne[1] <= MAX_TOKENS && ggml_nrows(x) == x->ne[1] && ggml_nrows(w) == w->ne[1] &&
